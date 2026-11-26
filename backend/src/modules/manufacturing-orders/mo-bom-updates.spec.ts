@@ -1,4 +1,4 @@
-import { bomUpdates, openDecisionCount, BOM_ACK_REASON } from './mo-bom-updates'
+import { bomBadge, bomUpdates, openDecisionCount, BOM_ACK_REASON } from './mo-bom-updates'
 
 // MO follows the BOM (2026-11-26, wiki features/mo-bom-sync-plan.md §4,
 // decisions 10/12/15): what the MO page's BOM update button lists.
@@ -143,5 +143,16 @@ describe('bomUpdates — cutoff', () => {
     const r = await bomUpdates(db as any, lineage as any, { id: 7, bom_ack_at: null, bom_cutoff_at: CUT })
     expect(r.decisions.map(d => d.bom_assembly_id)).toEqual([100, 101])
     await expect(openDecisionCount(db as any, lineage as any, 7, CUT)).resolves.toBe(2)
+  })
+})
+
+describe('bomBadge (ruling 22)', () => {
+  it('open decisions + info; a DONE WO is never resolved; the cache goes to every lookup', async () => {
+    const history = [{ from_status: 'IN_PROGRESS', to_status: 'IN_PROGRESS', reason: 'อัปเดตตาม BOM Full shop upload 2: ลบ RF7', changed_by: 'eng', changed_at: new Date() }]
+    const { db, lineage } = make([mark(1, 10, 100, 'RF10'), mark(2, 11, 101, 'RF7', 'DONE')], history)
+    const cache = { bom: new Map(), renames: new Map() }
+    await expect(bomBadge(db as any, lineage as any, { id: 7, bom_ack_at: null }, cache)).resolves.toBe(2)
+    expect(lineage.successorOf.mock.calls.map(c => [c[1], c[2]])).toEqual([[100, cache]])
+    expect(lineage.diffRows.mock.calls[0][3]).toBe(cache)
   })
 })

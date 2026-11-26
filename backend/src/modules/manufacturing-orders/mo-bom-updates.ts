@@ -1,5 +1,5 @@
 import type { Prisma } from '@prisma/client'
-import { changedAfterCutoff, type BomLineageService } from '../mark-rename/bom-lineage.service'
+import { changedAfterCutoff, type BomLineageService, type LineageCache } from '../mark-rename/bom-lineage.service'
 import type { FieldChange, PartChange } from '../mark-rename/assembly-diff'
 
 // MO follows the BOM (2026-11-26, wiki features/mo-bom-sync-plan.md §4): what
@@ -31,7 +31,7 @@ type Change = Pick<DecisionItem, 'target_assembly_id' | 'new_mark' | 'new_qty' |
 const num = (v: unknown) => (v == null ? 0 : Number(v))
 
 /** WO marks of the MO whose row needs the factory: [open WOs, DONE WOs]. */
-async function woMarkItems(db: Db, lineage: Lineage, moId: number, cutoff: Date | null | undefined, openOnly: boolean): Promise<{ open: DecisionItem[]; done: DecisionItem[] }> {
+async function woMarkItems(db: Db, lineage: Lineage, moId: number, cutoff: Date | null | undefined, openOnly: boolean, cache?: LineageCache): Promise<{ open: DecisionItem[]; done: DecisionItem[] }> {
   const marks = await db.work_order_mark.findMany({
     where: { removed_at: null, work_order: { mo_id: moId, status: openOnly ? { notIn: ['CANCELLED', 'DONE'] } : { not: 'CANCELLED' } } },
     select: {
@@ -50,12 +50,12 @@ async function woMarkItems(db: Db, lineage: Lineage, moId: number, cutoff: Date 
     let p = changes.get(assemblyId)
     if (!p) {
       p = (async (): Promise<Change | null> => {
-        const s = await lineage.successorOf(db, assemblyId)
+        const s = await lineage.successorOf(db, assemblyId, cache)
         // ruling 16: a supersession from before the MO's cutoff is no decision
         if (!(await changedAfterCutoff(lineage, db, assemblyId, s, cutoff))) return null
         if (s.kind === 'gone') return { target_assembly_id: null, new_mark: null, new_qty: null, fields: [], parts: [] }
         if (s.kind !== 'replaced' || s.row.id === assemblyId) return null // mo_owned / current
-        const d = await lineage.diffRows(db, assemblyId, s.row.id)
+        const d = await lineage.diffRows(db, assemblyId, s.row.id, cache)
         if (d.identical) return null
         return { target_assembly_id: s.row.id, new_mark: s.row.assembly_mark, new_qty: s.row.qty, fields: d.fields, parts: d.parts }
       })()
@@ -86,8 +86,23 @@ async function woMarkItems(db: Db, lineage: Lineage, moId: number, cutoff: Date 
 
 /** The MO's BOM updates: decisions, DONE-WO information, unacknowledged
  *  History rows of kind BOM update (after bom_ack_at; all when never acked). */
-export async function bomUpdates(db: Db, lineage: Lineage, mo: { id: number; bom_ack_at: Date | null; bom_cutoff_at?: Date | null }): Promise<BomUpdates> {
+type MoRef = { id: number; bom_ack_at: Date | null; bom_cutoff_at?: Date | null }
+
+export async function bomUpdates(db: Db, lineage: Lineage, mo: MoRef): Promise<BomUpdates> {
   const { open, done } = await woMarkItems(db, lineage, mo.id, mo.bom_cutoff_at, false)
+  const info = await infoItems(db, mo)
+  return { decisions: open, done_wo_info: done, info, badge: open.length + info.length }
+}
+
+/** The MO list badge (ruling 22): open decisions + information — DONE WOs are
+ *  never looked up. `cache`: one zone BOM / rename read shared by the list. */
+export async function bomBadge(db: Db, lineage: Lineage, mo: MoRef, cache?: LineageCache): Promise<number> {
+  const { open } = await woMarkItems(db, lineage, mo.id, mo.bom_cutoff_at, true, cache)
+  return open.length + (await infoItems(db, mo)).length
+}
+
+/** Unacknowledged History rows of kind BOM update (after bom_ack_at; all when never acked). */
+async function infoItems(db: Db, mo: MoRef): Promise<InfoItem[]> {
   const rows = await db.mo_status_history.findMany({
     where: {
       mo_id: mo.id,
@@ -98,8 +113,7 @@ export async function bomUpdates(db: Db, lineage: Lineage, mo: { id: number; bom
     orderBy: [{ changed_at: 'asc' }, { id: 'asc' }],
   })
   // edits only (from = to); a status row (e.g. the auto-reopen) is not an update entry
-  const info = rows.filter(r => r.from_status === r.to_status).map(r => ({ id: r.id, at: r.changed_at.toISOString(), by: r.changed_by, text: r.reason }))
-  return { decisions: open, done_wo_info: done, info, badge: open.length + info.length }
+  return rows.filter(r => r.from_status === r.to_status).map(r => ({ id: r.id, at: r.changed_at.toISOString(), by: r.changed_by, text: r.reason }))
 }
 
 /** Open WO decisions — MO Complete waits for 0 (decision 10). */

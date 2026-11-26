@@ -28,8 +28,8 @@ import { followRenames, partRenameChain, scopeKey, type RenameRow } from '../mar
 import { planPartRepoint } from '../mark-rename/part-repoint'
 import { uploadNumbersOf } from '../bom-upload/upload-number'
 // MO follows the BOM (2026-11-26, wiki features/mo-bom-sync-plan.md)
-import { BomLineageService } from '../mark-rename/bom-lineage.service'
-import { bomUpdates, openDecisionCount, BOM_ACK_REASON, type BomUpdates } from './mo-bom-updates'
+import { BomLineageService, newLineageCache } from '../mark-rename/bom-lineage.service'
+import { bomBadge, bomUpdates, openDecisionCount, BOM_ACK_REASON, type BomUpdates } from './mo-bom-updates'
 import { bomVersionLabel } from './bom-version-label'
 
 // pg_advisory_xact_lock(class, zone_id) class for "one MO per zone" — the
@@ -225,8 +225,15 @@ export class ManufacturingOrderService {
         _count: { select: { assembly_lines: { where: { removed_at: null } }, part_lines: true } },
       },
     })
-    // BOM update badge (2026-11-26, spec §4) — live ASSEMBLY MOs only
-    const badges = await Promise.all(rows.map(r => (r.kind === 'ASSEMBLY' && r.status !== 'CANCELLED' ? bomUpdates(this.prisma, this.lineage, r).then(u => u.badge) : 0)))
+    // BOM update badge (2026-11-26, spec §4; ruling 22) — live ASSEMBLY MOs
+    // only: open decisions + information, zone BOM / renames read once per
+    // call, 5 MOs at a time
+    const cache = newLineageCache()
+    const badges: number[] = []
+    for (let i = 0; i < rows.length; i += 5) {
+      badges.push(...(await Promise.all(rows.slice(i, i + 5).map(r =>
+        r.kind === 'ASSEMBLY' && r.status !== 'CANCELLED' ? bomBadge(this.prisma, this.lineage, r, cache) : 0))))
+    }
     return rows.map((r, i) => ({
       id: r.id,
       mo_code: r.mo_code,

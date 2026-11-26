@@ -755,6 +755,22 @@ describe('ManufacturingOrderService — BOM updates', () => {
     expect(prisma.work_order_mark.findMany).toHaveBeenCalledTimes(1)
   })
 
+  // Ruling 22 (I4): the list badge = open decisions + info; DONE WOs are never
+  // resolved; the zone BOM / renames are read once per call (shared cache)
+  it('MO list badge skips DONE WOs and shares one lineage cache across MOs', async () => {
+    const { svc, prisma, lineage } = make(MO)
+    ;(prisma.manufacturing_order as any).findMany.mockResolvedValue([
+      { ...MO, id: 7, _count: { assembly_lines: 1, part_lines: 0 } },
+      { ...MO, id: 6, _count: { assembly_lines: 1, part_lines: 0 } },
+    ])
+    await svc.findAll({})
+    for (const c of prisma.work_order_mark.findMany.mock.calls) expect(c[0].where.work_order.status).toEqual({ notIn: ['CANCELLED', 'DONE'] })
+    const caches = lineage.successorOf.mock.calls.map(c => c[2])
+    expect(caches).toHaveLength(2)
+    expect(caches[0]).toBeDefined()
+    expect(caches[0]).toBe(caches[1])
+  })
+
   it('ack is refused for an MO Part or a CANCELLED MO; a CANCELLED MO lists nothing', async () => {
     for (const mo of [{ ...MO, kind: 'PART' }, { ...MO, status: 'CANCELLED' }]) {
       const { svc, tx, prisma } = make(mo)
