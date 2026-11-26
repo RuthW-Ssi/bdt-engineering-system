@@ -687,7 +687,7 @@ describe('ManufacturingOrderService — BOM updates', () => {
     const tx = { manufacturing_order: { update: jest.fn().mockImplementation(({ data }: any) => { ackAt.value = data.bom_ack_at; return Promise.resolve({}) }) }, mo_status_history: { create: jest.fn() } }
     const prisma = {
       manufacturing_order: { findUnique: jest.fn().mockImplementation(() => Promise.resolve({ ...mo, bom_ack_at: ackAt.value })) },
-      work_order_mark: { findMany: jest.fn().mockResolvedValue([{ id: 1, work_order_id: 10, bom_assembly_id: 100, qty_planned: '2', qty_done: null, bom_assembly: { assembly_mark: 'RF7' }, work_order: { wo_code: 'WO-10', status: 'IN_PROGRESS' } }]) },
+      work_order_mark: { findMany: jest.fn().mockResolvedValue([{ id: 1, work_order_id: 10, bom_assembly_id: 100, qty_planned: '2', qty_done: null, bom_assembly: { assembly_mark: 'RF7', status: 'INACTIVE', dispatch: { source: 'BOM_UPLOAD', revision: 0 } }, work_order: { wo_code: 'WO-10', status: 'IN_PROGRESS' } }]) },
       mo_status_history: { findMany: jest.fn().mockImplementation(({ where }: any) => Promise.resolve(history.filter(h => !where.changed_at || h.changed_at > where.changed_at.gt))) },
       $transaction: jest.fn((cb: (t: unknown) => unknown) => cb(tx)),
     }
@@ -719,6 +719,18 @@ describe('ManufacturingOrderService — BOM updates', () => {
     expect(rows.map(r => [r.id, r.bom_update_badge])).toEqual([[7, 2], [8, 0], [9, 0]])
     expect((prisma.manufacturing_order as any).findMany.mock.calls[0][0].include._count).toEqual({ select: { assembly_lines: { where: { removed_at: null } }, part_lines: true } })
     expect(prisma.work_order_mark.findMany).toHaveBeenCalledTimes(1)
+  })
+
+  it('ack is refused for an MO Part or a CANCELLED MO; a CANCELLED MO lists nothing', async () => {
+    for (const mo of [{ ...MO, kind: 'PART' }, { ...MO, status: 'CANCELLED' }]) {
+      const { svc, tx, prisma } = make(mo)
+      await expect(svc.ackBomUpdates(7, 'tao')).rejects.toThrow(BadRequestException)
+      expect(tx.manufacturing_order.update).not.toHaveBeenCalled()
+      if (mo.status === 'CANCELLED') {
+        await expect(svc.getBomUpdates(7)).resolves.toEqual({ decisions: [], done_wo_info: [], info: [], badge: 0 })
+        expect(prisma.work_order_mark.findMany).not.toHaveBeenCalled()
+      }
+    }
   })
 
   it('an MO Part has no BOM updates', async () => {
@@ -757,8 +769,7 @@ describe('ManufacturingOrderService.findOne — PRE_SHOP op 000', () => {
 
 // Every MO edit is logged — who, what (2026-10-07, user: "ทุกการแก้ไขทั้ง mo wo
 // ต้องบันทึกการแก้ไขไว้ด้วยว่าใครทำอะไรแก้อะไร"). Shown in the MO History tab.
-// Edit (2026-10-08, user): only MO type, routing and plan change here —
-// assemblies are added only through the MO page's Upload button.
+// Edit: routing and plan only — lines and type follow the BOM (2026-11-26).
 describe('ManufacturingOrderService.update — MO type, routing, plan + edit log', () => {
   function make(shopType = 'PRE_SHOP', lineSource = 'PRE_SHOP') {
     const before = { id: 41, mo_code: 'MO-41', status: 'DRAFT', kind: 'ASSEMBLY', shop_type: shopType, project_id: 5, zone_id: 3, sub_zone_id: null,
@@ -793,20 +804,19 @@ describe('ManufacturingOrderService.update — MO type, routing, plan + edit log
     })
   })
 
-  it('refuses a type change', async () => {
-    const { svc } = make('PRE_SHOP', 'NONE')
-    await expect(svc.update(41, { shop_type: 'FULL_SHOP' } as any, 1, 'tao')).rejects.toThrow('เปลี่ยน MO type ไม่ได้')
-    await expect(make('FULL_SHOP', 'BOM').svc.update(41, { shop_type: 'PRE_SHOP' } as any, 1, 'tao')).rejects.toThrow('เปลี่ยน MO type ไม่ได้')
+  // ruling 10 (2026-11-26): lines and type follow the BOM — the edit ignores them
+  it('update ignores assembly_lines and shop_type (lines and removed lines untouched, no 409)', async () => {
+    const { svc, tx, prisma } = make('PRE_SHOP', 'NONE')
+    await svc.update(41, { shop_type: 'FULL_SHOP', assembly_lines: [{ bom_assembly_id: 999, qty: 1 }], routing_template_id: 8 } as any, 1, 'tao')
+    expect(tx.manufacturing_order.update.mock.calls[0][0].data).toEqual({ routing_template_id: 8, write_uid: 1 })
+    expect(tx.mo_assembly_line.deleteMany).not.toHaveBeenCalled()
+    expect(tx.mo_assembly_line.createMany).not.toHaveBeenCalled()
+    expect(prisma.mo_assembly_line.findMany).not.toHaveBeenCalled()
+    expect(prisma.bom_assembly.findMany).not.toHaveBeenCalled()
+    expect(tx.mo_status_history.create.mock.calls[0][0].data.reason).toBe('แก้ไข MO: Routing RT-0007 → RT-0008')
   })
-
 })
 
-// Parts tab allocation counts other MOs by assembly mark + project/zone/sub-zone,
-// same as the Assemblies tab (2026-10-07, user chose "ก."): two pre-shop MOs of
-// one zone come from different uploads (different bom_assembly ids) but are the
-// same physical marks.
-// Parts Allocation = this MO's work orders (user feedback 2026-10-14, same as
-// the Assemblies tab): a WO holding N sets of a mark holds N × per-set of each part.
 describe('ManufacturingOrderService.getParts — WO allocation', () => {
   const part = (mark: string) => ({ part_mark: mark, description: null, profile: 'PL25x400', grade: 'SM520', length_mm: 10550, weight_kg: 828.17 })
   const asm = (id: number, mark: string, parts: [string, number][]) => ({
@@ -835,18 +845,6 @@ describe('ManufacturingOrderService.getParts — WO allocation', () => {
     expect(prisma.work_order_mark.findMany.mock.calls[0][0].where).toEqual({
       removed_at: null, work_order: { mo_id: 36, status: { not: 'CANCELLED' } },
     })
-  })
-})
-
-describe('ManufacturingOrderService.update — stays in its zone', () => {
-  it('rejects edited lines from another zone', async () => {
-    const prisma = {
-      manufacturing_order: { findUnique: jest.fn().mockResolvedValue({ id: 41, status: 'DRAFT', kind: 'ASSEMBLY', shop_type: 'FULL_SHOP', zone_id: 33, routing_template_id: 7 }) },
-      bom_assembly: { findMany: jest.fn().mockResolvedValue([{ id: 800, dispatch: { project_id: 16, zone_id: 34 } }]) },
-    }
-    const svc = new ManufacturingOrderService(prisma as any, {} as any, {} as any, {} as any, {} as any, {} as any)
-    jest.spyOn(svc as any, 'assertQtyWithinRemaining').mockResolvedValue(undefined)
-    await expect(svc.update(41, { assembly_lines: [{ bom_assembly_id: 800, qty: 1 }] } as any, 1, 'tao')).rejects.toThrow('must be in one zone')
   })
 })
 

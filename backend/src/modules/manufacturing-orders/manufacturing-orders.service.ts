@@ -1326,13 +1326,14 @@ export class ManufacturingOrderService {
   // ── BOM updates (2026-11-26, spec §4) — read model in mo-bom-updates.ts ─────
   async getBomUpdates(id: number): Promise<BomUpdates> {
     const mo = await this.requireMo(id)
-    if (mo.kind !== 'ASSEMBLY') return { decisions: [], done_wo_info: [], info: [], badge: 0 }
+    if (mo.kind !== 'ASSEMBLY' || mo.status === 'CANCELLED') return { decisions: [], done_wo_info: [], info: [], badge: 0 }
     return bomUpdates(this.prisma, this.lineage, mo)
   }
 
   /** Acknowledge: clears the information items from the badge; decisions stay. */
   async ackBomUpdates(id: number, userName: string): Promise<BomUpdates> {
     const mo = await this.requireMo(id)
+    if (mo.kind !== 'ASSEMBLY' || mo.status === 'CANCELLED') throw new BadRequestException(`MO ${mo.mo_code} has no BOM updates to acknowledge`)
     await this.prisma.$transaction(async (tx) => {
       await tx.manufacturing_order.update({ where: { id }, data: { bom_ack_at: new Date() } })
       await tx.mo_status_history.create({ data: { mo_id: id, from_status: mo.status, to_status: mo.status, changed_by: userName, reason: BOM_ACK_REASON } })
@@ -1360,15 +1361,8 @@ export class ManufacturingOrderService {
     if (mo.kind === 'PART') {
       throw new ConflictException(`MO ${id} is an MO Part — edit it with PATCH /mo/part/${id}`)
     }
-    // The type is set at create and never changes (2026-10-09, user) — it is
-    // in the MO code too (MO-F… / MO-P…).
-    if (dto.shop_type && dto.shop_type !== mo.shop_type) throw new ConflictException('สร้าง MO แล้วเปลี่ยน MO type ไม่ได้')
-
-    if (dto.assembly_lines) {
-      // 1 zone = 1 MO: edited lines stay in the MO's zone.
-      await this.resolveZone(dto.assembly_lines.map(l => l.bom_assembly_id), undefined, mo.zone_id ?? undefined)
-      await this.assertQtyWithinRemaining(dto.assembly_lines, id)
-    }
+    // Lines and type follow the BOM (2026-11-26, ruling 10): assembly_lines /
+    // shop_type are ignored here — only routing and plan are edited.
     if (dto.routing_template_id && dto.routing_template_id !== mo.routing_template_id) {
       const template = await this.prisma.routing_template.findUnique({
         where: { id: dto.routing_template_id },
@@ -1377,13 +1371,6 @@ export class ManufacturingOrderService {
     }
 
     // Before-state for the edit log (2026-10-07: every MO edit says who changed what).
-    const beforeLines = await this.prisma.mo_assembly_line.findMany({
-      where: { mo_id: id, removed_at: null }, orderBy: { line_seq: 'asc' },
-      select: { bom_assembly_id: true, qty: true, bom_assembly: { select: { assembly_mark: true } } },
-    })
-    const afterMarks = dto.assembly_lines
-      ? new Map((await this.prisma.bom_assembly.findMany({ where: { id: { in: dto.assembly_lines.map(l => l.bom_assembly_id) } }, select: { id: true, assembly_mark: true } })).map(a => [a.id, a.assembly_mark]))
-      : null
     const routingCodes = dto.routing_template_id && dto.routing_template_id !== mo.routing_template_id
       ? new Map((await this.prisma.routing_template.findMany({ where: { id: { in: [mo.routing_template_id, dto.routing_template_id].filter((x): x is number => x != null) } }, select: { id: true, code: true } })).map(t => [t.id, t.code]))
       : null
@@ -1403,33 +1390,11 @@ export class ManufacturingOrderService {
         },
       })
 
-      if (dto.assembly_lines) {
-        await tx.mo_assembly_line.deleteMany({ where: { mo_id: id } })
-        await tx.mo_assembly_line.createMany({
-          data: dto.assembly_lines.map((l, i) => ({
-            mo_id: id,
-            bom_assembly_id: l.bom_assembly_id,
-            qty: new Prisma.Decimal(l.qty),
-            line_seq: i,
-          })),
-        })
-      }
-
       const changes: string[] = []
       if (routingCodes) changes.push(`Routing ${routingCodes.get(mo.routing_template_id!) ?? '—'} → ${routingCodes.get(dto.routing_template_id!) ?? dto.routing_template_id}`)
       const day = fmtBkk // Bangkok time — was UTC, 7 h off what the user typed
       if (dto.plan_start !== undefined && day(dto.plan_start || null) !== day(mo.plan_start)) changes.push(`เริ่ม (แผน) ${day(mo.plan_start)} → ${day(dto.plan_start || null)}`)
       if (dto.plan_finish !== undefined && day(dto.plan_finish || null) !== day(mo.plan_finish)) changes.push(`เสร็จ (แผน) ${day(mo.plan_finish)} → ${day(dto.plan_finish || null)}`)
-      if (dto.assembly_lines && afterMarks) {
-        const before = new Map(beforeLines.map(l => [l.bom_assembly_id, l]))
-        const after = new Set(dto.assembly_lines.map(l => l.bom_assembly_id))
-        for (const l of dto.assembly_lines) {
-          const b = before.get(l.bom_assembly_id)
-          if (!b) changes.push(`เพิ่ม ${afterMarks.get(l.bom_assembly_id) ?? l.bom_assembly_id} (${l.qty})`)
-          else if (Number(b.qty) !== l.qty) changes.push(`${b.bom_assembly.assembly_mark} จำนวน ${Number(b.qty)} → ${l.qty}`)
-        }
-        for (const b of beforeLines) if (!after.has(b.bom_assembly_id)) changes.push(`ลบ ${b.bom_assembly.assembly_mark}`)
-      }
       if (changes.length) {
         await tx.mo_status_history.create({
           data: { mo_id: id, from_status: mo.status, to_status: mo.status, changed_by: userName, reason: `แก้ไข MO: ${changes.join(' · ')}` },
@@ -1474,11 +1439,11 @@ export class ManufacturingOrderService {
     // Confirm and Start need no reason (2026-10-09, user); Cancel / Complete still do
     const reason = dto.reason?.trim() ?? ''
     if (!reason && dto.to_status !== 'CONFIRMED' && dto.to_status !== 'IN_PROGRESS') throw new BadRequestException('ต้องใส่เหตุผล')
-    // An empty MO (a new PRE_SHOP, or one switched to FULL_SHOP) can't be
-    // confirmed / started until Upload has given it assemblies, and it has a routing.
+    // An MO with no live lines (every mark dropped by the BOM) can't be
+    // confirmed / started, nor one without a routing.
     if (mo.kind === 'ASSEMBLY' && (dto.to_status === 'CONFIRMED' || dto.to_status === 'IN_PROGRESS')) {
       if ((await this.prisma.mo_assembly_line.count({ where: { mo_id: id, removed_at: null } })) === 0) {
-        throw new ConflictException('ยังไม่มี assembly — กด Upload เพื่อเพิ่มข้อมูลก่อน')
+        throw new ConflictException('ยังไม่มี assembly — รอทีม Engineer อัปโหลด BOM')
       }
       if (mo.routing_template_id == null) throw new ConflictException('ยังไม่ได้เลือก routing — แก้ไข MO แล้วเลือก routing ก่อน')
     }
@@ -1693,24 +1658,7 @@ export class ManufacturingOrderService {
     })
   }
 
-  // An MO's project/zone: the ones sent, else its BOM lines' — all lines in one zone.
-  private async resolveZone(assemblyIds: number[], projectId?: number, zoneId?: number) {
-    let project = projectId ?? null
-    let zone = zoneId ?? null
-    if (assemblyIds.length) {
-      const rows = await this.prisma.bom_assembly.findMany({ where: { id: { in: assemblyIds } }, select: { id: true, dispatch: { select: { project_id: true, zone_id: true, source: true } } } })
-      // pre-shop rows belong to their own MO — never picked as BOM lines (QA review F-005)
-      if (rows.some(r => r.dispatch.source === 'PRE_SHOP')) throw new BadRequestException('A pre-shop assembly cannot be picked as a BOM line')
-      const zones = new Set(rows.map(r => r.dispatch.zone_id))
-      if (zones.size > 1 || (zone != null && rows.some(r => r.dispatch.zone_id !== zone))) {
-        throw new BadRequestException('All assemblies of an MO must be in one zone (1 zone ได้ 1 MO)')
-      }
-      if (zone == null && rows.length) { zone = rows[0].dispatch.zone_id; project = project ?? rows[0].dispatch.project_id }
-    }
-    return { project_id: project, zone_id: zone }
-  }
-
-  // Pre-shop upload scope: zone in the project, sub-zone (optional) in the zone.
+  // The MO's scope: zone in the project, sub-zone (optional) in the zone.
   private async assertZone(projectId: number, zoneId: number, subZoneId?: number | null) {
     const zone = await this.prisma.project_zone.findFirst({ where: { id: zoneId, project_id: projectId }, select: { id: true } })
     if (!zone) throw new BadRequestException(`Zone ${zoneId} is not in project ${projectId}`)

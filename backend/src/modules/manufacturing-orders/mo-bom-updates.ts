@@ -36,7 +36,8 @@ async function woMarkItems(db: Db, lineage: Lineage, moId: number, openOnly: boo
     where: { removed_at: null, work_order: { mo_id: moId, status: openOnly ? { notIn: ['CANCELLED', 'DONE'] } : { not: 'CANCELLED' } } },
     select: {
       id: true, work_order_id: true, bom_assembly_id: true, qty_planned: true, qty_done: true,
-      bom_assembly: { select: { assembly_mark: true } }, work_order: { select: { wo_code: true, status: true } },
+      bom_assembly: { select: { assembly_mark: true, status: true, dispatch: { select: { source: true, revision: true } } } },
+      work_order: { select: { wo_code: true, status: true } },
     },
     orderBy: [{ work_order_id: 'asc' }, { id: 'asc' }],
   })
@@ -64,6 +65,10 @@ async function woMarkItems(db: Db, lineage: Lineage, moId: number, openOnly: boo
   const open: DecisionItem[] = []
   const done: DecisionItem[] = []
   for (const m of marks) {
+    // cheap skips before any lineage lookup: a row still ACTIVE is current, an
+    // MO-page pre-shop row (rev 0) is MO-owned — neither is ever a decision
+    const a = m.bom_assembly
+    if (a.status === 'ACTIVE' || (a.dispatch.source === 'PRE_SHOP' && a.dispatch.revision === 0)) continue
     const c = await changeOf(m.bom_assembly_id)
     if (!c) continue
     const item: DecisionItem = {

@@ -3,9 +3,9 @@ import { bomUpdates, openDecisionCount, BOM_ACK_REASON } from './mo-bom-updates'
 // MO follows the BOM (2026-11-26, wiki features/mo-bom-sync-plan.md §4,
 // decisions 10/12/15): what the MO page's BOM update button lists.
 
-type Mark = { id: number; work_order_id: number; bom_assembly_id: number; qty_planned: string; qty_done: string | null; bom_assembly: { assembly_mark: string }; work_order: { wo_code: string; status: string } }
+type Mark = { id: number; work_order_id: number; bom_assembly_id: number; qty_planned: string; qty_done: string | null; bom_assembly: { assembly_mark: string; status?: string; dispatch?: { source: string; revision: number } }; work_order: { wo_code: string; status: string } }
 const mark = (id: number, wo: number, asm: number, mk: string, status = 'IN_PROGRESS', planned = '2', done: string | null = '1'): Mark => ({
-  id, work_order_id: wo, bom_assembly_id: asm, qty_planned: planned, qty_done: done, bom_assembly: { assembly_mark: mk }, work_order: { wo_code: `WO-${wo}`, status },
+  id, work_order_id: wo, bom_assembly_id: asm, qty_planned: planned, qty_done: done, bom_assembly: { assembly_mark: mk, status: 'INACTIVE', dispatch: { source: 'BOM_UPLOAD', revision: 0 } }, work_order: { wo_code: `WO-${wo}`, status },
 })
 const row = (id: number, mk: string, qty = 3) => ({ id, assembly_mark: mk, slot: null, dispatch_id: 30, source: 'BOM_UPLOAD' as const, qty })
 const FIELDS = [{ field: 'L', from: '6000', to: '6100' }]
@@ -102,5 +102,18 @@ describe('openDecisionCount', () => {
     const { db, lineage } = make([mark(1, 10, 100, 'RF10'), mark(2, 11, 101, 'RF7', 'DONE'), mark(3, 12, 101, 'RF7', 'PAUSED')])
     await expect(openDecisionCount(db as any, lineage as any, 7)).resolves.toBe(2)
     expect(db.work_order_mark.findMany.mock.calls[0][0].where.work_order.status).toEqual({ notIn: ['CANCELLED', 'DONE'] })
+  })
+})
+
+describe('bomUpdates — cheap', () => {
+  it('an ACTIVE row or an MO-page pre-shop row (rev 0) is never looked up', async () => {
+    const live = { ...mark(1, 10, 104, 'RF5'), bom_assembly: { assembly_mark: 'RF5', status: 'ACTIVE', dispatch: { source: 'BOM_UPLOAD', revision: 0 } } }
+    const rev0 = { ...mark(2, 10, 105, 'P1'), bom_assembly: { assembly_mark: 'P1', status: 'INACTIVE', dispatch: { source: 'PRE_SHOP', revision: 0 } } }
+    const old = { ...mark(3, 10, 100, 'RF10'), bom_assembly: { assembly_mark: 'RF10', status: 'INACTIVE', dispatch: { source: 'PRE_SHOP', revision: 1 } } }
+    const { db, lineage } = make([live, rev0, old] as any)
+    const r = await bomUpdates(db as any, lineage as any, { id: 7, bom_ack_at: null })
+    expect(lineage.successorOf.mock.calls.map(c => c[1])).toEqual([100])
+    expect(r.decisions.map(d => d.bom_assembly_id)).toEqual([100])
+    expect(db.work_order_mark.findMany.mock.calls[0][0].select.bom_assembly).toEqual({ select: { assembly_mark: true, status: true, dispatch: { select: { source: true, revision: true } } } })
   })
 })
