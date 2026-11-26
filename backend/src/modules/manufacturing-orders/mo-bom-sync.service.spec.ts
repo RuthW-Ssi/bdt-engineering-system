@@ -1,0 +1,288 @@
+import { MoBomSyncService } from './mo-bom-sync.service'
+import type { CurrentRow, Successor } from '../mark-rename/bom-lineage.service'
+import type { AssemblyDiff } from '../mark-rename/assembly-diff'
+
+// MO follows the BOM (wiki features/mo-bom-sync-plan.md). Prisma + lineage are
+// mocked; the MO helpers (switchToBomVersion / bumpRevision / syncWos) are
+// spies — their own behaviour is covered by manufacturing-orders.service.spec.
+
+const SCOPE = { projectId: 1, zoneId: 2, subZoneId: null }
+
+type Line = { id: number; bom_assembly_id: number; qty: number; line_seq: number; removed_at: Date | null; mark: string; rowQty: number }
+type Asm = { id: number; mark: string; qty: number; dispatch_id: number; length_mm?: number; parts?: { part_mark: string; profile: string; grade: string; length_mm: number; qty: number; weight_kg: number }[] }
+type Dispatch = { id: number; source: 'PRE_SHOP' | 'BOM_UPLOAD'; revision: number }
+
+const row = (id: number, mark: string, dispatch_id: number, qty = 2, source: CurrentRow['source'] = 'PRE_SHOP', slot: CurrentRow['slot'] = null): CurrentRow =>
+  ({ id, assembly_mark: mark, slot, dispatch_id, source, qty })
+const identical: AssemblyDiff = { identical: true, renamed: false, fields: [], parts: [] }
+
+function setup(opts: {
+  mo?: { id: number; status: string; shop_type: string; has_preshop_op: boolean; revision: number } | null
+  lines?: Line[]
+  current?: CurrentRow[]
+  allFullShop?: boolean
+  successors?: Record<number, Successor>
+  diffs?: Record<string, AssemblyDiff>
+  newInVersion?: Record<number, boolean | null>
+  asms?: Asm[]
+  dispatches?: Dispatch[]
+  woUse?: Record<number, number>
+}) {
+  const mo = opts.mo === undefined ? { id: 7, status: 'IN_PROGRESS', shop_type: 'PRE_SHOP', has_preshop_op: true, revision: 1 } : opts.mo
+  const lines = opts.lines ?? []
+  const asms = new Map((opts.asms ?? []).map(a => [a.id, a]))
+  const dispatches = opts.dispatches ?? [{ id: 20, source: 'PRE_SHOP', revision: 2 }]
+  const tx = {
+    $queryRaw: jest.fn().mockResolvedValue([]),
+    manufacturing_order: {
+      findFirst: jest.fn().mockResolvedValue(mo ? { id: mo.id } : null),
+      findUnique: jest.fn().mockResolvedValue(mo),
+      update: jest.fn().mockResolvedValue({}),
+    },
+    mo_assembly_line: {
+      findMany: jest.fn().mockResolvedValue(lines.map(l => ({
+        id: l.id, bom_assembly_id: l.bom_assembly_id, qty: l.qty, line_seq: l.line_seq, removed_at: l.removed_at,
+        bom_assembly: { assembly_mark: l.mark, qty: l.rowQty },
+      }))),
+      update: jest.fn().mockResolvedValue({}),
+      delete: jest.fn().mockResolvedValue({}),
+      create: jest.fn().mockResolvedValue({}),
+    },
+    mo_status_history: { create: jest.fn().mockResolvedValue({}) },
+    work_order_mark: { count: jest.fn(async ({ where }: { where: { bom_assembly_id: number } }) => opts.woUse?.[where.bom_assembly_id] ?? 0) },
+    bom_mark_rename: { updateMany: jest.fn().mockResolvedValue({ count: 0 }) },
+    bom_dispatch: {
+      findMany: jest.fn(async ({ where }: { where: { source?: string; id?: { in: number[] } } }) => {
+        const full = dispatches.map(d => ({ ...d, project_id: 1, zone_id: 2, sub_zone_id: null }))
+        if (where.source === 'BOM_UPLOAD') return full.filter(d => d.source === 'BOM_UPLOAD').sort((a, b) => a.id - b.id)
+        if (where.id?.in) return full.filter(d => where.id!.in.includes(d.id))
+        return [...full].sort((a, b) => b.id - a.id)
+      }),
+    },
+    bom_assembly: {
+      findUniqueOrThrow: jest.fn(async ({ where }: { where: { id: number } }) => {
+        const a = asms.get(where.id)!
+        return {
+          id: a.id, dispatch_id: a.dispatch_id, assembly_mark: a.mark, qty: a.qty, rev: 0,
+          name: null, length_mm: a.length_mm ?? null, width_mm: null, height_mm: null, weight_kg: null, surface_area_m2: null,
+          assembly_parts: (a.parts ?? []).map(p => ({ qty: p.qty, part: { part_mark: p.part_mark, profile: p.profile, grade: p.grade, length_mm: p.length_mm, weight_kg: p.weight_kg } })),
+        }
+      }),
+    },
+  }
+  const prisma = { ...tx, $transaction: jest.fn(async (fn: (t: typeof tx) => unknown) => fn(tx)) }
+  const lineage = {
+    currentZoneBom: jest.fn().mockResolvedValue({ rows: opts.current ?? [], allFullShop: opts.allFullShop ?? false, empty: !(opts.current ?? []).length }),
+    successorOf: jest.fn(async (_db: unknown, id: number) => opts.successors?.[id] ?? { kind: 'current' }),
+    isNewInVersion: jest.fn(async (_db: unknown, r: CurrentRow) => opts.newInVersion?.[r.id] ?? false),
+    diffRows: jest.fn(async (_db: unknown, a: number, b: number) => opts.diffs?.[`${a}>${b}`] ?? identical),
+  }
+  const moService = {
+    switchToBomVersion: jest.fn().mockResolvedValue(['ignored']),
+    bumpRevision: jest.fn(async (_tx: unknown, m: { status: string; revision?: number }, log: string[]) => {
+      if (m.status !== 'DRAFT') log.push(`Rev.${m.revision ?? 0} → Rev.${(m.revision ?? 0) + 1}`)
+    }),
+    syncWos: jest.fn().mockResolvedValue(undefined),
+  }
+  const svc = new MoBomSyncService(prisma as never, lineage as never, moService as never)
+  const writes = () => [
+    ...tx.manufacturing_order.update.mock.calls, ...tx.mo_assembly_line.update.mock.calls, ...tx.mo_assembly_line.delete.mock.calls,
+    ...tx.mo_assembly_line.create.mock.calls, ...tx.mo_status_history.create.mock.calls, ...tx.bom_mark_rename.updateMany.mock.calls,
+    ...moService.switchToBomVersion.mock.calls, ...moService.bumpRevision.mock.calls, ...moService.syncWos.mock.calls,
+  ]
+  const reasons = () => tx.mo_status_history.create.mock.calls.map(c => c[0].data.reason as string)
+  return { svc, tx, lineage, moService, writes, reasons }
+}
+
+describe('MoBomSyncService.syncZone', () => {
+  it('pre-shop rev2 identical mark on a WO → switchToBomVersion, no history row', async () => {
+    const { svc, tx, moService } = setup({
+      lines: [{ id: 1, bom_assembly_id: 10, qty: 2, line_seq: 0, removed_at: null, mark: 'RF10', rowQty: 2 }],
+      current: [row(11, 'RF10', 20)],
+      successors: { 10: { kind: 'replaced', row: row(11, 'RF10', 20), renameIds: [] } },
+    })
+    const res = await svc.syncZone(SCOPE, 'eng1')
+    expect(moService.switchToBomVersion).toHaveBeenCalledTimes(1)
+    const [, moId, line, , now, qty, dispatchId, actor] = moService.switchToBomVersion.mock.calls[0]
+    expect(moId).toBe(7)
+    expect(line).toMatchObject({ id: 1, bom_assembly_id: 10, bom_assembly: { assembly_mark: 'RF10' } })
+    expect(now).toMatchObject({ assembly_id: 11 })
+    expect([qty, dispatchId, actor]).toEqual([2, 20, 'eng1'])
+    expect(tx.mo_status_history.create).not.toHaveBeenCalled()
+    expect(moService.bumpRevision).not.toHaveBeenCalled()
+    expect(tx.$queryRaw).toHaveBeenCalled() // MO row locked
+    expect(res).toEqual({ moId: 7, changed: true })
+  })
+
+  it('changed mark → line repointed, qty = new qty, WO mark untouched, history has "L 6000 → 6100"', async () => {
+    const { svc, tx, moService, reasons } = setup({
+      lines: [{ id: 1, bom_assembly_id: 10, qty: 2, line_seq: 0, removed_at: null, mark: 'RF10', rowQty: 2 }],
+      current: [row(11, 'RF10', 20, 3)],
+      successors: { 10: { kind: 'replaced', row: row(11, 'RF10', 20, 3), renameIds: [] } },
+      diffs: { '10>11': { identical: false, renamed: false, fields: [{ field: 'ชุด', from: '2', to: '3' }, { field: 'L', from: '6000', to: '6100' }],
+        parts: [{ action: 'change', part_mark: 'p1', changes: [{ field: 'L', from: '6000', to: '6100' }] }] } },
+    })
+    await svc.syncZone(SCOPE, 'eng1')
+    expect(moService.switchToBomVersion).not.toHaveBeenCalled()
+    expect(tx.mo_assembly_line.update).toHaveBeenCalledWith({ where: { id: 1 }, data: expect.objectContaining({ bom_assembly_id: 11 }) })
+    expect(Number(tx.mo_assembly_line.update.mock.calls[0][0].data.qty)).toBe(3)
+    expect(moService.bumpRevision).toHaveBeenCalledTimes(1)
+    const [r] = reasons()
+    expect(r.startsWith('อัปเดตตาม BOM Pre-shop rev 2: ')).toBe(true)
+    expect(r).toContain('RF10 L 6000 → 6100')
+    expect(r).toContain('RF10 ชุด 2 → 3')
+    expect(r).toContain('RF10 p1 L 6000 → 6100')
+    expect(r).toContain('Rev.1 → Rev.2')
+    expect(tx.mo_status_history.create.mock.calls[0][0].data).toMatchObject({ mo_id: 7, from_status: 'IN_PROGRESS', to_status: 'IN_PROGRESS', changed_by: 'eng1' })
+  })
+
+  it('repoint keeps a partial line qty, capped at the new BOM qty (ruling 2)', async () => {
+    const { svc, tx } = setup({
+      lines: [{ id: 1, bom_assembly_id: 10, qty: 3, line_seq: 0, removed_at: null, mark: 'RF10', rowQty: 5 }],
+      current: [row(11, 'RF10', 20, 2)],
+      successors: { 10: { kind: 'replaced', row: row(11, 'RF10', 20, 2), renameIds: [] } },
+      diffs: { '10>11': { identical: false, renamed: false, fields: [{ field: 'ชุด', from: '5', to: '2' }], parts: [] } },
+    })
+    await svc.syncZone(SCOPE, 'eng1')
+    expect(Number(tx.mo_assembly_line.update.mock.calls[0][0].data.qty)).toBe(2)
+  })
+
+  it('gone mark → removed_at set, history "ลบ RF10"', async () => {
+    const { svc, tx, reasons } = setup({
+      lines: [{ id: 1, bom_assembly_id: 10, qty: 2, line_seq: 0, removed_at: null, mark: 'RF10', rowQty: 2 }],
+      successors: { 10: { kind: 'gone' } },
+    })
+    await svc.syncZone(SCOPE, 'eng1')
+    const data = tx.mo_assembly_line.update.mock.calls[0][0].data
+    expect(data.removed_at).toBeInstanceOf(Date)
+    expect(data.removed_reason).toBe('ลบใน BOM rev 2')
+    expect(reasons()[0]).toContain('ลบ RF10')
+  })
+
+  it('rename synced after upload: removed RF10 + added RF18 → one line RF18 un-removed, stray line deleted, history "ชื่อ mark RF10 → RF18"', async () => {
+    const { svc, tx, reasons } = setup({
+      lines: [
+        { id: 1, bom_assembly_id: 10, qty: 2, line_seq: 0, removed_at: new Date('2026-11-26'), mark: 'RF10', rowQty: 2 },
+        { id: 2, bom_assembly_id: 18, qty: 2, line_seq: 1, removed_at: null, mark: 'RF18', rowQty: 2 },
+      ],
+      current: [row(18, 'RF18', 20)],
+      successors: { 10: { kind: 'replaced', row: row(18, 'RF18', 20), renamedFrom: 'RF10', renameIds: [55] }, 18: { kind: 'current' } },
+      diffs: { '10>18': { identical: false, renamed: true, fields: [{ field: 'ชื่อ mark', from: 'RF10', to: 'RF18' }], parts: [] } },
+      newInVersion: { 18: true },
+    })
+    await svc.syncZone(SCOPE, 'eng1')
+    expect(tx.mo_assembly_line.delete).toHaveBeenCalledWith({ where: { id: 2 } })
+    expect(tx.mo_assembly_line.update).toHaveBeenCalledWith({ where: { id: 1 }, data: expect.objectContaining({ bom_assembly_id: 18, removed_at: null, removed_reason: null }) })
+    expect(tx.mo_assembly_line.delete.mock.invocationCallOrder[0]).toBeLessThan(tx.mo_assembly_line.update.mock.invocationCallOrder[0])
+    expect(tx.mo_assembly_line.create).not.toHaveBeenCalled()
+    expect(reasons()[0]).toContain('RF18 ชื่อ mark RF10 → RF18')
+    expect(tx.bom_mark_rename.updateMany).toHaveBeenCalledWith({ where: { id: { in: [55] }, used_at: null }, data: { used_at: expect.any(Date) } })
+  })
+
+  it('stray line already on a WO is kept; the removed line stays removed', async () => {
+    const { svc, tx } = setup({
+      lines: [
+        { id: 1, bom_assembly_id: 10, qty: 2, line_seq: 0, removed_at: new Date('2026-11-26'), mark: 'RF10', rowQty: 2 },
+        { id: 2, bom_assembly_id: 18, qty: 2, line_seq: 1, removed_at: null, mark: 'RF18', rowQty: 2 },
+      ],
+      current: [row(18, 'RF18', 20)],
+      successors: { 10: { kind: 'replaced', row: row(18, 'RF18', 20), renamedFrom: 'RF10', renameIds: [55] } },
+      woUse: { 18: 1 },
+    })
+    await svc.syncZone(SCOPE, 'eng1')
+    expect(tx.mo_assembly_line.delete).not.toHaveBeenCalled()
+    expect(tx.mo_assembly_line.update).not.toHaveBeenCalled()
+  })
+
+  it('old unpicked mark (dispatch ≤ previous max) not added; mark new in this version added', async () => {
+    const { svc, tx, lineage, reasons } = setup({
+      lines: [{ id: 1, bom_assembly_id: 10, qty: 2, line_seq: 0, removed_at: null, mark: 'RF10', rowQty: 2 }],
+      current: [row(10, 'RF10', 15), row(12, 'RF12', 15), row(30, 'RF30', 20, 4)],
+      newInVersion: { 12: false, 30: true },
+      asms: [{ id: 30, mark: 'RF30', qty: 4, dispatch_id: 20, length_mm: 6000, parts: [{ part_mark: 'p1', profile: 'H300x300', grade: 'SS400', length_mm: 6000, qty: 1, weight_kg: 564 }] }],
+    })
+    await svc.syncZone(SCOPE, 'eng1')
+    expect(lineage.isNewInVersion).not.toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ id: 10 }))
+    expect(tx.mo_assembly_line.create).toHaveBeenCalledTimes(1)
+    expect(tx.mo_assembly_line.create.mock.calls[0][0].data).toMatchObject({ mo_id: 7, bom_assembly_id: 30, line_seq: 1 })
+    expect(Number(tx.mo_assembly_line.create.mock.calls[0][0].data.qty)).toBe(4)
+    expect(reasons()[0]).toContain('เพิ่ม RF30 (ชุด 4, L 6000)')
+    expect(reasons()[0]).toContain('RF30 part p1 H300x300 SS400 L6000 ×1/ชุด 564 kg/ชิ้น')
+  })
+
+  it('no previous BOM version (isNewInVersion null) → nothing added', async () => {
+    const { svc, tx } = setup({ current: [row(30, 'RF30', 20)], newInVersion: { 30: null } })
+    await svc.syncZone(SCOPE, 'eng1')
+    expect(tx.mo_assembly_line.create).not.toHaveBeenCalled()
+  })
+
+  it('line on rev-0 row untouched', async () => {
+    const { svc, writes } = setup({
+      lines: [{ id: 1, bom_assembly_id: 5, qty: 2, line_seq: 0, removed_at: null, mark: 'X1', rowQty: 2 }],
+      successors: { 5: { kind: 'mo_owned' } },
+    })
+    const res = await svc.syncZone(SCOPE, 'eng1')
+    expect(writes()).toEqual([])
+    expect(res).toEqual({ moId: 7, changed: false })
+  })
+
+  it('Separate: MAIN Full shop only → shop_type stays PRE_SHOP; ACC Full shop → FULL_SHOP, history row, has_preshop_op stays true', async () => {
+    const main = row(40, 'M1', 30, 1, 'BOM_UPLOAD', 'MAIN')
+    const acc = row(41, 'A1', 20, 1, 'PRE_SHOP', 'ACC')
+    const dispatches: Dispatch[] = [{ id: 20, source: 'PRE_SHOP', revision: 1 }, { id: 30, source: 'BOM_UPLOAD', revision: 0 }]
+    const first = setup({ current: [main, acc], allFullShop: false, dispatches })
+    await first.svc.syncZone(SCOPE, 'eng1')
+    expect(first.tx.manufacturing_order.update).not.toHaveBeenCalled()
+
+    const accFull = row(42, 'A1', 31, 1, 'BOM_UPLOAD', 'ACC')
+    const second = setup({ current: [main, accFull], allFullShop: true, dispatches: [...dispatches, { id: 31, source: 'BOM_UPLOAD', revision: 0 }] })
+    await second.svc.syncZone(SCOPE, 'eng1')
+    const data = second.tx.manufacturing_order.update.mock.calls[0][0].data
+    expect(data).toEqual({ shop_type: 'FULL_SHOP' })
+    expect(data).not.toHaveProperty('has_preshop_op')
+    const [r] = second.reasons()
+    expect(r.startsWith('อัปเดตตาม BOM Full shop upload 2: ')).toBe(true)
+    expect(r).toContain('MO type Pre-shop → Full shop')
+  })
+
+  it('DONE MO + added mark → status IN_PROGRESS with status row by actor', async () => {
+    const { svc, tx } = setup({
+      mo: { id: 7, status: 'DONE', shop_type: 'FULL_SHOP', has_preshop_op: false, revision: 3 },
+      current: [row(30, 'RF30', 31, 1, 'BOM_UPLOAD')],
+      allFullShop: true,
+      newInVersion: { 30: true },
+      asms: [{ id: 30, mark: 'RF30', qty: 1, dispatch_id: 31 }],
+      dispatches: [{ id: 30, source: 'BOM_UPLOAD', revision: 0 }, { id: 31, source: 'BOM_UPLOAD', revision: 0 }],
+    })
+    await svc.syncZone(SCOPE, 'eng1')
+    expect(tx.manufacturing_order.update).toHaveBeenCalledWith({ where: { id: 7 }, data: { status: 'IN_PROGRESS' } })
+    const rows = tx.mo_status_history.create.mock.calls.map(c => c[0].data)
+    expect(rows[0]).toMatchObject({ mo_id: 7, from_status: 'DONE', to_status: 'IN_PROGRESS', changed_by: 'eng1', reason: 'BOM upload 2 เพิ่ม mark: RF30' })
+    expect(rows[1]).toMatchObject({ from_status: 'IN_PROGRESS', to_status: 'IN_PROGRESS', changed_by: 'eng1' })
+    expect(rows[1].reason).toContain('เพิ่ม RF30 (ชุด 1)')
+  })
+
+  it('second call with nothing new → no writes', async () => {
+    const { svc, writes } = setup({
+      lines: [
+        { id: 1, bom_assembly_id: 11, qty: 2, line_seq: 0, removed_at: null, mark: 'RF10', rowQty: 2 },
+        { id: 2, bom_assembly_id: 9, qty: 1, line_seq: 1, removed_at: new Date('2026-11-26'), mark: 'RF9', rowQty: 1 },
+      ],
+      current: [row(11, 'RF10', 20), row(12, 'RF12', 15)],
+      successors: { 11: { kind: 'current' }, 9: { kind: 'gone' } },
+      newInVersion: { 12: false },
+    })
+    const res = await svc.syncZone(SCOPE, 'eng1')
+    expect(writes()).toEqual([])
+    expect(res).toEqual({ moId: 7, changed: false })
+  })
+
+  it('no MO for scope → { moId: null }', async () => {
+    const { svc, tx, lineage } = setup({ mo: null })
+    expect(await svc.syncZone(SCOPE, 'eng1')).toEqual({ moId: null, changed: false })
+    expect(tx.manufacturing_order.findFirst).toHaveBeenCalledWith(expect.objectContaining({
+      where: { kind: 'ASSEMBLY', status: { not: 'CANCELLED' }, project_id: 1, zone_id: 2, sub_zone_id: null },
+    }))
+    expect(lineage.currentZoneBom).not.toHaveBeenCalled()
+  })
+})

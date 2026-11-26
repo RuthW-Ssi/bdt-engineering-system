@@ -1061,7 +1061,7 @@ export class ManufacturingOrderService {
    *  mark in the new version, an untouched one whose part is gone is dropped
    *  (one with a withdrawal entered blocks the switch); then the WOs pick up
    *  added parts. Sets stay what the user chose. Returns History lines. */
-  private async switchToBomVersion(
+  async switchToBomVersion(
     tx: Prisma.TransactionClient, moId: number,
     line: { id: number; qty: Prisma.Decimal | string | number; bom_assembly_id: number; bom_assembly: { assembly_mark: string } },
     was: Partial<AsmValues> & { qty: number; parts: PreshopPartDto[] },
@@ -1143,7 +1143,7 @@ export class ManufacturingOrderService {
 
   /** MO version (2026-10-09): +1 once the MO is past DRAFT and its printed
    *  assembly / part data changed; the History entry says so. */
-  private async bumpRevision(tx: Prisma.TransactionClient, mo: { id: number; status: string; revision?: number | null }, log: string[]) {
+  async bumpRevision(tx: Prisma.TransactionClient, mo: { id: number; status: string; revision?: number | null }, log: string[]) {
     if (mo.status === 'DRAFT') return
     const r = mo.revision ?? 0
     await tx.manufacturing_order.update({ where: { id: mo.id }, data: { revision: { increment: 1 } } })
@@ -1152,7 +1152,7 @@ export class ManufacturingOrderService {
 
   /** WOs already issued follow the MO (2026-10-09): every open WO carrying
    *  one of these assemblies gets its parts list topped up and its time redone. */
-  private async syncWos(tx: Prisma.TransactionClient, moId: number, assemblyIds: number[], userName: string, changes: string[] = []) {
+  async syncWos(tx: Prisma.TransactionClient, moId: number, assemblyIds: number[], userName: string, changes: string[] = []) {
     if (!assemblyIds.length) return
     const marks = await tx.work_order_mark.findMany({
       where: { removed_at: null, bom_assembly_id: { in: assemblyIds }, work_order: { mo_id: moId, status: { notIn: ['CANCELLED', 'DONE'] } } },
