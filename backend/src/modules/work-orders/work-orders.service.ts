@@ -1551,8 +1551,9 @@ export class WorkOrdersService {
     const { latestAsm, latestDispatchId, deltaTypes, renamedTo } = target
 
     const originalBomAssemblyId = dto.bom_assembly_id
+    // a DONE WO is information only (decision 15, ruling 15) — never moved by an accept
     const others = dto.apply_to_other_wos
-      ? await this.prisma.work_order_mark.findMany({ where: { bom_assembly_id: originalBomAssemblyId, removed_at: null, work_order_id: { not: id }, work_order: { mo_id: wo.mo_id } } })
+      ? await this.prisma.work_order_mark.findMany({ where: { bom_assembly_id: originalBomAssemblyId, removed_at: null, work_order_id: { not: id }, work_order: { mo_id: wo.mo_id, status: { notIn: ['DONE', 'CANCELLED'] } } } })
       : []
     // Decision 14 (MO follows the BOM, 2026-11-26): every WO keeps its own qty
     // unless qty_by_wo gives a new one — the BOM qty is never copied onto a WO.
@@ -1785,10 +1786,11 @@ export class WorkOrdersService {
   ) {
     await tx.$queryRaw`SELECT id FROM manufacturing_order WHERE id = ${wo.mo_id} FOR UPDATE`
     await tx.$queryRaw`SELECT wm.id FROM work_order_mark wm JOIN work_order w ON w.id = wm.work_order_id
-      WHERE w.mo_id = ${wo.mo_id} AND wm.bom_assembly_id IN (${originalId}, ${newId}) AND wm.removed_at IS NULL AND w.status <> 'CANCELLED'
+      WHERE w.mo_id = ${wo.mo_id} AND wm.bom_assembly_id IN (${originalId}, ${newId}) AND wm.removed_at IS NULL AND w.status NOT IN ('CANCELLED', 'DONE')
       FOR UPDATE OF wm`
     const pool = await tx.work_order_mark.findMany({
-      where: { removed_at: null, bom_assembly_id: { in: [originalId, newId] }, work_order: { mo_id: wo.mo_id, status: { not: 'CANCELLED' } } },
+      // DONE WOs are not counted (ruling 15): they are never moved by an accept
+      where: { removed_at: null, bom_assembly_id: { in: [originalId, newId] }, work_order: { mo_id: wo.mo_id, status: { notIn: ['DONE', 'CANCELLED'] } } },
       select: { id: true, work_order_id: true, qty_planned: true, work_order: { select: { source_routing_op_id: true } } },
     })
     const movedIds = new Set(moved.map(m => m.id))

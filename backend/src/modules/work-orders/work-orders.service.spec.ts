@@ -771,7 +771,7 @@ describe('WorkOrdersService.acceptNewVersion (per-mark)', () => {
     await svc.acceptNewVersion(1, 'tester', { bom_assembly_id: 100, apply_to_other_wos: true, qty_by_wo: [{ work_order_id: 2, qty: 8 }] } as any)
 
     expect(prisma.work_order_mark.findMany).toHaveBeenCalledWith({
-      where: { bom_assembly_id: 100, removed_at: null, work_order_id: { not: 1 }, work_order: { mo_id: 10 } },
+      where: { bom_assembly_id: 100, removed_at: null, work_order_id: { not: 1 }, work_order: { mo_id: 10, status: { notIn: ['DONE', 'CANCELLED'] } } },
     })
     expect(prisma.work_order_mark.update).toHaveBeenCalledWith({
       where: { id: 2 },
@@ -859,7 +859,7 @@ describe('WorkOrdersService.acceptNewVersion — target successor + qty per WO (
     await expect(svc.acceptNewVersion(1, 'tester', { bom_assembly_id: 100, target_assembly_id: 200, apply_to_other_wos: true } as any))
       .rejects.toThrow(new BadRequestException('จำนวนรวมเกิน BOM ใหม่ (8) — ระบุจำนวนแต่ละ WO'))
     expect(prisma.work_order_mark.findMany).toHaveBeenCalledWith(expect.objectContaining({
-      where: { removed_at: null, bom_assembly_id: { in: [100, 200] }, work_order: { mo_id: 10, status: { not: 'CANCELLED' } } },
+      where: { removed_at: null, bom_assembly_id: { in: [100, 200] }, work_order: { mo_id: 10, status: { notIn: ['DONE', 'CANCELLED'] } } },
     }))
     expect(prisma.work_order_mark.update).not.toHaveBeenCalled()
   })
@@ -902,6 +902,36 @@ describe('WorkOrdersService.acceptNewVersion — target successor + qty per WO (
     await svc.acceptNewVersion(1, 'tester', { bom_assembly_id: 100, target_assembly_id: 200 } as any)
     expect(prisma.work_order_event.create.mock.calls[0][0].data.changes).toContainEqual({ field: 'assembly_mark', old: 'WH-CO-001', new: 'WH-CO-009' })
     expect(prisma.bom_mark_rename.updateMany).toHaveBeenCalledWith(expect.objectContaining({ where: expect.objectContaining({ id: { in: [41] } }) }))
+  })
+
+  // Task 8 fix round 1 (ruling 15): a DONE WO is information only — never moved
+  // by an accept, and its qty is not part of the total.
+  describe('DONE WOs stay out of an accept', () => {
+    const marks = [
+      { id: 1, work_order_id: 1, bom_assembly_id: 100, qty_planned: 6, work_order: { source_routing_op_id: 7, status: 'IN_PROGRESS' } },
+      { id: 2, work_order_id: 2, bom_assembly_id: 100, qty_planned: 2, work_order: { source_routing_op_id: 7, status: 'NOT_STARTED' } },
+      { id: 5, work_order_id: 5, bom_assembly_id: 100, qty_planned: 4, work_order: { source_routing_op_id: 7, status: 'DONE' } },
+    ]
+    // honours the status filter the service sends, like the database would
+    const findMany = jest.fn(({ where }: any) => {
+      const notIn: string[] = where.work_order?.status?.notIn ?? (where.work_order?.status?.not ? [where.work_order.status.not] : [])
+      return Promise.resolve(marks.filter(m => !notIn.includes(m.work_order.status) && (!where.work_order_id || m.work_order_id !== where.work_order_id.not)))
+    })
+
+    it('DONE sibling not moved', async () => {
+      const { prisma, svc } = setup({ qtyPlanned: 6, bomQty: 12 })
+      prisma.work_order_mark.findMany = findMany
+      await svc.acceptNewVersion(1, 'tester', { bom_assembly_id: 100, target_assembly_id: 200, apply_to_other_wos: true } as any)
+      const moved = prisma.work_order_mark.update.mock.calls.map((c: any) => c[0].where.id)
+      expect(moved).toEqual([1, 2])
+      expect(prisma.$queryRaw.mock.calls.some((c: any) => c[0].join('').includes("NOT IN ('CANCELLED', 'DONE')"))).toBe(true)
+    })
+
+    it('DONE qty not counted: 6 + 2 of BOM 8 is fine although a DONE WO holds 4 more', async () => {
+      const { prisma, svc } = setup({ qtyPlanned: 6, bomQty: 8 })
+      prisma.work_order_mark.findMany = findMany
+      await expect(svc.acceptNewVersion(1, 'tester', { bom_assembly_id: 100, target_assembly_id: 200, apply_to_other_wos: true } as any)).resolves.toBeDefined()
+    })
   })
 
   // Fix round 1 (finding 2): apply_to_other_wos moves siblings in every
