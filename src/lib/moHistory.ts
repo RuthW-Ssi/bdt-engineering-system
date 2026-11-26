@@ -41,8 +41,8 @@ function parsePart(text: string): PartRow | null {
 
 function kindOf(from: string, to: string, title: string): HistoryKind {
   if (from !== to) return 'status'
-  // MO follows the BOM (2026-11-26): sync rows and the Acknowledge row
-  if (title.startsWith('อัปเดตตาม BOM') || title.startsWith('รับทราบ BOM update')) return 'bomupdate'
+  // MO follows the BOM (2026-11-26): create-from-BOM, sync rows and the Acknowledge row
+  if (title.startsWith('อัปเดตตาม BOM') || title.startsWith('สร้าง MO จาก BOM') || title.startsWith('รับทราบ BOM update')) return 'bomupdate'
   if (title.startsWith('สร้าง MO')) return 'create'
   if (title.startsWith('เพิ่มข้อมูลจาก')) return 'upload'
   if (title.startsWith('เทียบกับ BOM จริง')) return 'bom'

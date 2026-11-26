@@ -26,9 +26,10 @@ const decision = (over: Partial<BomDecision> = {}): BomDecision => ({
 })
 const updates = (over: Partial<BomUpdates> = {}): BomUpdates => ({ decisions: [], done_wo_info: [], info: [], badge: 0, ...over })
 
-function renderModal(data: BomUpdates) {
+function renderModal(data: BomUpdates, wosPending = false) {
   vi.mocked(getBomUpdates).mockResolvedValue(data)
-  vi.mocked(getWos).mockResolvedValue([
+  if (wosPending) vi.mocked(getWos).mockReturnValue(new Promise(() => {}))
+  else vi.mocked(getWos).mockResolvedValue([
     { id: 1, sequence: 100, wo_code: 'WO-001' }, { id: 2, sequence: 100, wo_code: 'WO-002' },
   ] as unknown as Awaited<ReturnType<typeof getWos>>)
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
@@ -42,11 +43,17 @@ describe('BomUpdateModal', () => {
     renderModal(updates({ decisions: [decision()], badge: 1 }))
     expect(await screen.findByText('WO-001')).toBeInTheDocument()
     expect(screen.getByText('Needs a decision')).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: 'Accept' })).toBeEnabled()
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Accept' })).toBeEnabled())
     expect(screen.getByRole('button', { name: 'Remove from WO' })).toBeEnabled()
     expect(screen.getByText('6000')).toBeInTheDocument()
     expect(screen.getByText('6100')).toBeInTheDocument()
     expect(screen.getByText('p9')).toBeInTheDocument()
+  })
+
+  it('Accept waits for the WO list (operations decide the qty total)', async () => {
+    renderModal(updates({ decisions: [decision()], badge: 1 }), true)
+    expect(await screen.findByText('WO-001')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Accept' })).toBeDisabled()
   })
 
   it('removed mark shows Remove only', async () => {
@@ -72,7 +79,8 @@ describe('BomUpdateModal', () => {
       ],
       badge: 2,
     }))
-    fireEvent.click(await screen.findByRole('button', { name: 'Accept' }))
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Accept' })).toBeEnabled())
+    fireEvent.click(screen.getByRole('button', { name: 'Accept' }))
     const dialog = await screen.findByRole('dialog', { name: /Accept BOM change/ })
     const a = within(dialog).getByLabelText('WO-001 quantity') as HTMLInputElement
     const b = within(dialog).getByLabelText('WO-002 quantity') as HTMLInputElement
@@ -93,7 +101,8 @@ describe('BomUpdateModal', () => {
 
   it('accept shows the server message on 400/409', async () => {
     renderModal(updates({ decisions: [decision()], badge: 1 }))
-    fireEvent.click(await screen.findByRole('button', { name: 'Accept' }))
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Accept' })).toBeEnabled())
+    fireEvent.click(screen.getByRole('button', { name: 'Accept' }))
     const dialog = await screen.findByRole('dialog', { name: /Accept BOM change/ })
     vi.mocked(acceptNewVersion).mockRejectedValue(Object.assign(new Error('x'), {
       isAxiosError: true, response: { status: 409, data: { message: 'BOM เปลี่ยนอีกแล้ว — เปิด BOM update ใหม่' } },
@@ -107,6 +116,7 @@ describe('BomUpdateModal', () => {
     expect(await screen.findByText('For information')).toBeInTheDocument()
     vi.mocked(ackBomUpdates).mockResolvedValue(updates())
     fireEvent.click(screen.getByRole('button', { name: 'Acknowledge' }))
-    await waitFor(() => expect(ackBomUpdates).toHaveBeenCalledWith(7))
+    // the newest information the user saw — a later update stays unseen
+    await waitFor(() => expect(ackBomUpdates).toHaveBeenCalledWith(7, '2026-11-26T03:00:00Z'))
   })
 })

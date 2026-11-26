@@ -31,6 +31,7 @@ import { CreateMoDto, LinkBomDto, MergePreshopDto, UpdatePreshopPartsDto } from 
 import { UpdateMoDto } from './dto/update-mo.dto'
 import { ChangeStatusDto } from './dto/change-status.dto'
 import { UpdateMoActualDatesDto } from './dto/update-actual-dates.dto'
+import { AckBomUpdatesDto } from './dto/ack-bom-updates.dto'
 import { CreateWoDto, PreviewWoDto } from './dto/create-wo.dto'
 import { CreateMoPartDto, UpdateMoPartDto } from './dto/create-mo-part.dto'
 import { MoPartService } from './mo-part/mo-part.service'
@@ -175,9 +176,9 @@ export class ManufacturingOrderController {
 
   @Post(':id/bom-updates/ack')
   @RequiresPermission('orders', 'update')
-  @ApiOperation({ summary: 'Acknowledge the BOM update information (bom_ack_at = now, logged in History); decisions stay open' })
-  ackBomUpdates(@Param('id', ParseIntPipe) id: number, @CurrentUser() user: JwtPayload) {
-    return this.svc.ackBomUpdates(id, user.login)
+  @ApiOperation({ summary: 'Acknowledge the BOM update information (bom_ack_at = seen_until or now, logged in History); decisions stay open' })
+  ackBomUpdates(@Param('id', ParseIntPipe) id: number, @Body() dto: AckBomUpdatesDto, @CurrentUser() user: JwtPayload) {
+    return this.svc.ackBomUpdates(id, user.login, dto.seen_until)
   }
 
   @Get('zone-check')

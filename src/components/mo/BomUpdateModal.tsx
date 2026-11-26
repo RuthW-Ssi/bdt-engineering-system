@@ -105,7 +105,7 @@ export function BomUpdateModal({ moId, canWrite, operations = [], onClose }: {
     qc.invalidateQueries({ queryKey: ['wo'] })
   }
   const ack = useMutation({
-    mutationFn: () => ackBomUpdates(moId),
+    mutationFn: (seenUntil?: string) => ackBomUpdates(moId, seenUntil),
     onSuccess: (next: BomUpdates) => {
       qc.setQueryData(bomUpdatesKey(moId), next)
       qc.invalidateQueries({ queryKey: ['mo', 'list'] })
@@ -161,7 +161,8 @@ export function BomUpdateModal({ moId, canWrite, operations = [], onClose }: {
                       {g.first.new_qty != null && <span style={{ fontSize: 12, color: '#666' }}>BOM qty {g.first.new_qty}</span>}
                       <div style={{ flex: 1 }} />
                       {canWrite && g.first.target_assembly_id != null && (
-                        <button type="button" onClick={() => setAccepting(g)} style={btn('#1E6B36')}>Accept</button>
+                        // waits for the WO list: the qty total is per operation
+                        <button type="button" disabled={!wos} onClick={() => setAccepting(g)} style={btn('#1E6B36', !wos)}>Accept</button>
                       )}
                     </div>
                     <Changes d={g.first} />
@@ -212,7 +213,7 @@ export function BomUpdateModal({ moId, canWrite, operations = [], onClose }: {
 
         <div className="flex items-center justify-end" style={{ gap: 8, padding: '12px 20px', background: '#fff', borderTop: '1px solid #E8E8E8', borderRadius: '0 0 10px 10px' }}>
           {canWrite && info.length > 0 && (
-            <button type="button" onClick={() => ack.mutate()} disabled={ack.isPending} style={btn('#185FA5', ack.isPending)}>
+            <button type="button" onClick={() => ack.mutate(info.reduce<string | undefined>((m, r) => (!m || Date.parse(r.at) > Date.parse(m) ? r.at : m), undefined))} disabled={ack.isPending} style={btn('#185FA5', ack.isPending)}>
               {ack.isPending ? 'Saving…' : 'Acknowledge'}
             </button>
           )}

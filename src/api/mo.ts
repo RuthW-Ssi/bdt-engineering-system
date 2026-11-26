@@ -779,8 +779,9 @@ export const bomUpdatesKey = (moId: number) => ['mo', moId, 'bom-updates'] as co
 export async function getBomUpdates(id: number): Promise<BomUpdates> {
   return (await apiClient.get(`/mo/${id}/bom-updates`)).data
 }
-export async function ackBomUpdates(id: number): Promise<BomUpdates> {
-  return (await apiClient.post(`/mo/${id}/bom-updates/ack`)).data
+// seenUntil: the newest information time the user saw — anything later stays unseen
+export async function ackBomUpdates(id: number, seenUntil?: string): Promise<BomUpdates> {
+  return (await apiClient.post(`/mo/${id}/bom-updates/ack`, seenUntil ? { seen_until: seenUntil } : {})).data
 }
 
 export async function getBomCompare(id: number): Promise<BomCompare> {

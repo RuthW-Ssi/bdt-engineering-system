@@ -1332,12 +1332,15 @@ export class ManufacturingOrderService {
     return bomUpdates(this.prisma, this.lineage, mo)
   }
 
-  /** Acknowledge: clears the information items from the badge; decisions stay. */
-  async ackBomUpdates(id: number, userName: string): Promise<BomUpdates> {
+  /** Acknowledge: clears the information items from the badge; decisions stay.
+   *  `seenUntil` (newest item the user saw) keeps later updates unseen; never later than now. */
+  async ackBomUpdates(id: number, userName: string, seenUntil?: string): Promise<BomUpdates> {
     const mo = await this.requireMo(id)
     if (mo.kind !== 'ASSEMBLY' || mo.status === 'CANCELLED') throw new BadRequestException(`MO ${mo.mo_code} has no BOM updates to acknowledge`)
     await this.prisma.$transaction(async (tx) => {
-      await tx.manufacturing_order.update({ where: { id }, data: { bom_ack_at: new Date() } })
+      const now = new Date()
+      const seen = seenUntil ? new Date(seenUntil) : null
+      await tx.manufacturing_order.update({ where: { id }, data: { bom_ack_at: seen && seen < now ? seen : now } })
       await tx.mo_status_history.create({ data: { mo_id: id, from_status: mo.status, to_status: mo.status, changed_by: userName, reason: BOM_ACK_REASON } })
     })
     return this.getBomUpdates(id)

@@ -713,6 +713,18 @@ describe('ManufacturingOrderService — BOM updates', () => {
     expect(r.badge).toBe(1)
   })
 
+  // Task 8 fix round 1: an update that lands while the modal is open must stay unseen
+  it('ack with seen_until stamps that time (never later than now); without it, now', async () => {
+    const { svc, tx } = make(MO)
+    await svc.ackBomUpdates(7, 'tao', '2026-11-26T03:00:00.000Z')
+    expect(tx.manufacturing_order.update).toHaveBeenCalledWith({ where: { id: 7 }, data: { bom_ack_at: new Date('2026-11-26T03:00:00.000Z') } })
+    const before = Date.now()
+    await svc.ackBomUpdates(7, 'tao', '2999-01-01T00:00:00.000Z')
+    const future = tx.manufacturing_order.update.mock.calls[1][0].data.bom_ack_at as Date
+    expect(future.getTime()).toBeGreaterThanOrEqual(before)
+    expect(future.getTime()).toBeLessThanOrEqual(Date.now())
+  })
+
   it('MO list rows gain bom_update_badge (non-CANCELLED ASSEMBLY MOs only); line count leaves removed lines out', async () => {
     const { svc, prisma } = make(MO)
     const rows = await svc.findAll({})

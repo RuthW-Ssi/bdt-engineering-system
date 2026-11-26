@@ -78,7 +78,8 @@ describe('historyView', () => {
   it('"อัปเดตตาม BOM rev 2: L 6000 → 6100" → kind bomupdate', () => {
     expect(historyView(row('อัปเดตตาม BOM rev 2: L 6000 → 6100')).kind).toBe('bomupdate')
     expect(historyView(row('รับทราบ BOM update')).kind).toBe('bomupdate')
-    expect(historyView(row('สร้าง MO จาก BOM Pre-shop rev 1: เพิ่ม BUH1 (ชุด 2)')).kind).toBe('create')
+    expect(historyView(row('สร้าง MO จาก BOM Pre-shop rev 1: เพิ่ม BUH1 (ชุด 2)')).kind).toBe('bomupdate')
+    expect(historyView(row('สร้าง MO (Pre-shop)')).kind).toBe('create')
   })
 
   it('a BOM update: mark values incl. rev, parts, removed mark and type flip as lines', () => {
