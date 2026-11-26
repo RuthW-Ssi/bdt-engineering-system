@@ -1563,7 +1563,6 @@ export class WorkOrdersService {
     const qtyFor = (woId: number, current: Prisma.Decimal | number) => qtyByWo.get(woId) ?? Number(current)
     const newQtyPlanned = qtyFor(id, mark.qty_planned)
     const newBomQty = latestAsm.qty == null ? null : Number(latestAsm.qty)
-    if (newBomQty != null) await this.assertWithinBomQty(wo, mark.id, originalBomAssemblyId, latestAsm.id, newQtyPlanned, others, qtyFor, newBomQty)
 
     // 2026-09-23: qty_reusable → QC breakdown, same "provided" distinction as
     // removeMark() (a deliberate all-zero breakdown is valid, not missing).
@@ -1657,6 +1656,9 @@ export class WorkOrdersService {
     }
 
     await this.prisma.$transaction(async (tx) => {
+      // Read + checked inside the tx, rows locked (fix round 1): a concurrent
+      // accept / WO create can't slip a qty past the total.
+      if (newBomQty != null) await this.assertWithinBomQty(tx, wo, mark.id, originalBomAssemblyId, latestAsm.id, newQtyPlanned, others, qtyFor, newBomQty)
       await tx.work_order_mark.update({
         where: { id: mark.id },
         data: {
@@ -1764,10 +1766,14 @@ export class WorkOrdersService {
     return { latestAsm, latestDispatchId: latestAsm.dispatch_id, deltaTypes: renamedTo ? ['RENAMED', ...cmp.delta_types] : cmp.delta_types, renamedTo }
   }
 
-  /** Decision 14: Σ qty_planned of this mark across the MO's WOs of the same
-   *  operation (non-removed marks on non-CANCELLED WOs, on the original or the
-   *  new row), as it will be after the accept, must not exceed the new BOM qty. */
+  /** Decision 14: per operation, Σ qty_planned of this mark across the MO's WOs
+   *  (non-removed marks on non-CANCELLED WOs, on the original or the new row), as
+   *  it will be after the accept, must not exceed the new BOM qty. Checked for
+   *  this WO's operation and every operation a moved sibling is on (fix round 1).
+   *  The MO row is locked like WO create (wo-auto-create.service.ts), then the
+   *  counted mark rows, so the total can't change under the check. */
   private async assertWithinBomQty(
+    tx: Prisma.TransactionClient,
     wo: { mo_id: number; source_routing_op_id: number | null },
     markId: number,
     originalId: number,
@@ -1777,17 +1783,26 @@ export class WorkOrdersService {
     qtyFor: (woId: number, current: Prisma.Decimal | number) => number,
     bomQty: number,
   ) {
-    const pool = await this.prisma.work_order_mark.findMany({
-      where: { removed_at: null, bom_assembly_id: { in: [originalId, newId] }, work_order: { mo_id: wo.mo_id, source_routing_op_id: wo.source_routing_op_id, status: { not: 'CANCELLED' } } },
-      select: { id: true, work_order_id: true, qty_planned: true },
+    await tx.$queryRaw`SELECT id FROM manufacturing_order WHERE id = ${wo.mo_id} FOR UPDATE`
+    await tx.$queryRaw`SELECT wm.id FROM work_order_mark wm JOIN work_order w ON w.id = wm.work_order_id
+      WHERE w.mo_id = ${wo.mo_id} AND wm.bom_assembly_id IN (${originalId}, ${newId}) AND wm.removed_at IS NULL AND w.status <> 'CANCELLED'
+      FOR UPDATE OF wm`
+    const pool = await tx.work_order_mark.findMany({
+      where: { removed_at: null, bom_assembly_id: { in: [originalId, newId] }, work_order: { mo_id: wo.mo_id, status: { not: 'CANCELLED' } } },
+      select: { id: true, work_order_id: true, qty_planned: true, work_order: { select: { source_routing_op_id: true } } },
     })
     const movedIds = new Set(moved.map(m => m.id))
-    let total = newQty
+    const checked = new Set<number | null>([wo.source_routing_op_id])
+    const totals = new Map<number | null, number>([[wo.source_routing_op_id, newQty]])
     for (const m of pool) {
       if (m.id === markId) continue
-      total += movedIds.has(m.id) ? qtyFor(m.work_order_id, m.qty_planned) : Number(m.qty_planned)
+      const op = m.work_order.source_routing_op_id
+      if (movedIds.has(m.id)) checked.add(op)
+      totals.set(op, (totals.get(op) ?? 0) + (movedIds.has(m.id) ? qtyFor(m.work_order_id, m.qty_planned) : Number(m.qty_planned)))
     }
-    if (total > bomQty + 1e-9) throw new BadRequestException(`จำนวนรวมเกิน BOM ใหม่ (${bomQty}) — ระบุจำนวนแต่ละ WO`)
+    for (const op of checked) {
+      if ((totals.get(op) ?? 0) > bomQty + 1e-9) throw new BadRequestException(`จำนวนรวมเกิน BOM ใหม่ (${bomQty}) — ระบุจำนวนแต่ละ WO`)
+    }
   }
 
   /**
@@ -2050,13 +2065,24 @@ export class WorkOrdersService {
       activeByKey.set(keyOf(a.assembly_mark, a.dispatch.project_id, a.dispatch.zone_id, a.dispatch.sub_zone_id), a)
     }
 
+    // Ruling 12 (MO follows the BOM): only MO-page pre-shop (revision 0) is
+    // "decided on the MO"; a BOM-page pre-shop row (revision ≥ 1) resolves its
+    // latest through successorOf, same as compareAssemblyToLatest (renames too).
+    // One lookup per such row, cached — these rows are few.
+    const bomPreshop = new Map<number, ReturnType<WorkOrdersService['compareAssemblyToLatest']>>()
     const outdated = new Set<number>()
     for (const r of rows) {
       for (const m of r.marks) {
         const d = m.bom_assembly.dispatch
         const key = keyOf(m.bom_assembly.assembly_mark, d.project_id, d.zone_id, d.sub_zone_id)
-        const latest = d.source === 'PRE_SHOP' ? m.bom_assembly : activeByKey.get(key) ?? null // pre-shop: decided on the MO
-        const cmp = this.classifyAssemblyDelta(m.bom_assembly, latest)
+        let cmp
+        if (d.source === 'PRE_SHOP' && d.revision >= 1) {
+          if (!bomPreshop.has(m.bom_assembly.id)) bomPreshop.set(m.bom_assembly.id, this.compareAssemblyToLatest(m.bom_assembly, d))
+          cmp = await bomPreshop.get(m.bom_assembly.id)!
+        } else {
+          const latest = d.source === 'PRE_SHOP' ? m.bom_assembly : activeByKey.get(key) ?? null // MO pre-shop: decided on the MO
+          cmp = this.classifyAssemblyDelta(m.bom_assembly, latest)
+        }
         if (cmp.is_outdated && this.isSignificantDelta(cmp)) {
           outdated.add(r.id)
           break

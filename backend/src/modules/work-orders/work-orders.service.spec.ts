@@ -400,6 +400,28 @@ describe('WorkOrdersService.findAll — is_outdated badge (batched, multi-mark)'
     expect(result.find((w: any) => w.id === 1)?.is_outdated).toBe(false)
   })
 
+  // Fix round 1 (finding 1, ruling 12): only MO-page pre-shop (revision 0) is
+  // "decided on the MO"; a BOM-page pre-shop row resolves via successorOf.
+  it('WO on a superseded BOM-page pre-shop row (rev ≥ 1) is outdated; a rev-0 pre-shop row still is not', async () => {
+    const own = { id: 100, dispatch_id: 10, assembly_mark: 'WH-MA-001', qty: 2, weight_kg: 100, surface_area_m2: 5, length_mm: 1000, width_mm: 200, height_mm: 50, attributes: {}, rev: 1, rev_source: 'NEW' }
+    const run = async (revision: number) => {
+      const row = makeRow({ marks: [markRow({ bom_assembly: { ...own, dispatch: { project_id: 1, zone_id: 1, sub_zone_id: null, source: 'PRE_SHOP', revision } } })] })
+      const prisma: any = makePrisma([row], [])
+      prisma.bom_dispatch = { findUnique: jest.fn().mockResolvedValue({ source: 'PRE_SHOP', revision }) }
+      prisma.bom_assembly.findFirst = jest.fn().mockResolvedValue({ ...own, id: 200, dispatch_id: 20, rev: 2 })
+      const lineage = { successorOf: jest.fn().mockResolvedValue({ kind: 'replaced', row: { id: 200, assembly_mark: 'WH-MA-001', slot: null, dispatch_id: 20, source: 'PRE_SHOP', qty: 2 }, renameIds: [] }) }
+      const svc = new WorkOrdersService(prisma, makeAutoCreate() as any, {} as any, undefined, lineage as any)
+      const result = await svc.findAll({})
+      return { outdated: result.find((w: any) => w.id === 1)?.is_outdated, lineage }
+    }
+    const rev1 = await run(1)
+    expect(rev1.outdated).toBe(true)
+    expect(rev1.lineage.successorOf).toHaveBeenCalledWith(expect.anything(), 100)
+    const rev0 = await run(0)
+    expect(rev0.outdated).toBe(false)
+    expect(rev0.lineage.successorOf).not.toHaveBeenCalled()
+  })
+
   it('flags a WO as outdated when its (only) mark genuinely changed (qty decreased)', async () => {
     const row = makeRow()
     const activeAssemblies = [
@@ -557,6 +579,7 @@ describe('WorkOrdersService.acceptNewVersion (per-mark)', () => {
       bom_mark_rename: { findMany: jest.fn().mockResolvedValue([]), updateMany: jest.fn() },
       work_order_event: { create: jest.fn() },
       $transaction: jest.fn().mockImplementation(async (cb: any) => cb(prisma)),
+      $queryRaw: jest.fn().mockResolvedValue([]),
     }
     return prisma
   }
@@ -739,7 +762,7 @@ describe('WorkOrdersService.acceptNewVersion (per-mark)', () => {
     const mark = makeMark()
     const latestAsm = { ...mark.bom_assembly, id: 200, dispatch_id: 20, qty: 13 }
     const prisma = makePrisma(mark, latestAsm, { mo_id: 10 })
-    const otherMark = { id: 2, work_order_id: 2, bom_assembly_id: 100, qty_planned: 5 }
+    const otherMark = { id: 2, work_order_id: 2, bom_assembly_id: 100, qty_planned: 5, work_order: { source_routing_op_id: undefined } }
     prisma.work_order_mark.findMany = jest.fn().mockResolvedValue([otherMark])
     const autoCreate = makeAutoCreate()
     const svc = new WorkOrdersService(prisma, autoCreate as any, {} as any)
@@ -812,13 +835,14 @@ describe('WorkOrdersService.acceptNewVersion — target successor + qty per WO (
       bom_mark_rename: { findMany: jest.fn().mockResolvedValue([]), updateMany: jest.fn() },
       work_order_event: { create: jest.fn() },
       $transaction: jest.fn().mockImplementation(async (cb: any) => cb(prisma)),
+      $queryRaw: jest.fn().mockResolvedValue([]),
     }
     const lineage = { successorOf: jest.fn().mockResolvedValue(opts.successor ?? { kind: 'replaced', row: { ...SUCCESSOR, qty: opts.bomQty ?? 8 }, renameIds: [] }) }
     const svc = new WorkOrdersService(prisma, makeAutoCreate() as any, {} as any, undefined, lineage as any)
     jest.spyOn(svc, 'findOne').mockResolvedValue({ id: 1 } as any)
     return { prisma, lineage, svc }
   }
-  const other = { id: 2, work_order_id: 2, bom_assembly_id: 100, qty_planned: 4 }
+  const other = { id: 2, work_order_id: 2, bom_assembly_id: 100, qty_planned: 4, work_order: { source_routing_op_id: 7 } }
 
   it('accept with target keeps qty_planned 6', async () => {
     const { prisma, lineage, svc } = setup({ qtyPlanned: 6, bomQty: 10 })
@@ -835,7 +859,7 @@ describe('WorkOrdersService.acceptNewVersion — target successor + qty per WO (
     await expect(svc.acceptNewVersion(1, 'tester', { bom_assembly_id: 100, target_assembly_id: 200, apply_to_other_wos: true } as any))
       .rejects.toThrow(new BadRequestException('จำนวนรวมเกิน BOM ใหม่ (8) — ระบุจำนวนแต่ละ WO'))
     expect(prisma.work_order_mark.findMany).toHaveBeenCalledWith(expect.objectContaining({
-      where: { removed_at: null, bom_assembly_id: { in: [100, 200] }, work_order: { mo_id: 10, source_routing_op_id: 7, status: { not: 'CANCELLED' } } },
+      where: { removed_at: null, bom_assembly_id: { in: [100, 200] }, work_order: { mo_id: 10, status: { not: 'CANCELLED' } } },
     }))
     expect(prisma.work_order_mark.update).not.toHaveBeenCalled()
   })
@@ -878,6 +902,42 @@ describe('WorkOrdersService.acceptNewVersion — target successor + qty per WO (
     await svc.acceptNewVersion(1, 'tester', { bom_assembly_id: 100, target_assembly_id: 200 } as any)
     expect(prisma.work_order_event.create.mock.calls[0][0].data.changes).toContainEqual({ field: 'assembly_mark', old: 'WH-CO-001', new: 'WH-CO-009' })
     expect(prisma.bom_mark_rename.updateMany).toHaveBeenCalledWith(expect.objectContaining({ where: expect.objectContaining({ id: { in: [41] } }) }))
+  })
+
+  // Fix round 1 (finding 2): apply_to_other_wos moves siblings in every
+  // operation, so the total is checked per operation.
+  it('total per operation: FAB 6+4, PAINT 10, BOM → 8 — PAINT over → 400; with WO3:8 → ok', async () => {
+    const marks = [
+      { id: 1, work_order_id: 1, bom_assembly_id: 100, qty_planned: 6, work_order: { source_routing_op_id: 7 } },
+      { id: 2, work_order_id: 2, bom_assembly_id: 100, qty_planned: 4, work_order: { source_routing_op_id: 7 } },
+      { id: 3, work_order_id: 3, bom_assembly_id: 100, qty_planned: 10, work_order: { source_routing_op_id: 8 } },
+    ]
+    const run = async (qty_by_wo: any[]) => {
+      const { prisma, svc } = setup({ qtyPlanned: 6, bomQty: 8 })
+      prisma.work_order_mark.findMany = jest.fn(({ where }: any) => Promise.resolve(
+        where.work_order_id ? marks.filter(m => m.work_order_id !== 1) : marks))
+      await svc.acceptNewVersion(1, 'tester', { bom_assembly_id: 100, target_assembly_id: 200, apply_to_other_wos: true, qty_by_wo } as any)
+      return prisma
+    }
+    await expect(run([{ work_order_id: 1, qty: 5 }, { work_order_id: 2, qty: 3 }]))
+      .rejects.toThrow(new BadRequestException('จำนวนรวมเกิน BOM ใหม่ (8) — ระบุจำนวนแต่ละ WO'))
+    const ok = await run([{ work_order_id: 1, qty: 5 }, { work_order_id: 2, qty: 3 }, { work_order_id: 3, qty: 8 }])
+    expect(ok.work_order_mark.update).toHaveBeenCalledWith(expect.objectContaining({ where: { id: 3 }, data: expect.objectContaining({ qty_planned: 8 }) }))
+  })
+
+  // Fix round 1 (finding 3): the total is read inside the accept transaction,
+  // with the MO row and the counted mark rows locked.
+  it('reads the total inside the transaction after locking the MO and the mark rows', async () => {
+    const { prisma, svc } = setup({ qtyPlanned: 6, bomQty: 8 })
+    const order: string[] = []
+    prisma.$transaction = jest.fn(async (cb: any) => { order.push('tx'); return cb(prisma) })
+    prisma.$queryRaw = jest.fn(async () => { order.push('lock'); return [] })
+    prisma.work_order_mark.findMany = jest.fn(async () => { order.push('pool'); return [] })
+    await svc.acceptNewVersion(1, 'tester', { bom_assembly_id: 100, target_assembly_id: 200 } as any)
+    expect(order.slice(0, 4)).toEqual(['tx', 'lock', 'lock', 'pool'])
+    const sqls = prisma.$queryRaw.mock.calls.map((c: any[]) => c[0].join('?'))
+    expect(sqls[0]).toMatch(/FROM manufacturing_order WHERE id = \? FOR UPDATE/)
+    expect(sqls[1]).toMatch(/FROM work_order_mark[\s\S]*FOR UPDATE/)
   })
 
   it('qty_by_wo naming a WO outside this accept → 400', async () => {
@@ -947,6 +1007,7 @@ describe('WorkOrdersService.done (per-mark array)', () => {
       work_order_mark: { update: jest.fn() },
       work_order_event: { create: jest.fn() },
       $transaction: jest.fn().mockImplementation(async (cb: any) => cb(prisma)),
+      $queryRaw: jest.fn().mockResolvedValue([]),
     }
     prisma.work_order.updateMany = statusGuard(prisma)
     return prisma
@@ -1272,6 +1333,7 @@ describe('WorkOrdersService.cancel (whole WO, per-mark array)', () => {
       },
       work_order_event: { create: jest.fn() },
       $transaction: jest.fn().mockImplementation(async (cb: any) => cb(prisma)),
+      $queryRaw: jest.fn().mockResolvedValue([]),
     }
     prisma.work_order.updateMany = statusGuard(prisma)
     return prisma
@@ -1492,6 +1554,7 @@ describe('WorkOrdersService.cancel — cascades to sibling WOs sharing a mark', 
       },
       work_order_event: { create: jest.fn() },
       $transaction: jest.fn().mockImplementation(async (cb: any) => cb(prisma)),
+      $queryRaw: jest.fn().mockResolvedValue([]),
     }
     prisma.work_order.updateMany = statusGuard(prisma)
     return prisma
@@ -1679,6 +1742,7 @@ describe('WorkOrdersService.removeMark', () => {
       work_order_event: { create: jest.fn() },
       bom_assembly: { findUnique: jest.fn().mockResolvedValue(targetAssembly) },
       $transaction: jest.fn().mockImplementation(async (cb: any) => cb(prisma)),
+      $queryRaw: jest.fn().mockResolvedValue([]),
     }
     return prisma
   }
@@ -1878,6 +1942,7 @@ describe('WorkOrdersService — manual hold/resume', () => {
       work_order: { findUnique: jest.fn().mockResolvedValue(wo), update: jest.fn() },
       work_order_event: { create: jest.fn() },
       $transaction: jest.fn().mockImplementation(async (cb: any) => cb(prisma)),
+      $queryRaw: jest.fn().mockResolvedValue([]),
     }
     prisma.work_order.updateMany = statusGuard(prisma)
     return prisma
@@ -1997,6 +2062,7 @@ describe('WorkOrdersService.transition — start seeds qty_not_started', () => {
       work_order_event: { create: jest.fn() },
       work_order_mark: { findMany: jest.fn().mockResolvedValue(marks), update: jest.fn() },
       $transaction: jest.fn().mockImplementation(async (cb: any) => cb(prisma)),
+      $queryRaw: jest.fn().mockResolvedValue([]),
     }
     prisma.work_order.updateMany = statusGuard(prisma)
     return prisma
@@ -2266,6 +2332,7 @@ describe('WorkOrdersService.updateMarkProgress (2026-10-05)', () => {
       },
       work_order_event: { create: jest.fn() },
       $transaction: jest.fn().mockImplementation(async (cb: any) => cb(prisma)),
+      $queryRaw: jest.fn().mockResolvedValue([]),
     }
     return prisma
   }
@@ -2482,7 +2549,7 @@ describe('WorkOrdersService — mark renamed in the BOM (2026-10-21)', () => {
     const renamed = { ...mark.bom_assembly, id: 200, dispatch_id: 20, assembly_mark: '3WH-CO-001', qty: 20 }
     const prisma: any = {
       work_order: { findUnique: jest.fn().mockResolvedValue({ id: 1, mo_id: 10 }) },
-      work_order_mark: { findFirst: jest.fn().mockResolvedValue(mark), update: jest.fn(), findMany: jest.fn().mockResolvedValue([{ bom_assembly_id: 200, qty_planned: 5 }]) },
+      work_order_mark: { findFirst: jest.fn().mockResolvedValue(mark), update: jest.fn(), findMany: jest.fn().mockResolvedValue([{ bom_assembly_id: 200, qty_planned: 5, work_order: { source_routing_op_id: null } }]) },
       bom_dispatch: { findUnique: jest.fn().mockResolvedValue(makeDispatch(10, new Date('2026-01-01'))) },
       bom_assembly: { findFirst: jest.fn(({ where }: any) => Promise.resolve(where.id === 200 || where.assembly_mark === '3WH-CO-001' ? renamed : null)) },
       bom_assembly_part: { findMany: jest.fn(({ where }: any) => Promise.resolve(where.assembly_id === 100
@@ -2496,6 +2563,7 @@ describe('WorkOrdersService — mark renamed in the BOM (2026-10-21)', () => {
       },
       work_order_event: { create: jest.fn() },
       $transaction: jest.fn(async (cb: any) => cb(prisma)),
+      $queryRaw: jest.fn().mockResolvedValue([]),
     }
     return prisma
   }
@@ -2672,7 +2740,7 @@ describe('WorkOrdersService — mark renamed in the BOM, fix round 1', () => {
     const renamed = { ...mark.bom_assembly, id: 200, dispatch_id: 20, assembly_mark: '3WH-CO-001', qty: 20 }
     const prisma: any = {
       work_order: { findUnique: jest.fn().mockResolvedValue({ id: 1, mo_id: 10 }) },
-      work_order_mark: { findFirst: jest.fn().mockResolvedValue(mark), update: jest.fn(), findMany: jest.fn().mockResolvedValue([{ bom_assembly_id: 200, qty_planned: 5 }]) },
+      work_order_mark: { findFirst: jest.fn().mockResolvedValue(mark), update: jest.fn(), findMany: jest.fn().mockResolvedValue([{ bom_assembly_id: 200, qty_planned: 5, work_order: { source_routing_op_id: null } }]) },
       bom_dispatch: { findUnique: jest.fn().mockResolvedValue(makeDispatch(10, new Date('2026-01-01'))) },
       bom_assembly: { findFirst: jest.fn(({ where }: any) => Promise.resolve(where.id === 200 || where.assembly_mark === '3WH-CO-001' ? renamed : null)) },
       bom_assembly_part: { findMany: jest.fn(({ where }: any) => Promise.resolve(where.assembly_id === 100
@@ -2686,6 +2754,7 @@ describe('WorkOrdersService — mark renamed in the BOM, fix round 1', () => {
       },
       work_order_event: { create: jest.fn() },
       $transaction: jest.fn(async (cb: any) => cb(prisma)),
+      $queryRaw: jest.fn().mockResolvedValue([]),
     }
     return prisma
   }
@@ -2776,7 +2845,7 @@ describe('WorkOrdersService — mark renamed in the BOM, fix round 1', () => {
       { id: 601, work_order_id: 2, bom_assembly_part_id: 12, updated_by: 'boss', qty: 3, weight_kg: 3 },
     ]
     const prisma = makeAcceptPrisma(mark, woParts)
-    prisma.work_order_mark.findMany = jest.fn().mockResolvedValue([{ id: 55, work_order_id: 2, bom_assembly_id: 100, qty_planned: 5 }])
+    prisma.work_order_mark.findMany = jest.fn().mockResolvedValue([{ id: 55, work_order_id: 2, bom_assembly_id: 100, qty_planned: 5, work_order: { source_routing_op_id: null } }])
     const alias = renamesOf(ASM_RENAME, PART_RENAME)
     const svc = new WorkOrdersService(prisma, makeAutoCreate() as any, {} as any, alias as any)
     jest.spyOn(svc, 'findOne').mockResolvedValue({ id: 1 } as any)
