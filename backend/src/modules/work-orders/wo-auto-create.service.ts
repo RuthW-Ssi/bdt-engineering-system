@@ -2,6 +2,7 @@ import { BadRequestException, Injectable, NotFoundException } from '@nestjs/comm
 import { Prisma } from '@prisma/client'
 import { computeActivityDurationRaw } from './activity-duration.util'
 import { opBelongsToMo } from '../manufacturing-orders/preshop/preshop-op'
+import { BomLineageService } from '../mark-rename/bom-lineage.service'
 import { evalFormulaExpr } from './consume-formula.util'
 
 /**
@@ -27,7 +28,8 @@ import { evalFormulaExpr } from './consume-formula.util'
  */
 @Injectable()
 export class WorkOrderAutoCreateService {
-  constructor() {}
+  // MO follows the BOM (ruling 21): marks pending a BOM update decision count in the budget
+  constructor(private readonly lineage: BomLineageService = new BomLineageService()) {}
 
   /**
    * Creates a NEW work_order for (moId, operationId) and adds a `work_order_mark` row
@@ -433,7 +435,24 @@ export class WorkOrderAutoCreateService {
       },
       select: { qty_planned: true },
     })
-    const committed = others.reduce((sum, o) => sum + Number(o.qty_planned), 0)
+    let committed = others.reduce((sum, o) => sum + Number(o.qty_planned), 0)
+
+    // MO follows the BOM (ruling 21): a mark still on a row this row replaced
+    // (the BOM update decision is pending) holds its qty too
+    const pending = await client.work_order_mark.findMany({
+      where: {
+        removed_at: null, NOT: { bom_assembly_id: bomAssemblyId }, bom_assembly: { status: { not: 'ACTIVE' } },
+        work_order: { mo_id: moId, source_routing_op_id: operationId, status: { not: 'CANCELLED' } },
+      },
+      select: { bom_assembly_id: true, qty_planned: true },
+    })
+    const successorIs = new Map<number, Promise<boolean>>()
+    for (const m of pending) {
+      if (!successorIs.has(m.bom_assembly_id)) {
+        successorIs.set(m.bom_assembly_id, this.lineage.successorOf(client, m.bom_assembly_id).then(s => s.kind === 'replaced' && s.row.id === bomAssemblyId))
+      }
+      if (await successorIs.get(m.bom_assembly_id)) committed += Number(m.qty_planned)
+    }
 
     return { total, committed, remaining: Math.max(0, total - committed) }
   }
