@@ -30,6 +30,19 @@ const key = (s: Scope, k = '') => `${s.projectId}:${s.zoneId}:${s.subZoneId ?? '
 export const isBomVersion = (d: DispatchKind) => d.source === 'BOM_UPLOAD' || (d.source === 'PRE_SHOP' && d.revision >= 1)
 const slotOf = (s: string | null): Slot => (s === 'MAIN' || s === 'ACC' ? s : null)
 
+/** Ruling 16: does a supersession count for an MO with this cutoff? Only when
+ *  the dispatch that superseded the row was uploaded after the cutoff — the
+ *  successor row's own dispatch, or for a dropped row the next BOM version.
+ *  No cutoff, or a time not known → it counts. */
+export async function changedAfterCutoff(
+  lineage: Pick<BomLineageService, 'supersededAt'>, db: Db, assemblyId: number, s: Successor, cutoff: Date | null | undefined,
+): Promise<boolean> {
+  if (s.kind !== 'replaced' && s.kind !== 'gone') return false
+  if (!cutoff) return true
+  const at = s.kind === 'replaced' ? s.row.uploaded_at : await lineage.supersededAt(db, assemblyId)
+  return !at || at.getTime() > cutoff.getTime()
+}
+
 @Injectable()
 export class BomLineageService {
   /** ACTIVE rows of the scope's BOM versions (status ≠ error). allFullShop: no

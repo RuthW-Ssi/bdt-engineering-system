@@ -118,3 +118,30 @@ describe('bomUpdates — cheap', () => {
     expect(db.work_order_mark.findMany.mock.calls[0][0].select.bom_assembly).toEqual({ select: { assembly_mark: true, status: true, dispatch: { select: { source: true, revision: true } } } })
   })
 })
+
+// Ruling 16 (I3): only supersessions by a dispatch uploaded after the MO's cutoff
+describe('bomUpdates — cutoff', () => {
+  const CUT = new Date('2026-11-27T00:00:00Z')
+  function withTimes(at: Date | undefined, goneAt: Date | null = null) {
+    const m = make([mark(1, 10, 100, 'RF10'), mark(2, 10, 101, 'RF7')])
+    m.lineage.successorOf.mockImplementation((_db: unknown, id: number) => Promise.resolve(
+      id === 100 ? { kind: 'replaced', row: { ...row(200, 'RF10', 4), ...(at ? { uploaded_at: at } : {}) }, renameIds: [] } : { kind: 'gone' },
+    ))
+    ;(m.lineage as any).supersededAt = jest.fn().mockResolvedValue(goneAt)
+    return m
+  }
+
+  it('legacy MO whose WO is on a row superseded before the cutoff → no decision', async () => {
+    const { db, lineage } = withTimes(new Date('2026-11-20T00:00:00Z'), new Date('2026-11-20T00:00:00Z'))
+    const r = await bomUpdates(db as any, lineage as any, { id: 7, bom_ack_at: null, bom_cutoff_at: CUT })
+    expect(r.decisions).toEqual([])
+    await expect(openDecisionCount(db as any, lineage as any, 7, CUT)).resolves.toBe(0)
+  })
+
+  it('superseded after the cutoff → decision', async () => {
+    const { db, lineage } = withTimes(new Date('2026-11-28T00:00:00Z'), new Date('2026-11-28T00:00:00Z'))
+    const r = await bomUpdates(db as any, lineage as any, { id: 7, bom_ack_at: null, bom_cutoff_at: CUT })
+    expect(r.decisions.map(d => d.bom_assembly_id)).toEqual([100, 101])
+    await expect(openDecisionCount(db as any, lineage as any, 7, CUT)).resolves.toBe(2)
+  })
+})

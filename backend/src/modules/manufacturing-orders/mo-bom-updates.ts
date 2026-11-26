@@ -1,5 +1,5 @@
 import type { Prisma } from '@prisma/client'
-import type { BomLineageService } from '../mark-rename/bom-lineage.service'
+import { changedAfterCutoff, type BomLineageService } from '../mark-rename/bom-lineage.service'
 import type { FieldChange, PartChange } from '../mark-rename/assembly-diff'
 
 // MO follows the BOM (2026-11-26, wiki features/mo-bom-sync-plan.md §4): what
@@ -25,13 +25,13 @@ export const BOM_CREATE_PREFIX = 'สร้าง MO จาก BOM'
 export const BOM_ACK_REASON = 'รับทราบ BOM update'
 
 type Db = Pick<Prisma.TransactionClient, 'work_order_mark' | 'mo_status_history' | 'bom_assembly' | 'bom_dispatch' | 'bom_mark_rename'>
-type Lineage = Pick<BomLineageService, 'successorOf' | 'diffRows'>
+type Lineage = Pick<BomLineageService, 'successorOf' | 'diffRows' | 'supersededAt'>
 type Change = Pick<DecisionItem, 'target_assembly_id' | 'new_mark' | 'new_qty' | 'fields' | 'parts'>
 
 const num = (v: unknown) => (v == null ? 0 : Number(v))
 
 /** WO marks of the MO whose row needs the factory: [open WOs, DONE WOs]. */
-async function woMarkItems(db: Db, lineage: Lineage, moId: number, openOnly: boolean): Promise<{ open: DecisionItem[]; done: DecisionItem[] }> {
+async function woMarkItems(db: Db, lineage: Lineage, moId: number, cutoff: Date | null | undefined, openOnly: boolean): Promise<{ open: DecisionItem[]; done: DecisionItem[] }> {
   const marks = await db.work_order_mark.findMany({
     where: { removed_at: null, work_order: { mo_id: moId, status: openOnly ? { notIn: ['CANCELLED', 'DONE'] } : { not: 'CANCELLED' } } },
     select: {
@@ -51,6 +51,8 @@ async function woMarkItems(db: Db, lineage: Lineage, moId: number, openOnly: boo
     if (!p) {
       p = (async (): Promise<Change | null> => {
         const s = await lineage.successorOf(db, assemblyId)
+        // ruling 16: a supersession from before the MO's cutoff is no decision
+        if (!(await changedAfterCutoff(lineage, db, assemblyId, s, cutoff))) return null
         if (s.kind === 'gone') return { target_assembly_id: null, new_mark: null, new_qty: null, fields: [], parts: [] }
         if (s.kind !== 'replaced' || s.row.id === assemblyId) return null // mo_owned / current
         const d = await lineage.diffRows(db, assemblyId, s.row.id)
@@ -84,8 +86,8 @@ async function woMarkItems(db: Db, lineage: Lineage, moId: number, openOnly: boo
 
 /** The MO's BOM updates: decisions, DONE-WO information, unacknowledged
  *  History rows of kind BOM update (after bom_ack_at; all when never acked). */
-export async function bomUpdates(db: Db, lineage: Lineage, mo: { id: number; bom_ack_at: Date | null }): Promise<BomUpdates> {
-  const { open, done } = await woMarkItems(db, lineage, mo.id, false)
+export async function bomUpdates(db: Db, lineage: Lineage, mo: { id: number; bom_ack_at: Date | null; bom_cutoff_at?: Date | null }): Promise<BomUpdates> {
+  const { open, done } = await woMarkItems(db, lineage, mo.id, mo.bom_cutoff_at, false)
   const rows = await db.mo_status_history.findMany({
     where: {
       mo_id: mo.id,
@@ -101,6 +103,6 @@ export async function bomUpdates(db: Db, lineage: Lineage, mo: { id: number; bom
 }
 
 /** Open WO decisions — MO Complete waits for 0 (decision 10). */
-export async function openDecisionCount(db: Db, lineage: Lineage, moId: number): Promise<number> {
-  return (await woMarkItems(db, lineage, moId, true)).open.length
+export async function openDecisionCount(db: Db, lineage: Lineage, moId: number, cutoff?: Date | null): Promise<number> {
+  return (await woMarkItems(db, lineage, moId, cutoff, true)).open.length
 }

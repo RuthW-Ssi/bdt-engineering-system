@@ -1360,8 +1360,8 @@ export class ManufacturingOrderService {
   }
 
   /** Open WO decisions — Complete waits for 0 (decision 10). */
-  async openDecisionCount(id: number): Promise<number> {
-    return openDecisionCount(this.prisma, this.lineage, id)
+  async openDecisionCount(id: number, cutoff?: Date | null): Promise<number> {
+    return openDecisionCount(this.prisma, this.lineage, id, cutoff)
   }
 
   /** What an MO created now would get: assemblies and type (null = no BOM yet). */
@@ -1467,7 +1467,7 @@ export class ManufacturingOrderService {
     }
     if (mo.kind === 'ASSEMBLY' && dto.to_status === 'DONE') {
       // Complete waits for every open WO decision of the BOM update (decision 10, 2026-11-26)
-      const open = await this.openDecisionCount(id)
+      const open = await this.openDecisionCount(id, mo.bom_cutoff_at)
       if (open > 0) throw new ConflictException(`ยังมี ${open} mark บน WO ที่ต้องตัดสินใจตาม BOM update — กด "BOM update" ให้เสร็จก่อนปิดงาน`)
       // a legacy MO still holding MO-page pre-shop lines (rev 0) also waits for
       // "เทียบกับ BOM" (2026-10-09, user); the BOM page's versions don't need it

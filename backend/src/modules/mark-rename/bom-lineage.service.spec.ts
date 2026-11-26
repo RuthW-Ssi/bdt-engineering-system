@@ -1,4 +1,4 @@
-import { BomLineageService, type CurrentRow } from './bom-lineage.service'
+import { BomLineageService, changedAfterCutoff, newLineageCache, type CurrentRow } from './bom-lineage.service'
 
 // In-memory fake: evaluates the `where` shapes the service sends (equality,
 // not/lt/gt/gte/lte/in, nested relation objects, `some`, OR).
@@ -247,5 +247,38 @@ describe('BomLineageService.diffRows', () => {
       { action: 'remove', part_mark: 'p5', changes: [] },
       { action: 'add', part_mark: 'p6', changes: [], part: expect.objectContaining({ part_mark: 'p6' }) },
     ])
+  })
+})
+
+// Final-review fix wave: cutoff times (ruling 16) and the per-call memo (ruling 22)
+describe('BomLineageService — cutoff + cache', () => {
+  const t = (d: number) => new Date(Date.UTC(2026, 10, d))
+
+  it('a successor row carries its dispatch upload time; supersededAt = the next BOM version of the slot', async () => {
+    const db = fakeDb({
+      dispatches: [D(1, 'BOM_UPLOAD', 1, { uploaded_at: t(10) }), D(2, 'PRE_SHOP', 0, { uploaded_at: t(12) }), D(3, 'BOM_UPLOAD', 2, { uploaded_at: t(15) })],
+      assemblies: [A(10, 1, 'RF10', 'INACTIVE'), A(11, 1, 'RF7', 'INACTIVE'), A(12, 2, 'X', 'ACTIVE'), A(30, 3, 'RF10')],
+    })
+    const s = await svc.successorOf(db as any, 10)
+    expect(s).toMatchObject({ kind: 'replaced', row: { id: 30, uploaded_at: t(15) } })
+    // RF7 dropped: the MO pre-shop rev 0 (dispatch 2) is no BOM version → dispatch 3
+    await expect(svc.supersededAt(db as any, 11)).resolves.toEqual(t(15))
+    await expect(changedAfterCutoff(svc, db as any, 10, s, t(14))).resolves.toBe(true)
+    await expect(changedAfterCutoff(svc, db as any, 10, s, t(16))).resolves.toBe(false)
+    await expect(changedAfterCutoff(svc, db as any, 11, { kind: 'gone' }, t(16))).resolves.toBe(false)
+    await expect(changedAfterCutoff(svc, db as any, 11, { kind: 'gone' }, null)).resolves.toBe(true)
+    await expect(changedAfterCutoff(svc, db as any, 11, { kind: 'current' }, null)).resolves.toBe(false)
+  })
+
+  it('a cache reads a zone\'s BOM and renames once across lookups', async () => {
+    const db = fakeDb({
+      dispatches: [D(1, 'BOM_UPLOAD', 1), D(2, 'BOM_UPLOAD', 2)],
+      assemblies: [A(10, 1, 'RF10', 'INACTIVE'), A(11, 1, 'RF11', 'INACTIVE'), A(20, 2, 'RF10'), A(21, 2, 'RF11')],
+    })
+    const cache = newLineageCache()
+    await svc.successorOf(db as any, 10, cache)
+    await svc.successorOf(db as any, 11, cache)
+    expect(db.bom_assembly.findMany).toHaveBeenCalledTimes(1)
+    expect(db.bom_mark_rename.findMany).toHaveBeenCalledTimes(1)
   })
 })

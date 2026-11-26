@@ -1,7 +1,7 @@
 import { Injectable } from '@nestjs/common'
 import { MoStatus, Prisma } from '@prisma/client'
 import { PrismaService } from '../../prisma/prisma.service'
-import { BomLineageService, type CurrentRow, type Scope, type Successor } from '../mark-rename/bom-lineage.service'
+import { BomLineageService, changedAfterCutoff, type CurrentRow, type Scope, type Successor } from '../mark-rename/bom-lineage.service'
 import { loadAsmSnapshot, partLineText, type AssemblyDiff } from '../mark-rename/assembly-diff'
 import { bomVersionLabel } from './bom-version-label'
 import { ASM_FIELDS, asmValues, valueText } from './preshop/asm-fields'
@@ -76,6 +76,8 @@ export class MoBomSyncService {
       if (!succMemo.has(id)) succMemo.set(id, this.lineage.successorOf(tx, id))
       return succMemo.get(id)!
     }
+    // ruling 16: a supersession older than the MO's cutoff is left alone
+    const counts = (id: number, s: Successor) => changedAfterCutoff(this.lineage, tx, id, s, mo.bom_cutoff_at)
 
     /** Move one line onto the row that replaced its row (steps 2 and 3). */
     const repoint = async (line: LineRow, to: CurrentRow, unRemove: boolean) => {
@@ -115,6 +117,7 @@ export class MoBomSyncService {
     for (const line of lines) {
       if (line.removed_at || deleted.has(line.id)) continue
       const s = await successorOf(line.bom_assembly_id)
+      if (!(await counts(line.bom_assembly_id, s))) continue
       if (s.kind === 'replaced') await repoint(line, s.row, false)
       else if (s.kind === 'gone') {
         const { label: l } = await label()
@@ -128,7 +131,7 @@ export class MoBomSyncService {
     for (const line of lines) {
       if (!line.removed_at || deleted.has(line.id)) continue
       const s = await successorOf(line.bom_assembly_id)
-      if (s.kind === 'replaced') await repoint(line, s.row, true)
+      if (s.kind === 'replaced' && (await counts(line.bom_assembly_id, s))) await repoint(line, s.row, true)
     }
 
     // 4. rows to add. An MO created from the BOM follows it (ruling 17): every

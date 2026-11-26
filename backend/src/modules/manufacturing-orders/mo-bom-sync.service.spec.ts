@@ -27,6 +27,7 @@ function setup(opts: {
   asms?: Asm[]
   dispatches?: Dispatch[]
   woUse?: Record<number, number>
+  supersededAt?: Record<number, Date | null>
 }) {
   const mo = opts.mo === undefined ? { id: 7, status: 'IN_PROGRESS', shop_type: 'PRE_SHOP', has_preshop_op: true, revision: 1 } : opts.mo
   const lines = opts.lines ?? []
@@ -76,6 +77,7 @@ function setup(opts: {
     successorOf: jest.fn(async (_db: unknown, id: number) => opts.successors?.[id] ?? { kind: 'current' }),
     isNewInVersion: jest.fn(async (_db: unknown, r: CurrentRow) => opts.newInVersion?.[r.id] ?? false),
     diffRows: jest.fn(async (_db: unknown, a: number, b: number) => opts.diffs?.[`${a}>${b}`] ?? identical),
+    supersededAt: jest.fn(async (_db: unknown, id: number) => opts.supersededAt?.[id] ?? null),
   }
   const moService = {
     switchToBomVersion: jest.fn().mockResolvedValue(['ignored']),
@@ -360,5 +362,44 @@ describe('MoBomSyncService.syncZone', () => {
     })
     await svc.syncZone(SCOPE, 'eng1')
     expect(tx.mo_assembly_line.create).not.toHaveBeenCalled()
+  })
+
+  // ── ruling 16 (I3): only BOM changes after the MO's cutoff ─────────────────
+  const LEGACY = { id: 7, status: 'IN_PROGRESS', shop_type: 'PRE_SHOP', has_preshop_op: true, revision: 1, follows_bom: false, bom_cutoff_at: new Date('2026-11-27T00:00:00Z') }
+  const BEFORE = new Date('2026-11-20T00:00:00Z')
+  const AFTER = new Date('2026-11-28T00:00:00Z')
+
+  it('legacy MO: line on a row superseded before the cutoff → no repoint, sync is a no-op', async () => {
+    const { svc, writes } = setup({
+      mo: LEGACY,
+      lines: [{ id: 1, bom_assembly_id: 10, qty: 2, line_seq: 0, removed_at: null, mark: 'RF10', rowQty: 2 }],
+      current: [row(11, 'RF10', 20)],
+      successors: { 10: { kind: 'replaced', row: { ...row(11, 'RF10', 20), uploaded_at: BEFORE }, renameIds: [] } },
+      diffs: { '10>11': { identical: false, renamed: false, fields: [{ field: 'L', from: '6000', to: '6100' }], parts: [] } },
+    })
+    expect(await svc.syncZone(SCOPE, 'eng1')).toEqual({ moId: 7, changed: false })
+    expect(writes()).toEqual([])
+  })
+
+  it('legacy MO: superseded after the cutoff → repointed', async () => {
+    const { svc, tx } = setup({
+      mo: LEGACY,
+      lines: [{ id: 1, bom_assembly_id: 10, qty: 2, line_seq: 0, removed_at: null, mark: 'RF10', rowQty: 2 }],
+      current: [row(11, 'RF10', 20)],
+      successors: { 10: { kind: 'replaced', row: { ...row(11, 'RF10', 20), uploaded_at: AFTER }, renameIds: [] } },
+      diffs: { '10>11': { identical: false, renamed: false, fields: [{ field: 'L', from: '6000', to: '6100' }], parts: [] } },
+    })
+    await svc.syncZone(SCOPE, 'eng1')
+    expect(tx.mo_assembly_line.update).toHaveBeenCalledWith({ where: { id: 1 }, data: expect.objectContaining({ bom_assembly_id: 11 }) })
+  })
+
+  it('legacy MO: a row dropped before the cutoff stays on its line; dropped after → removed', async () => {
+    const line = { id: 1, bom_assembly_id: 10, qty: 2, line_seq: 0, removed_at: null, mark: 'RF10', rowQty: 2 }
+    const old = setup({ mo: LEGACY, lines: [line], successors: { 10: { kind: 'gone' } }, supersededAt: { 10: BEFORE } })
+    await old.svc.syncZone(SCOPE, 'eng1')
+    expect(old.writes()).toEqual([])
+    const fresh = setup({ mo: LEGACY, lines: [line], successors: { 10: { kind: 'gone' } }, supersededAt: { 10: AFTER } })
+    await fresh.svc.syncZone(SCOPE, 'eng1')
+    expect(fresh.tx.mo_assembly_line.update.mock.calls[0][0].data.removed_at).toBeInstanceOf(Date)
   })
 })
