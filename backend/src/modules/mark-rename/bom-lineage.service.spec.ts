@@ -131,6 +131,17 @@ describe('BomLineageService.successorOf', () => {
     await expect(svc.successorOf(db as any, 10)).resolves.toMatchObject({ kind: 'replaced', row: { id: 20 } })
   })
 
+  it('chain RF10→RF18 with RF18 no longer current and RF10 current again → replaced by RF10', async () => {
+    const db = fakeDb({
+      dispatches: [D(1, 'BOM_UPLOAD', 1), D(2, 'BOM_UPLOAD', 2), D(3, 'BOM_UPLOAD', 3)],
+      assemblies: [A(10, 1, 'RF10', 'INACTIVE'), A(20, 2, 'RF18', 'INACTIVE'), A(30, 3, 'RF10')],
+      renames: [R(7, 2, 'RF10', 'RF18')],
+    })
+    await expect(svc.successorOf(db as any, 10)).resolves.toEqual({
+      kind: 'replaced', row: { id: 30, assembly_mark: 'RF10', slot: null, dispatch_id: 3, source: 'BOM_UPLOAD', qty: 2 }, renameIds: [],
+    })
+  })
+
   it('Separate: same mark in the other slot is not the successor; MO pre-shop renames are ignored', async () => {
     const db = fakeDb({
       dispatches: [D(1, 'BOM_UPLOAD', 1, { upload_mode: 'separate' }), D(2, 'BOM_UPLOAD', 2, { upload_mode: 'separate' }), D(3, 'PRE_SHOP', 0)],
@@ -150,6 +161,20 @@ describe('BomLineageService.currentZoneBom', () => {
     const r = await svc.currentZoneBom(db as any, scope)
     expect(r).toMatchObject({ allFullShop: false, empty: false })
     expect(r.rows.map(x => x.id)).toEqual([10, 20])
+  })
+
+  it('Separate, MAIN Full shop only (no ACC rows) → allFullShop false', async () => {
+    const db = fakeDb({ dispatches: [D(1, 'BOM_UPLOAD', 1, { upload_mode: 'separate' })], assemblies: [A(10, 1, 'C1', 'ACTIVE', { slot: 'MAIN' })] })
+    await expect(svc.currentZoneBom(db as any, scope)).resolves.toMatchObject({ allFullShop: false, empty: false })
+  })
+
+  it('Separate, MAIN + ACC Full shop → true', async () => {
+    const sep = { upload_mode: 'separate' }
+    const db = fakeDb({
+      dispatches: [D(1, 'BOM_UPLOAD', 1, sep), D(2, 'BOM_UPLOAD', 1, sep)],
+      assemblies: [A(10, 1, 'C1', 'ACTIVE', { slot: 'MAIN' }), A(20, 2, 'a1', 'ACTIVE', { slot: 'ACC' })],
+    })
+    await expect(svc.currentZoneBom(db as any, scope)).resolves.toMatchObject({ allFullShop: true })
   })
 
   it('only rev-0 rows → empty true', async () => {

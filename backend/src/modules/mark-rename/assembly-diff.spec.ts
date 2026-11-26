@@ -47,6 +47,15 @@ describe('diffAssemblies', () => {
     ])
   })
 
+  it('two old parts mapped to one new part: the first claims it, the second is a remove', () => {
+    const now = asm({ parts: [{ ...asm().parts[0], part_mark: 'p9' }] })
+    const d = diffAssemblies(asm(), now, new Map([['p1', 'p9'], ['p3', 'p9']]))
+    expect(d.parts).toEqual([
+      { action: 'change', part_mark: 'p1', changes: [{ field: 'ชื่อ', from: 'p1', to: 'p9' }] },
+      { action: 'remove', part_mark: 'p3', changes: [] },
+    ])
+  })
+
   it('sets, every value and part values use the History labels', () => {
     const now = asm({ qty: 3, name: null, weight_kg: 900, parts: [{ ...asm().parts[0], profile: 'H350x350', grade: '', length_mm: 6100, unit_weight_kg: 600 }, asm().parts[1]] })
     const d = diffAssemblies(asm(), now)

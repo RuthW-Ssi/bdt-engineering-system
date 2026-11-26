@@ -27,24 +27,30 @@ const slotOf = (s: string | null): Slot => (s === 'MAIN' || s === 'ACC' ? s : nu
 @Injectable()
 export class BomLineageService {
   /** ACTIVE rows of the scope's BOM versions (status ≠ error). allFullShop: no
-   *  pre-shop row left — a Separate zone with ACC still pre-shop is not (decision 11). */
+   *  pre-shop row left; a Separate zone also needs a Full shop row in BOTH MAIN
+   *  and ACC (decision 11, controller ruling 4). */
   async currentZoneBom(db: Db, scope: Scope): Promise<{ rows: CurrentRow[]; allFullShop: boolean; empty: boolean }> {
     const found = await db.bom_assembly.findMany({
       where: { status: 'ACTIVE', dispatch: { project_id: scope.projectId, zone_id: scope.zoneId, sub_zone_id: scope.subZoneId, status: { not: 'error' } } },
-      select: { id: true, assembly_mark: true, slot: true, dispatch_id: true, qty: true, dispatch: { select: { source: true, revision: true } } },
+      select: { id: true, assembly_mark: true, slot: true, dispatch_id: true, qty: true, dispatch: { select: { source: true, revision: true, upload_mode: true } } },
       orderBy: { id: 'asc' },
     })
-    const rows: CurrentRow[] = found.filter(r => isBomVersion(r.dispatch)).map(r => ({
+    const bom = found.filter(r => isBomVersion(r.dispatch))
+    const rows: CurrentRow[] = bom.map(r => ({
       id: r.id, assembly_mark: r.assembly_mark, slot: slotOf(r.slot), dispatch_id: r.dispatch_id,
       source: r.dispatch.source as CurrentRow['source'], qty: r.qty == null ? 0 : Number(r.qty),
     }))
-    return { rows, allFullShop: rows.length > 0 && rows.every(r => r.source !== 'PRE_SHOP'), empty: rows.length === 0 }
+    const separate = bom.some(r => r.slot != null || r.dispatch.upload_mode === 'separate')
+    const fullIn = (slot: Slot) => rows.some(r => r.slot === slot && r.source === 'BOM_UPLOAD')
+    const allFullShop = rows.length > 0 && rows.every(r => r.source !== 'PRE_SHOP') && (!separate || (fullIn('MAIN') && fullIn('ACC')))
+    return { rows, allFullShop, empty: rows.length === 0 }
   }
 
-  /** The current row that took over a row. A confirmed rename chain is followed
-   *  first (furthest current hop wins, like partRenameChain in WO accept); the
-   *  own name is used only when the mark was never renamed away — so a later,
-   *  unrelated piece reusing the freed name is never taken for it. */
+  /** The current row that took over a row, same slot only. Order (controller
+   *  ruling 6): 1) the confirmed rename chain — furthest current hop wins (like
+   *  partRenameChain in WO accept) → replaced + renamedFrom; 2) else the same
+   *  mark, current → replaced (no renamedFrom), also when a chain exists but
+   *  none of its hops is current; 3) else gone. */
   async successorOf(db: Db, assemblyId: number): Promise<Successor> {
     const row = await db.bom_assembly.findUnique({
       where: { id: assemblyId },
@@ -63,12 +69,9 @@ export class BomLineageService {
 
     const renames = await this.renames(db, scope, 'ASSEMBLY')
     const chain = renameChain(renames, 'ASSEMBLY', row.assembly_mark, row.dispatch_id)
-    if (chain.length > 1) {
-      for (let i = chain.length - 1; i > 0; i--) {
-        const hit = byMark.get(chain[i].mark)
-        if (hit) return { kind: 'replaced', row: hit, renamedFrom: row.assembly_mark, renameIds: chain[i].renameIds }
-      }
-      return { kind: 'gone' }
+    for (let i = chain.length - 1; i > 0; i--) {
+      const hit = byMark.get(chain[i].mark)
+      if (hit) return { kind: 'replaced', row: hit, renamedFrom: row.assembly_mark, renameIds: chain[i].renameIds }
     }
     const same = byMark.get(row.assembly_mark)
     return same ? { kind: 'replaced', row: same, renameIds: [] } : { kind: 'gone' }

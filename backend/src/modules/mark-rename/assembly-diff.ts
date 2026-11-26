@@ -38,7 +38,8 @@ export function diffAssemblies(oldRow: AsmSnapshot, newRow: AsmSnapshot, partRen
   let partRenamed = false
   for (const p of oldRow.parts) {
     const target = partRenames.get(p.part_mark) ?? p.part_mark
-    const q = after.get(target)
+    // a new part another old part already claimed → this one is a remove
+    const q = taken.has(target) ? undefined : after.get(target)
     if (!q) { parts.push({ action: 'remove', part_mark: p.part_mark, changes: [] }); continue }
     taken.add(target)
     if (target !== p.part_mark) partRenamed = true
