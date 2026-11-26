@@ -90,13 +90,19 @@ export function MoNew() {
     enabled: !isEdit && filter.zoneId != null,
   })
   // The MO follows the zone's BOM (no picking): its assemblies and type come from it.
-  const { data: bomSummary } = useQuery({
+  const { data: bomSummary, isError: bomSummaryError, refetch: refetchBomSummary } = useQuery({
     queryKey: ['mo', 'zone-bom-summary', filter.projectId, filter.zoneId],
     queryFn: () => getZoneBomSummary(filter.projectId!, filter.zoneId!),
     enabled: !isEdit && filter.projectId != null && filter.zoneId != null,
   })
   const shopType = isEdit ? (existing?.shop_type ?? null) : (bomSummary?.shop_type ?? null)
   const hasBom = bomSummary != null && bomSummary.shop_type != null
+  // A routing picked for one shop type doesn't carry over to a zone of the other type.
+  useEffect(() => {
+    if (isEdit) return
+    setRoutingId(null)
+    setRoutingName(null)
+  }, [isEdit, shopType])
   const zoneTaken = !isEdit && !!zoneMo
   const readyForAssemblies = !!filter.projectId && !!filter.zoneId && !zoneTaken
   // A routing is required to create or edit any MO (2026-10-08).
@@ -176,6 +182,11 @@ export function MoNew() {
                 ? <EditAssemblies lines={editLines} />
                 : !readyForAssemblies
                 ? <PickFirst label={!filter.projectId || !filter.zoneId ? 'Select a project & zone first' : 'This zone already has an MO'} />
+                : bomSummaryError
+                ? <div className="rounded-lg border border-molten-100 bg-molten-50 text-molten-600" style={{ padding: '10px 12px', fontSize: 13 }}>
+                    Couldn&apos;t check the zone&apos;s BOM
+                    <button type="button" onClick={() => refetchBomSummary()} style={{ marginLeft: 10, fontWeight: 700, textDecoration: 'underline', cursor: 'pointer' }}>Retry</button>
+                  </div>
                 : bomSummary === undefined
                 ? <PickFirst label="Checking the zone's BOM…" />
                 : hasBom
@@ -217,7 +228,7 @@ export function MoNew() {
       <StickySaveBar
         typeLabel={shopType ? SHOP_TYPE_LABEL[shopType] : null}
         assemblyCount={isEdit ? editLines.length : (bomSummary?.assemblies ?? 0)}
-        totalQty={isEdit ? Number(editLines.reduce((t, l) => t + Number(l.qty), 0).toFixed(3)) : 0}
+        totalQty={isEdit ? Number(editLines.reduce((t, l) => t + Number(l.qty), 0).toFixed(3)) : null}
         routingName={routingName}
         canSave={canSave}
         saving={saving}

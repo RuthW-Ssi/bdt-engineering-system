@@ -4,6 +4,9 @@ import { MemoryRouter } from 'react-router-dom'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { MoNew } from './MoNew'
 import * as moApi from '../api/mo'
+import { toast } from 'sonner'
+
+vi.mock('sonner', () => ({ toast: { error: vi.fn(), success: vi.fn() } }))
 
 // MO follows the zone's BOM (2026-11-26): no assembly picking, no type choice.
 vi.mock('../api/mo', async (orig) => ({
@@ -70,5 +73,35 @@ describe('MoNew — create from the zone BOM', () => {
     expect(payload).not.toHaveProperty('shop_type')
     expect(payload).not.toHaveProperty('preshop_assemblies')
     expect(payload).toMatchObject({ project_id: 43, zone_id: 80, routing_template_id: 5, confirm: false })
+  })
+
+  it('summary request fails → error + Retry (not stuck on Checking), Save disabled', async () => {
+    vi.mocked(moApi.getZoneBomSummary).mockRejectedValueOnce(new Error('boom'))
+    renderPage()
+    fireEvent.click(screen.getByText('pick zone'))
+    expect(await screen.findByText(/Couldn't check the zone's BOM/)).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Save as Draft' })).toBeDisabled()
+    vi.mocked(moApi.getZoneBomSummary).mockResolvedValue({ assemblies: 3, shop_type: 'FULL_SHOP' })
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
+    expect(await screen.findByText('3 assemblies from BOM (Full shop)')).toBeInTheDocument()
+  })
+
+  it('no "Total qty: 0" on create', async () => {
+    vi.mocked(moApi.getZoneBomSummary).mockResolvedValue({ assemblies: 3, shop_type: 'FULL_SHOP' })
+    renderPage()
+    expect(screen.queryByText(/Total qty/)).toBeNull()
+  })
+
+  it('create error from the server is shown via toast', async () => {
+    vi.mocked(moApi.getZoneBomSummary).mockResolvedValue({ assemblies: 12, shop_type: 'FULL_SHOP' })
+    vi.mocked(moApi.createMo).mockRejectedValueOnce({ response: { data: { message: 'Zone นี้ยังไม่มี BOM — รอทีม Engineer อัปโหลดก่อน' } } })
+    renderPage()
+    fireEvent.click(screen.getByText('pick zone'))
+    await screen.findByText(/12 assemblies from BOM/)
+    fireEvent.click(screen.getByText('pick routing'))
+    const save = screen.getByRole('button', { name: 'Save as Draft' })
+    await waitFor(() => expect(save).toBeEnabled())
+    fireEvent.click(save)
+    await waitFor(() => expect(toast.error).toHaveBeenCalledWith('Zone นี้ยังไม่มี BOM — รอทีม Engineer อัปโหลดก่อน'))
   })
 })
