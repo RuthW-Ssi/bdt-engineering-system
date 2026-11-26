@@ -85,9 +85,17 @@ export class MoBomSyncService {
       const other = lines.find(l => l.id !== line.id && !deleted.has(l.id) && l.bom_assembly_id === to.id)
       if (other) {
         // the successor already has a line (added by an earlier sync before the
-        // rename was paired) — drop it if no WO uses it; else leave this line be
+        // rename was paired) — drop it if no WO uses it; else that line stays
+        // and this one is merged into it (soft-removed, final review minor)
         const used = await tx.work_order_mark.count({ where: { bom_assembly_id: to.id, removed_at: null, work_order: { mo_id: moId } } })
-        if (used) return
+        if (used) {
+          if (line.removed_at) return
+          await tx.mo_assembly_line.update({ where: { id: line.id }, data: { removed_at: new Date(), removed_reason: `รวมกับ ${to.assembly_mark}` } })
+          live.delete(line.bom_assembly_id)
+          items.push(`ลบ ${line.bom_assembly.assembly_mark} (รวมกับ ${to.assembly_mark})`)
+          wrote = true
+          return
+        }
         await tx.mo_assembly_line.delete({ where: { id: other.id } })
         deleted.add(other.id)
         live.delete(to.id)

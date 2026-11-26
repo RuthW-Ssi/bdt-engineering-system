@@ -437,4 +437,25 @@ describe('MoBomSyncService.syncZone', () => {
     await svc.syncZone(SCOPE, 'eng1')
     expect(tx.manufacturing_order.update).toHaveBeenCalledWith({ where: { id: 7 }, data: { status: 'IN_PROGRESS' } })
   })
+
+  // ── final review minor: merge into a successor line a WO already uses ──────
+  it('live line whose successor already has a line used by a WO → old line soft-removed "รวมกับ RF18"', async () => {
+    const { svc, tx, reasons } = setup({
+      lines: [
+        { id: 1, bom_assembly_id: 10, qty: 2, line_seq: 0, removed_at: null, mark: 'RF10', rowQty: 2 },
+        { id: 2, bom_assembly_id: 18, qty: 2, line_seq: 1, removed_at: null, mark: 'RF18', rowQty: 2 },
+      ],
+      current: [row(18, 'RF18', 20)],
+      successors: { 10: { kind: 'replaced', row: row(18, 'RF18', 20), renamedFrom: 'RF10', renameIds: [55] }, 18: { kind: 'current' } },
+      woUse: { 18: 1 },
+    })
+    await svc.syncZone(SCOPE, 'eng1')
+    expect(tx.mo_assembly_line.delete).not.toHaveBeenCalled()
+    expect(tx.mo_assembly_line.update).toHaveBeenCalledTimes(1)
+    const { where, data } = tx.mo_assembly_line.update.mock.calls[0][0]
+    expect(where).toEqual({ id: 1 })
+    expect(data.removed_at).toBeInstanceOf(Date)
+    expect(data.removed_reason).toBe('รวมกับ RF18')
+    expect(reasons()[0]).toContain('ลบ RF10 (รวมกับ RF18)')
+  })
 })
