@@ -176,9 +176,9 @@ export class ManufacturingOrderController {
 
   @Post(':id/bom-updates/ack')
   @RequiresPermission('orders', 'update')
-  @ApiOperation({ summary: 'Acknowledge the BOM update information (bom_ack_at = seen_until or now, logged in History); decisions stay open' })
+  @ApiOperation({ summary: 'Acknowledge the BOM update information (bom_ack_at = changed_at of History row seen_history_id, or now; logged in History); decisions stay open' })
   ackBomUpdates(@Param('id', ParseIntPipe) id: number, @Body() dto: AckBomUpdatesDto, @CurrentUser() user: JwtPayload) {
-    return this.svc.ackBomUpdates(id, user.login, dto.seen_until)
+    return this.svc.ackBomUpdates(id, user.login, dto.seen_history_id)
   }
 
   @Get('zone-check')

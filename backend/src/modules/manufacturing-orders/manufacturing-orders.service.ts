@@ -1279,6 +1279,8 @@ export class ManufacturingOrderService {
           // follows the BOM from now on (rulings 16-17)
           follows_bom: true,
           bom_cutoff_at: now,
+          // = the create row's changed_at below → a new MO shows no badge (ruling 19)
+          bom_ack_at: now,
           shop_type: shopType,
           has_preshop_op: !bom.allFullShop, // op 000 stays even after a later flip (decision 5)
           primary_mark_prefix_code: dto.primary_mark_prefix_code ?? null,
@@ -1300,7 +1302,7 @@ export class ManufacturingOrderService {
       // History starts at creation (2026-10-08: every change is in History).
       const { kind, label } = await bomVersionLabel(tx, scope)
       await tx.mo_status_history.create({
-        data: { mo_id: created.id, from_status: 'DRAFT', to_status: 'DRAFT', changed_by: userName,
+        data: { mo_id: created.id, from_status: 'DRAFT', to_status: 'DRAFT', changed_by: userName, changed_at: now,
           reason: `สร้าง MO จาก BOM ${kind} ${label}: ${bom.rows.map(r => `เพิ่ม ${r.assembly_mark} (ชุด ${r.qty})`).join(' · ')}` },
       })
       if (confirm) {
@@ -1337,14 +1339,21 @@ export class ManufacturingOrderService {
   }
 
   /** Acknowledge: clears the information items from the badge; decisions stay.
-   *  `seenUntil` (newest item the user saw) keeps later updates unseen; never later than now. */
-  async ackBomUpdates(id: number, userName: string, seenUntil?: string): Promise<BomUpdates> {
+   *  `seenHistoryId` (newest History row the user saw, ruling 19) keeps later
+   *  updates unseen: bom_ack_at = that row's changed_at, copied in SQL so its
+   *  microseconds survive (a JS Date keeps ms only); none given → now. */
+  async ackBomUpdates(id: number, userName: string, seenHistoryId?: number): Promise<BomUpdates> {
     const mo = await this.requireMo(id)
     if (mo.kind !== 'ASSEMBLY' || mo.status === 'CANCELLED') throw new BadRequestException(`MO ${mo.mo_code} has no BOM updates to acknowledge`)
+    if (seenHistoryId != null && !(await this.prisma.mo_status_history.findFirst({ where: { id: seenHistoryId, mo_id: id }, select: { id: true } }))) {
+      throw new BadRequestException(`History row ${seenHistoryId} is not on MO ${mo.mo_code}`)
+    }
     await this.prisma.$transaction(async (tx) => {
-      const now = new Date()
-      const seen = seenUntil ? new Date(seenUntil) : null
-      await tx.manufacturing_order.update({ where: { id }, data: { bom_ack_at: seen && seen < now ? seen : now } })
+      if (seenHistoryId != null) {
+        await tx.$executeRaw`UPDATE manufacturing_order SET bom_ack_at = (SELECT changed_at FROM mo_status_history WHERE id = ${seenHistoryId} AND mo_id = ${id}) WHERE id = ${id}`
+      } else {
+        await tx.manufacturing_order.update({ where: { id }, data: { bom_ack_at: new Date() } })
+      }
       await tx.mo_status_history.create({ data: { mo_id: id, from_status: mo.status, to_status: mo.status, changed_by: userName, reason: BOM_ACK_REASON } })
     })
     return this.getBomUpdates(id)

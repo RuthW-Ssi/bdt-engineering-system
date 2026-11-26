@@ -16,7 +16,7 @@ export type DecisionItem = {
   old_mark: string; new_mark: string | null; fields: FieldChange[]; parts: PartChange[]
   qty_planned: number; qty_done: number; new_qty: number | null; is_last_mark: boolean
 }
-export type InfoItem = { at: string; by: string; text: string }
+export type InfoItem = { id: number; at: string; by: string; text: string } // id: the History row (ack by id, ruling 19)
 export type BomUpdates = { decisions: DecisionItem[]; done_wo_info: DecisionItem[]; info: InfoItem[]; badge: number }
 
 /** History reasons the info list shows (sync rows, create row) and the ack row. */
@@ -92,11 +92,11 @@ export async function bomUpdates(db: Db, lineage: Lineage, mo: { id: number; bom
       OR: [{ reason: { startsWith: BOM_UPDATE_PREFIX } }, { reason: { startsWith: BOM_CREATE_PREFIX } }],
       ...(mo.bom_ack_at ? { changed_at: { gt: mo.bom_ack_at } } : {}),
     },
-    select: { from_status: true, to_status: true, reason: true, changed_by: true, changed_at: true },
-    orderBy: { changed_at: 'asc' },
+    select: { id: true, from_status: true, to_status: true, reason: true, changed_by: true, changed_at: true },
+    orderBy: [{ changed_at: 'asc' }, { id: 'asc' }],
   })
   // edits only (from = to); a status row (e.g. the auto-reopen) is not an update entry
-  const info = rows.filter(r => r.from_status === r.to_status).map(r => ({ at: r.changed_at.toISOString(), by: r.changed_by, text: r.reason }))
+  const info = rows.filter(r => r.from_status === r.to_status).map(r => ({ id: r.id, at: r.changed_at.toISOString(), by: r.changed_by, text: r.reason }))
   return { decisions: open, done_wo_info: done, info, badge: open.length + info.length }
 }
 

@@ -112,11 +112,14 @@ describe('BomUpdateModal', () => {
   })
 
   it('Acknowledge calls ackBomUpdates', async () => {
-    renderModal(updates({ info: [{ at: '2026-11-26T03:00:00Z', by: 'eng1', text: 'อัปเดตตาม BOM Full shop upload 3: ลบ BUH7' }], badge: 1 }))
+    renderModal(updates({ info: [
+      { id: 31, at: '2026-11-26T03:00:00Z', by: 'eng1', text: 'อัปเดตตาม BOM Full shop upload 3: ลบ BUH7' },
+      { id: 30, at: '2026-11-26T02:00:00Z', by: 'eng1', text: 'อัปเดตตาม BOM Full shop upload 2: ลบ BUH6' },
+    ], badge: 2 }))
     expect(await screen.findByText('For information')).toBeInTheDocument()
     vi.mocked(ackBomUpdates).mockResolvedValue(updates())
     fireEvent.click(screen.getByRole('button', { name: 'Acknowledge' }))
-    // the newest information the user saw — a later update stays unseen
-    await waitFor(() => expect(ackBomUpdates).toHaveBeenCalledWith(7, '2026-11-26T03:00:00Z'))
+    // the newest information row the user saw, by id (ruling 19) — a later update stays unseen
+    await waitFor(() => expect(ackBomUpdates).toHaveBeenCalledWith(7, 31))
   })
 })

@@ -10,7 +10,7 @@ const mark = (id: number, wo: number, asm: number, mk: string, status = 'IN_PROG
 const row = (id: number, mk: string, qty = 3) => ({ id, assembly_mark: mk, slot: null, dispatch_id: 30, source: 'BOM_UPLOAD' as const, qty })
 const FIELDS = [{ field: 'L', from: '6000', to: '6100' }]
 
-function make(marks: Mark[], history: { from_status: string; to_status: string; reason: string; changed_by: string; changed_at: Date }[] = []) {
+function make(marks: Mark[], history: { id?: number; from_status: string; to_status: string; reason: string; changed_by: string; changed_at: Date }[] = []) {
   const db = {
     work_order_mark: { findMany: jest.fn().mockImplementation(({ where }: any) => Promise.resolve(
       marks.filter(m => !where.work_order.status?.notIn || !where.work_order.status.notIn.includes(m.work_order.status)),
@@ -79,13 +79,14 @@ describe('bomUpdates', () => {
     const t = (h: number) => new Date(Date.UTC(2026, 10, 26, h))
     const history = [
       { from_status: 'DRAFT', to_status: 'DRAFT', reason: 'สร้าง MO จาก BOM Pre-shop rev 1: เพิ่ม RF5 (ชุด 2)', changed_by: 'eng', changed_at: t(1) },
-      { from_status: 'IN_PROGRESS', to_status: 'IN_PROGRESS', reason: 'อัปเดตตาม BOM Full shop upload 2: ลบ RF7', changed_by: 'eng', changed_at: t(5) },
+      { id: 42, from_status: 'IN_PROGRESS', to_status: 'IN_PROGRESS', reason: 'อัปเดตตาม BOM Full shop upload 2: ลบ RF7', changed_by: 'eng', changed_at: t(5) },
       { from_status: 'DONE', to_status: 'IN_PROGRESS', reason: 'อัปเดตตาม BOM แต่เป็น status row', changed_by: 'eng', changed_at: t(6) },
     ]
     const { db, lineage } = make([], history)
     const all = await bomUpdates(db as any, lineage as any, { id: 7, bom_ack_at: null })
     expect(all.info.map(i => i.text)).toEqual([history[0].reason, history[1].reason])
-    expect(all.info[1]).toEqual({ at: t(5).toISOString(), by: 'eng', text: history[1].reason })
+    // the row id goes along — the modal acks by id (ruling 19)
+    expect(all.info[1]).toEqual({ id: 42, at: t(5).toISOString(), by: 'eng', text: history[1].reason })
     expect(all.badge).toBe(2)
     const where = db.mo_status_history.findMany.mock.calls[0][0].where
     expect(where).toEqual({ mo_id: 7, OR: [{ reason: { startsWith: 'อัปเดตตาม BOM ' } }, { reason: { startsWith: 'สร้าง MO จาก BOM' } }] })

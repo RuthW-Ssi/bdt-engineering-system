@@ -2,7 +2,7 @@ import { useMemo, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Loader2, X } from 'lucide-react'
 import { toast } from 'sonner'
-import { ackBomUpdates, bomUpdatesKey, getBomUpdates, type BomDecision, type BomPartChange, type BomUpdates, type RoutingOp } from '../../api/mo'
+import { ackBomUpdates, bomUpdatesKey, getBomUpdates, type BomDecision, type BomPartChange, type BomUpdateInfo, type BomUpdates, type RoutingOp } from '../../api/mo'
 import { acceptNewVersion, removeWoMark, type WoStatus } from '../../api/wo'
 import { useWos } from '../../hooks/useWo'
 import { getErrorMessage } from '../../lib/getErrorMessage'
@@ -32,6 +32,10 @@ function groupDecisions(ds: BomDecision[]): Group[] {
   }
   return [...map.values()]
 }
+
+/** The newest information row (latest time, then highest id) — the ack goes up to it (ruling 19). */
+const newestInfo = (info: BomUpdateInfo[]) =>
+  info.reduce<BomUpdateInfo | undefined>((m, r) => (!m || Date.parse(r.at) > Date.parse(m.at) || (r.at === m.at && r.id > m.id) ? r : m), undefined)
 
 /** The backend diff's part change → the History tab's part row. */
 const toPartChange = (p: BomPartChange): PartChange => ({
@@ -105,7 +109,7 @@ export function BomUpdateModal({ moId, canWrite, operations = [], onClose }: {
     qc.invalidateQueries({ queryKey: ['wo'] })
   }
   const ack = useMutation({
-    mutationFn: (seenUntil?: string) => ackBomUpdates(moId, seenUntil),
+    mutationFn: (seenHistoryId?: number) => ackBomUpdates(moId, seenHistoryId),
     onSuccess: (next: BomUpdates) => {
       qc.setQueryData(bomUpdatesKey(moId), next)
       qc.invalidateQueries({ queryKey: ['mo', 'list'] })
@@ -213,7 +217,7 @@ export function BomUpdateModal({ moId, canWrite, operations = [], onClose }: {
 
         <div className="flex items-center justify-end" style={{ gap: 8, padding: '12px 20px', background: '#fff', borderTop: '1px solid #E8E8E8', borderRadius: '0 0 10px 10px' }}>
           {canWrite && info.length > 0 && (
-            <button type="button" onClick={() => ack.mutate(info.reduce<string | undefined>((m, r) => (!m || Date.parse(r.at) > Date.parse(m) ? r.at : m), undefined))} disabled={ack.isPending} style={btn('#185FA5', ack.isPending)}>
+            <button type="button" onClick={() => ack.mutate(newestInfo(info)?.id)} disabled={ack.isPending} style={btn('#185FA5', ack.isPending)}>
               {ack.isPending ? 'Saving…' : 'Acknowledge'}
             </button>
           )}

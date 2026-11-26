@@ -620,6 +620,14 @@ describe('ManufacturingOrderService.create — from the zone\'s BOM', () => {
     expect(data.bom_cutoff_at.getTime()).toBeGreaterThanOrEqual(before)
   })
 
+  it('a new MO starts acknowledged: bom_ack_at = the create row\'s changed_at (ruling 19)', async () => {
+    const { svc, tx } = make(FULL)
+    await svc.create(DTO as any, 1, 'tao')
+    const ack = tx.manufacturing_order.create.mock.calls[0][0].data.bom_ack_at
+    expect(ack).toBeInstanceOf(Date)
+    expect(tx.mo_status_history.create.mock.calls[0][0].data.changed_at).toBe(ack)
+  })
+
   it('zone with no current BOM → 400 "Zone นี้ยังไม่มี BOM — รอทีม Engineer อัปโหลดก่อน"', async () => {
     const { svc, tx } = make({ rows: [], allFullShop: false, empty: true })
     await expect(svc.create(DTO as any, 1, 'tao')).rejects.toThrow(new BadRequestException('Zone นี้ยังไม่มี BOM — รอทีม Engineer อัปโหลดก่อน'))
@@ -636,7 +644,7 @@ describe('ManufacturingOrderService.create — from the zone\'s BOM', () => {
   it('history row "สร้าง MO จาก BOM <label>: เพิ่ม …"', async () => {
     const pre = make({ rows: [ROW(401, 'RF5', 2, 'PRE_SHOP'), ROW(402, 'RF10', 1, 'PRE_SHOP')], allFullShop: false, empty: false })
     await pre.svc.create(DTO as any, 1, 'tao')
-    expect(pre.tx.mo_status_history.create).toHaveBeenCalledWith({ data: { mo_id: 50, from_status: 'DRAFT', to_status: 'DRAFT', changed_by: 'tao',
+    expect(pre.tx.mo_status_history.create).toHaveBeenCalledWith({ data: { mo_id: 50, from_status: 'DRAFT', to_status: 'DRAFT', changed_by: 'tao', changed_at: expect.any(Date),
       reason: 'สร้าง MO จาก BOM Pre-shop rev 2: เพิ่ม RF5 (ชุด 2) · เพิ่ม RF10 (ชุด 1)' } })
     // Full shop: the upload number (same helper as the BOM page)
     const full = make(FULL)
@@ -694,7 +702,7 @@ describe('ManufacturingOrderService — BOM updates', () => {
   function make(mo: Record<string, unknown>) {
     const ackAt = { value: (mo.bom_ack_at as Date | null) ?? null }
     const history = [{ from_status: 'IN_PROGRESS', to_status: 'IN_PROGRESS', reason: 'อัปเดตตาม BOM Full shop upload 2: ลบ RF7', changed_by: 'eng', changed_at: new Date(Date.now() - 60_000) }]
-    const tx = { manufacturing_order: { update: jest.fn().mockImplementation(({ data }: any) => { ackAt.value = data.bom_ack_at; return Promise.resolve({}) }) }, mo_status_history: { create: jest.fn() } }
+    const tx = { manufacturing_order: { update: jest.fn().mockImplementation(({ data }: any) => { ackAt.value = data.bom_ack_at; return Promise.resolve({}) }) }, mo_status_history: { create: jest.fn() }, $executeRaw: jest.fn() }
     const prisma = {
       manufacturing_order: { findUnique: jest.fn().mockImplementation(() => Promise.resolve({ ...mo, bom_ack_at: ackAt.value })) },
       work_order_mark: { findMany: jest.fn().mockResolvedValue([{ id: 1, work_order_id: 10, bom_assembly_id: 100, qty_planned: '2', qty_done: null, bom_assembly: { assembly_mark: 'RF7', status: 'INACTIVE', dispatch: { source: 'BOM_UPLOAD', revision: 0 } }, work_order: { wo_code: 'WO-10', status: 'IN_PROGRESS' } }]) },
@@ -723,16 +731,20 @@ describe('ManufacturingOrderService — BOM updates', () => {
     expect(r.badge).toBe(1)
   })
 
-  // Task 8 fix round 1: an update that lands while the modal is open must stay unseen
-  it('ack with seen_until stamps that time (never later than now); without it, now', async () => {
-    const { svc, tx } = make(MO)
-    await svc.ackBomUpdates(7, 'tao', '2026-11-26T03:00:00.000Z')
-    expect(tx.manufacturing_order.update).toHaveBeenCalledWith({ where: { id: 7 }, data: { bom_ack_at: new Date('2026-11-26T03:00:00.000Z') } })
-    const before = Date.now()
-    await svc.ackBomUpdates(7, 'tao', '2999-01-01T00:00:00.000Z')
-    const future = tx.manufacturing_order.update.mock.calls[1][0].data.bom_ack_at as Date
-    expect(future.getTime()).toBeGreaterThanOrEqual(before)
-    expect(future.getTime()).toBeLessThanOrEqual(Date.now())
+  // Ruling 19 (C2): ack by history row id — bom_ack_at = that row's changed_at,
+  // copied in SQL so the microseconds survive (a JS Date would truncate them)
+  it('ack with seen_history_id copies that row\'s changed_at in SQL; the row must belong to the MO', async () => {
+    const { svc, tx, prisma } = make(MO)
+    ;(prisma.mo_status_history as any).findFirst = jest.fn().mockResolvedValue({ id: 91 })
+    await svc.ackBomUpdates(7, 'tao', 91)
+    expect((prisma.mo_status_history as any).findFirst).toHaveBeenCalledWith({ where: { id: 91, mo_id: 7 }, select: { id: true } })
+    const [sql, ...vals] = tx.$executeRaw.mock.calls[0]
+    expect(sql.join('?')).toContain('SET bom_ack_at = (SELECT changed_at FROM mo_status_history WHERE id = ? AND mo_id = ?)')
+    expect(vals).toEqual([91, 7, 7])
+    expect(tx.manufacturing_order.update).not.toHaveBeenCalled()
+
+    ;(prisma.mo_status_history as any).findFirst.mockResolvedValue(null)
+    await expect(svc.ackBomUpdates(7, 'tao', 999)).rejects.toThrow(BadRequestException)
   })
 
   it('MO list rows gain bom_update_badge (non-CANCELLED ASSEMBLY MOs only); line count leaves removed lines out', async () => {

@@ -772,16 +772,16 @@ export interface BomDecision {
   old_mark: string; new_mark: string | null; fields: BomFieldChange[]; parts: BomPartChange[]
   qty_planned: number; qty_done: number; new_qty: number | null; is_last_mark: boolean
 }
-export interface BomUpdateInfo { at: string; by: string; text: string }
+export interface BomUpdateInfo { id: number; at: string; by: string; text: string } // id: the History row
 export interface BomUpdates { decisions: BomDecision[]; done_wo_info: BomDecision[]; info: BomUpdateInfo[]; badge: number }
 
 export const bomUpdatesKey = (moId: number) => ['mo', moId, 'bom-updates'] as const
 export async function getBomUpdates(id: number): Promise<BomUpdates> {
   return (await apiClient.get(`/mo/${id}/bom-updates`)).data
 }
-// seenUntil: the newest information time the user saw — anything later stays unseen
-export async function ackBomUpdates(id: number, seenUntil?: string): Promise<BomUpdates> {
-  return (await apiClient.post(`/mo/${id}/bom-updates/ack`, seenUntil ? { seen_until: seenUntil } : {})).data
+// seenHistoryId: the newest information History row the user saw — anything later stays unseen
+export async function ackBomUpdates(id: number, seenHistoryId?: number): Promise<BomUpdates> {
+  return (await apiClient.post(`/mo/${id}/bom-updates/ack`, seenHistoryId != null ? { seen_history_id: seenHistoryId } : {})).data
 }
 
 export async function getBomCompare(id: number): Promise<BomCompare> {

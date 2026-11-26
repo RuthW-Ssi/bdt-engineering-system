@@ -1,9 +1,11 @@
-import { IsISO8601, IsOptional } from 'class-validator'
+import { IsInt, IsOptional, IsPositive } from 'class-validator'
 
-/** POST /mo/:id/bom-updates/ack — `seen_until`: the newest information time the
- *  user saw in the modal; anything later stays unacknowledged (2026-11-26). */
+/** POST /mo/:id/bom-updates/ack — `seen_history_id`: the newest information
+ *  History row the user saw in the modal; anything later stays unacknowledged
+ *  (ruling 19, 2026-11-26). Must be a row of this MO. */
 export class AckBomUpdatesDto {
   @IsOptional()
-  @IsISO8601()
-  seen_until?: string
+  @IsInt()
+  @IsPositive()
+  seen_history_id?: number
 }
