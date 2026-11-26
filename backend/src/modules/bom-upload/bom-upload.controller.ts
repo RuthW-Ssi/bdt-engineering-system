@@ -95,7 +95,7 @@ export class BomUploadController {
   @RequiresPermission('boms', 'create')
   @ApiOperation({ summary: 'Pre-shop · save as a new revision (previous BOM-page revision goes INACTIVE)' })
   savePreshop(@Body() dto: SaveBomPreshopDto, @CurrentUser() user: JwtPayload) {
-    return this.bomPreshop.save({ project_id: dto.project_id, zone_id: dto.zone_id, sub_zone_id: dto.sub_zone_id ?? null }, dto.assemblies, user.sub, { baseRevision: dto.base_revision, overwrite: dto.overwrite, uploadMode: dto.upload_mode })
+    return this.bomPreshop.save({ project_id: dto.project_id, zone_id: dto.zone_id, sub_zone_id: dto.sub_zone_id ?? null }, dto.assemblies, user.sub, user.login, { baseRevision: dto.base_revision, overwrite: dto.overwrite, uploadMode: dto.upload_mode })
   }
 
   @Post('bom/upload')
@@ -156,7 +156,7 @@ export class BomUploadController {
     const uploadMode = (body['upload_mode'] === 'separate' ? 'separate' : 'combined') as 'combined' | 'separate'
     const revs = parseRevsField(body['revs'])
     const baseDispatchId = parseBaseField(body['base_dispatch_id'])
-    return this.svc.upload(fileInputs, ncInputs, projectId, zoneId, subZoneId, user.sub, uploadMode, { revs, baseDispatchId })
+    return this.svc.upload(fileInputs, ncInputs, projectId, zoneId, subZoneId, user.sub, uploadMode, { revs, baseDispatchId, userName: user.login })
   }
 
   @Post('bom/upload/preview')
