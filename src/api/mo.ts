@@ -258,7 +258,7 @@ export interface CreateMoPayload {
   sub_zone_id?: number | null
   plan_start?: string
   plan_finish?: string
-  assembly_lines: { bom_assembly_id: number; qty: number }[]
+  assembly_lines?: { bom_assembly_id: number; qty: number }[]
   preshop_assemblies?: PreshopAssembly[]
   confirm?: boolean
 }
@@ -551,6 +551,11 @@ export async function importPreshopPdf(files: File[]): Promise<{ files: string[]
 /** GET /mo/zone-bom — whether the zone has a real BOM (Full shop needs one, 2026-10-08). */
 export async function getZoneHasBom(zoneId: number): Promise<boolean> {
   return (await apiClient.get('/mo/zone-bom', { params: { zone_id: zoneId } })).data.has_bom
+}
+
+/** GET /mo/zone-bom-summary — the zone's current BOM: assembly count + type (null = no BOM yet). */
+export async function getZoneBomSummary(projectId: number, zoneId: number): Promise<{ assemblies: number; shop_type: MoShopType | null }> {
+  return (await apiClient.get('/mo/zone-bom-summary', { params: { project_id: projectId, zone_id: zoneId } })).data
 }
 
 /** GET /mo/zone-check — the live MO already holding this zone (1 zone = 1 MO), or null. */

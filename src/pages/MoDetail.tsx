@@ -3,7 +3,7 @@ import { Link, useNavigate, useParams } from 'react-router-dom'
 import { ProgressChips, ProgressTable } from '../components/mo/MarkProgress'
 import { DrawingRevBadge } from '../components/mo/DrawingRevBadge'
 import { DrawingRevNotice } from '../components/mo/DrawingRevNotice'
-import { ArrowLeft, Loader2, Info, Pencil, Cpu, FlaskConical, Users, Wrench, Printer, Upload, AlertTriangle, ChevronDown, ChevronRight, CheckCircle2 } from 'lucide-react'
+import { ArrowLeft, Loader2, Info, Pencil, Cpu, FlaskConical, Users, Wrench, Printer, AlertTriangle, ChevronDown, ChevronRight, CheckCircle2 } from 'lucide-react'
 import { toast } from 'sonner'
 import { useMo, useMoAssemblies, useMoHistory, useMoParts, useMoConsumeSummary, useChangeMoStatus, useUpdateMoActualDates, useCreateWorkOrder, usePreviewWorkOrder } from '../hooks/useMo'
 import { MoPartDetail } from '../components/mo/MoPartDetail'
@@ -11,7 +11,6 @@ import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { partErrors } from '../lib/preshop'
 import { PreshopPartsEditor } from '../components/mo/PreshopPartsEditor'
 import { MoHistoryTimeline } from '../components/mo/MoHistoryTimeline'
-import { PreshopUploadModal } from '../components/mo/PreshopUploadModal'
 import { BomCompareModal } from '../components/mo/BomCompareModal'
 import { useWos } from '../hooks/useWo'
 import { useTeams, useLaborSkills } from '../hooks/useLaborSkills'
@@ -59,7 +58,6 @@ export function MoDetail() {
   // 'complete' = IN_PROGRESS → DONE (dates + reason), 'edit' = DONE-only fix.
   const [datesModal, setDatesModal] = useState<'complete' | 'edit' | null>(null)
   const [datesError, setDatesError] = useState<string | null>(null)
-  const [uploadOpen, setUploadOpen] = useState(false)
   const [bomOpen, setBomOpen] = useState(false)
 
   const qc = useQueryClient()
@@ -88,12 +86,9 @@ export function MoDetail() {
   // PRE_SHOP (2026-10-07): created empty, filled by uploads any time until DONE;
   // Confirm / Start wait for assemblies and a routing.
   const isPreshop = mo.shop_type === 'PRE_SHOP'
-  // Upload is the only way to add assemblies (2026-10-08) — Full shop: BOM only.
-  // Pre-shop: once the zone has a real BOM, data comes from the BOM only — via
-  // "เทียบกับ BOM" (2026-10-22). The server refuses the upload too.
-  const canUpload = canWrite && mo.status !== 'DONE' && mo.status !== 'CANCELLED' && !(isPreshop && bomCmp?.bom)
+  // Assemblies come from the zone's BOM only — pre-shop upload moved to the BOM page.
   const preshopBlock = !isPreshop ? null
-    : mo.assembly_lines.length === 0 ? 'ยังไม่มี assembly — กด Upload แล้วเลือก Dispatch Note หรือ Pre-shop drawing ก่อน'
+    : mo.assembly_lines.length === 0 ? 'No assemblies yet — waiting for Engineering to upload the BOM'
     : mo.routing_template_id == null ? 'ยังไม่ได้เลือก routing — กด Edit แล้วเลือก routing ก่อน'
     : null
 
@@ -180,15 +175,6 @@ export function MoDetail() {
             {printing ? <Loader2 size={14} className="animate-spin" /> : <Printer size={14} />} Print
           </button>
           <DrawingRevBadge moId={moId} />
-          {canUpload && (
-            <button
-              onClick={() => setUploadOpen(true)}
-              className="flex items-center gap-1.5"
-              style={{ height: 34, padding: '0 14px', fontSize: 13, fontWeight: 600, borderRadius: 6, cursor: 'pointer', border: '1px solid #C2C2C2', background: '#fff', color: '#333' }}
-            >
-              <Upload size={14} /> Upload
-            </button>
-          )}
           {canWrite && mo.status === 'DRAFT' && (
             <button
               onClick={() => navigate(`/mo/${moId}/edit`)}
@@ -329,7 +315,6 @@ export function MoDetail() {
         </div>
       )}
 
-      {uploadOpen && <PreshopUploadModal mo={mo} onClose={() => setUploadOpen(false)} />}
       {bomOpen && bomCmp?.bom && <BomCompareModal mo={mo} data={bomCmp} onClose={() => setBomOpen(false)} />}
 
       {datesModal && (
