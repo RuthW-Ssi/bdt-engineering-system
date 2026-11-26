@@ -1586,6 +1586,11 @@ model manufacturing_order {
   // the BOM) before the full shop drawing exists; its operations start with
   // the system op 000 "Build-up(Pre-Shop)" (routing template SYS-PRESHOP).
   shop_type                MoShopType          @default(FULL_SHOP)
+  // Stored fact: op 000 "Build-up(Pre-Shop)" is listed / usable on this MO.
+  // Backfilled from shop_type = PRE_SHOP; no longer derived from shop_type.
+  has_preshop_op           Boolean             @default(false)
+  // When the user last acknowledged the BOM changes shown against this MO.
+  bom_ack_at               DateTime?           @db.Timestamptz
   // MO version (2026-10-09): +1 each time the assembly / part data that goes on
   // the printed MO/WO changes after Confirm — uploads, part edits, BOM compare
   // results, mark renames. Plan-date edits and DRAFT changes don't count.
@@ -1650,6 +1655,9 @@ model mo_assembly_line {
   bom_assembly    bom_assembly        @relation(fields: [bom_assembly_id], references: [id])
   qty             Decimal             @db.Decimal(12, 3) // P13 · ≤ remaining at create time
   line_seq        Int                 @default(0)
+  // Soft-removed (BOM dropped the assembly); kept for WO / history references.
+  removed_at      DateTime?           @db.Timestamptz
+  removed_reason  String?             @db.Text
 
   @@unique([mo_id, bom_assembly_id]) // no duplicate assemblies within one MO
   @@index([bom_assembly_id])

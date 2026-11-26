@@ -53,7 +53,7 @@ export class WorkOrderAutoCreateService {
     await tx.$queryRaw`SELECT id FROM manufacturing_order WHERE id = ${moId} FOR UPDATE`
     const mo = await tx.manufacturing_order.findUnique({
       where: { id: moId },
-      select: { id: true, routing_template_id: true, shop_type: true, status: true },
+      select: { id: true, routing_template_id: true, has_preshop_op: true, status: true },
     })
     if (!mo) throw new NotFoundException(`MO ${moId} not found`)
 
@@ -554,7 +554,7 @@ export class WorkOrderAutoCreateService {
   }> {
     const mo = await client.manufacturing_order.findUnique({
       where: { id: moId },
-      select: { id: true, routing_template_id: true, shop_type: true },
+      select: { id: true, routing_template_id: true, has_preshop_op: true },
     })
     if (!mo) throw new NotFoundException(`MO ${moId} not found`)
 

@@ -287,7 +287,7 @@ export class ManufacturingOrderService {
     })
     if (!mo) throw new NotFoundException(`MO ${id} not found`)
     // PRE_SHOP: op 000 "Build-up(Pre-Shop)" leads the routing's operations.
-    if (mo.shop_type === 'PRE_SHOP' && mo.routing_template) {
+    if (mo.has_preshop_op && mo.routing_template) {
       const sys = await this.prisma.mrp_routing_workcenter.findMany({
         where: { template: { code: PRESHOP_TEMPLATE_CODE } },
         orderBy: { sequence: 'asc' },
@@ -1628,6 +1628,7 @@ export class ManufacturingOrderService {
         data: {
           mo_code,
           shop_type: shopType,
+          has_preshop_op: shopType === 'PRE_SHOP',
           primary_mark_prefix_code: dto.primary_mark_prefix_code ?? null,
           project_id: scope.project_id,
           zone_id: scope.zone_id,
@@ -2056,11 +2057,11 @@ export class ManufacturingOrderService {
   }
 
   /** The MO's operations in routing order — op 000 first on a pre-shop MO. */
-  private async moOperations(mo: { shop_type: string | null; routing_template_id: number | null }) {
+  private async moOperations(mo: { has_preshop_op: boolean; routing_template_id: number | null }) {
     if (mo.routing_template_id == null) return []
     const opSelect = { id: true, sequence: true, op_code: true, name: true } as const
     return [
-      ...(mo.shop_type === 'PRE_SHOP'
+      ...(mo.has_preshop_op
         ? await this.prisma.mrp_routing_workcenter.findMany({ where: { template: { code: PRESHOP_TEMPLATE_CODE } }, orderBy: { sequence: 'asc' }, select: opSelect })
         : []),
       ...(await this.prisma.mrp_routing_workcenter.findMany({ where: { template_id: mo.routing_template_id }, orderBy: { sequence: 'asc' }, select: opSelect })),

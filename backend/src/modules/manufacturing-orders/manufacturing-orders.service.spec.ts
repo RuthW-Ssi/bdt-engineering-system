@@ -665,7 +665,7 @@ describe('ManufacturingOrderService.create — MO type', () => {
 describe('ManufacturingOrderService.findOne — PRE_SHOP op 000', () => {
   it('puts op 000 from SYS-PRESHOP before the routing operations', async () => {
     const op000 = { id: 900, sequence: 0, op_code: 'OP-000', name: 'Build-up(Pre-Shop)', activities_snapshot: [] }
-    const mo = { ...makeMo('CONFIRMED', []), shop_type: 'PRE_SHOP', routing_template: { id: 7, code: 'RT', name: 'R', operations: [{ id: 1, sequence: 10, op_code: 'CUT', activities_snapshot: [] }] } }
+    const mo = { ...makeMo('CONFIRMED', []), shop_type: 'PRE_SHOP', has_preshop_op: true, routing_template: { id: 7, code: 'RT', name: 'R', operations: [{ id: 1, sequence: 10, op_code: 'CUT', activities_snapshot: [] }] } }
     const prisma = {
       manufacturing_order: { findUnique: jest.fn().mockResolvedValue(mo) },
       activity_consume: { findMany: jest.fn().mockResolvedValue([]) },
@@ -865,7 +865,7 @@ describe('PRE_SHOP MO — created empty, filled in later', () => {
   it('creates an empty DRAFT PRE_SHOP MO with project, zone, plan and routing', async () => {
     const { svc, tx } = makeCreate()
     await svc.create({ shop_type: 'PRE_SHOP', project_id: 16, zone_id: 33, routing_template_id: 7, plan_start: '2026-10-08T01:00:00.000Z', assembly_lines: [] } as any, 1, 'tao')
-    expect(tx.manufacturing_order.create.mock.calls[0][0].data).toMatchObject({ shop_type: 'PRE_SHOP', status: 'DRAFT', project_id: 16, zone_id: 33, routing_template_id: 7 })
+    expect(tx.manufacturing_order.create.mock.calls[0][0].data).toMatchObject({ shop_type: 'PRE_SHOP', has_preshop_op: true, status: 'DRAFT', project_id: 16, zone_id: 33, routing_template_id: 7 })
   })
 
   it('an MO created with uploaded assemblies logs each of them and every part', async () => {
@@ -904,7 +904,7 @@ describe('PRE_SHOP MO — created empty, filled in later', () => {
 
   it('cannot be confirmed or started without assemblies and a routing', async () => {
     const prisma = {
-      manufacturing_order: { findUnique: jest.fn().mockResolvedValue({ id: 60, mo_code: 'MO-60', status: 'DRAFT', kind: 'ASSEMBLY', shop_type: 'PRE_SHOP', routing_template_id: null }) },
+      manufacturing_order: { findUnique: jest.fn().mockResolvedValue({ id: 60, mo_code: 'MO-60', status: 'DRAFT', kind: 'ASSEMBLY', shop_type: 'PRE_SHOP', has_preshop_op: true, routing_template_id: null }) },
       mo_assembly_line: { count: jest.fn().mockResolvedValue(0) },
     }
     const svc = new ManufacturingOrderService(prisma as any, {} as any, {} as any, {} as any, {} as any, {} as any)
@@ -932,7 +932,7 @@ describe('ManufacturingOrderService.mergePreshop', () => {
     bom_assembly: { id: asmId, assembly_mark: mark, dispatch_id: 14, length_mm: L == null ? null : String(L), weight_kg: '3561.15', dispatch: { source: 'PRE_SHOP' }, assembly_parts: parts },
   })
   function make(status = 'IN_PROGRESS', planned: { bom_assembly_id: number; qty_planned: string; work_order: { source_routing_op_id: number } }[] = [], woMarks: unknown[] = []) {
-    const mo = { id: 36, mo_code: 'MO-26000013', status, kind: 'ASSEMBLY', shop_type: 'PRE_SHOP', project_id: 16, zone_id: 33, sub_zone_id: null }
+    const mo = { id: 36, mo_code: 'MO-26000013', status, kind: 'ASSEMBLY', shop_type: 'PRE_SHOP', has_preshop_op: true, project_id: 16, zone_id: 33, sub_zone_id: null }
     const tx = {
       mo_assembly_line: { update: jest.fn(), createMany: jest.fn() },
       bom_assembly: { update: jest.fn() },
@@ -1138,7 +1138,7 @@ describe('ManufacturingOrderService.mergePreshop', () => {
   // T2: the paired save — rename_from on the uploaded row.
   describe('save — rename_from (T2)', () => {
     function makeRenameSave(opts: { oldPart?: Record<string, unknown>; woMarks?: unknown[]; bomAssemblyFindFirst?: unknown; txBomAssemblyFindFirst?: unknown; sharedOthersCount?: number } = {}) {
-      const mo = { id: 36, mo_code: 'MO-26000013', status: 'IN_PROGRESS', kind: 'ASSEMBLY', shop_type: 'PRE_SHOP', project_id: 16, zone_id: 33, sub_zone_id: null }
+      const mo = { id: 36, mo_code: 'MO-26000013', status: 'IN_PROGRESS', kind: 'ASSEMBLY', shop_type: 'PRE_SHOP', has_preshop_op: true, project_id: 16, zone_id: 33, sub_zone_id: null }
       let partMark = (opts.oldPart?.part_mark as string) ?? 'C-f1'
       // tracks the assembly's live mark across the whole test (including
       // several sequential mergePreshop calls against the same svc/tx) —
@@ -1366,7 +1366,7 @@ describe('ManufacturingOrderService.mergePreshop', () => {
         [2, { id: 2, assembly_id: 701, part_id: 900, qty: '1' }], // another assembly shares bom_part 900
       ])
       let nextPartId = 952
-      const mo = { id: 36, mo_code: 'MO-36', status: 'IN_PROGRESS', kind: 'ASSEMBLY', shop_type: 'PRE_SHOP', project_id: 16, zone_id: 33, sub_zone_id: null }
+      const mo = { id: 36, mo_code: 'MO-36', status: 'IN_PROGRESS', kind: 'ASSEMBLY', shop_type: 'PRE_SHOP', has_preshop_op: true, project_id: 16, zone_id: 33, sub_zone_id: null }
       const tx = {
         mo_assembly_line: { update: jest.fn() },
         bom_assembly: {
@@ -1441,7 +1441,7 @@ describe('ManufacturingOrderService.mergePreshop', () => {
         [1, { id: 1, assembly_id: 700, part_id: 900, qty: '1' }], // only assembly 700 uses P1 — not shared
         [2, { id: 2, assembly_id: 701, part_id: 901, qty: '1' }], // only assembly 701 uses P2 — not shared
       ])
-      const mo = { id: 36, mo_code: 'MO-36', status: 'IN_PROGRESS', kind: 'ASSEMBLY', shop_type: 'PRE_SHOP', project_id: 16, zone_id: 33, sub_zone_id: null }
+      const mo = { id: 36, mo_code: 'MO-36', status: 'IN_PROGRESS', kind: 'ASSEMBLY', shop_type: 'PRE_SHOP', has_preshop_op: true, project_id: 16, zone_id: 33, sub_zone_id: null }
       const assemblyMarkOf: Record<number, string> = { 700: '2AAA-1', 701: '2BBB-1' }
       const tx = {
         mo_assembly_line: { update: jest.fn() },
@@ -1608,7 +1608,7 @@ describe('ManufacturingOrderService.getAssemblies — progress per operation', (
 
   it('lists each operation with the WOs holding the mark and the QC-passed total', async () => {
     const prisma = {
-      manufacturing_order: { findUnique: jest.fn().mockResolvedValue({ id: 51, kind: 'ASSEMBLY', shop_type: 'PRE_SHOP', routing_template_id: 17 }) },
+      manufacturing_order: { findUnique: jest.fn().mockResolvedValue({ id: 51, kind: 'ASSEMBLY', shop_type: 'PRE_SHOP', has_preshop_op: true, routing_template_id: 17 }) },
       mrp_routing_workcenter: { findMany: jest.fn().mockImplementation(({ where }: any) => Promise.resolve(where.template?.code ? [OPS[0]] : OPS.slice(1))) },
       mo_assembly_line: { findMany: jest.fn().mockResolvedValue([line]) },
       work_order_mark: { findMany: jest.fn().mockResolvedValue([wm(9, 0, { qty_done: '2', qty_qc_passed: '2', actual_finish: '2026-10-14T03:30:00.000Z' })]) },
@@ -1630,7 +1630,7 @@ describe('ManufacturingOrderService.getAssemblies — progress per operation', (
 
   it('a mark split across several WOs of one operation lists each with its own qty; QC Passed adds up', async () => {
     const prisma = {
-      manufacturing_order: { findUnique: jest.fn().mockResolvedValue({ id: 51, kind: 'ASSEMBLY', shop_type: 'FULL_SHOP', routing_template_id: 17 }) },
+      manufacturing_order: { findUnique: jest.fn().mockResolvedValue({ id: 51, kind: 'ASSEMBLY', shop_type: 'FULL_SHOP', has_preshop_op: false, routing_template_id: 17 }) },
       mrp_routing_workcenter: { findMany: jest.fn().mockResolvedValue(OPS.slice(1)) },
       mo_assembly_line: { findMany: jest.fn().mockResolvedValue([{ ...line, qty: '3' }]) },
       work_order_mark: { findMany: jest.fn().mockResolvedValue([
@@ -1666,7 +1666,7 @@ describe('ManufacturingOrderService.updatePreshopParts', () => {
       work_order_event: { create: jest.fn() },
     }
     const prisma = {
-      manufacturing_order: { findUnique: jest.fn().mockResolvedValue({ id: 36, mo_code: 'MO-36', status, kind: 'ASSEMBLY', shop_type: 'PRE_SHOP' }) },
+      manufacturing_order: { findUnique: jest.fn().mockResolvedValue({ id: 36, mo_code: 'MO-36', status, kind: 'ASSEMBLY', shop_type: 'PRE_SHOP', has_preshop_op: true }) },
       mo_assembly_line: { findFirst: jest.fn().mockResolvedValue({ id: 5, mo_id: 36, qty: '3', bom_assembly_id: 700, bom_assembly: { id: 700, assembly_mark: 'BUH1-3', dispatch_id: 14, dispatch: { source } } }) },
       bom_assembly_part: { findMany: jest.fn().mockResolvedValue(rows) },
       $transaction: jest.fn((cb: (t: unknown) => unknown) => cb(tx)),
@@ -1782,7 +1782,7 @@ describe('ManufacturingOrderService — compare with the real BOM', () => {
       bom_mark_rename: { updateMany: jest.fn() },
     }
     const prisma = {
-      manufacturing_order: { findUnique: jest.fn().mockResolvedValue({ id: 46, mo_code: 'MO-23', status: 'DRAFT', kind: 'ASSEMBLY', shop_type: 'PRE_SHOP', project_id: 3, zone_id: 6, sub_zone_id: null }) },
+      manufacturing_order: { findUnique: jest.fn().mockResolvedValue({ id: 46, mo_code: 'MO-23', status: 'DRAFT', kind: 'ASSEMBLY', shop_type: 'PRE_SHOP', has_preshop_op: true, project_id: 3, zone_id: 6, sub_zone_id: null }) },
       mo_assembly_line: { findMany: jest.fn().mockResolvedValue(lines) },
       bom_dispatch: { findFirst: jest.fn().mockResolvedValue(bom.length ? { id: 28, revision: 1, uploaded_at: new Date('2026-10-08T10:57:00Z') } : null),
         count: jest.fn().mockResolvedValue(1), findMany: jest.fn().mockResolvedValue([{ id: 28, project_id: 3, zone_id: 6, sub_zone_id: null }]) },
@@ -2200,7 +2200,7 @@ describe('ManufacturingOrderService — Full shop mark confirmed as matching the
 // marks still wait to be compared with the zone's BOM.
 describe('ManufacturingOrderService.changeStatus — Complete waits for the BOM compare', () => {
   it('refuses DONE while marks are pending, allows it once none are', async () => {
-    const prisma = { manufacturing_order: { findUnique: jest.fn().mockResolvedValue({ id: 46, mo_code: 'MO-P2600023', status: 'IN_PROGRESS', kind: 'ASSEMBLY', shop_type: 'PRE_SHOP' }) } }
+    const prisma = { manufacturing_order: { findUnique: jest.fn().mockResolvedValue({ id: 46, mo_code: 'MO-P2600023', status: 'IN_PROGRESS', kind: 'ASSEMBLY', shop_type: 'PRE_SHOP', has_preshop_op: true }) } }
     const svc = new ManufacturingOrderService(prisma as any, {} as any, {} as any, {} as any, {} as any, {} as any)
     jest.spyOn(svc, 'bomCompare').mockResolvedValue({ bom: { dispatch_id: 28, revision: 1 }, rows: [], bom_only: [], pending: 2 } as any)
     await expect(svc.changeStatus(46, { to_status: 'DONE', reason: 'x', actual_start: '2026-10-01T01:00:00.000Z', actual_finish: '2026-10-02T01:00:00.000Z' } as any, 1, 'tao'))
@@ -2223,7 +2223,7 @@ describe('ManufacturingOrderService — MO revision', () => {
       work_order_mark: { findMany: jest.fn().mockResolvedValue([]) },
     }
     const prisma = {
-      manufacturing_order: { findUnique: jest.fn().mockResolvedValue({ id: 36, mo_code: 'MO-P2600023', status, kind: 'ASSEMBLY', shop_type: 'PRE_SHOP', revision }) },
+      manufacturing_order: { findUnique: jest.fn().mockResolvedValue({ id: 36, mo_code: 'MO-P2600023', status, kind: 'ASSEMBLY', shop_type: 'PRE_SHOP', has_preshop_op: true, revision }) },
       mo_assembly_line: { findFirst: jest.fn().mockResolvedValue({ id: 5, mo_id: 36, qty: '2', bom_assembly_id: 700, bom_assembly: { id: 700, assembly_mark: 'BUH1-3', dispatch_id: 14, dispatch: { source: 'PRE_SHOP' } } }) },
       $transaction: jest.fn((cb: (t: unknown) => unknown) => cb(tx)),
     }
@@ -2275,7 +2275,7 @@ describe('ManufacturingOrderService — marks renamed in the real BOM', () => {
       bom_mark_rename: { updateMany: jest.fn() },
     }
     const prisma = {
-      manufacturing_order: { findUnique: jest.fn().mockResolvedValue({ id: 46, mo_code: 'MO-P2600023', status: 'IN_PROGRESS', kind: 'ASSEMBLY', shop_type: 'PRE_SHOP', project_id: 3, zone_id: 6, sub_zone_id: null, revision: 1 }) },
+      manufacturing_order: { findUnique: jest.fn().mockResolvedValue({ id: 46, mo_code: 'MO-P2600023', status: 'IN_PROGRESS', kind: 'ASSEMBLY', shop_type: 'PRE_SHOP', has_preshop_op: true, project_id: 3, zone_id: 6, sub_zone_id: null, revision: 1 }) },
       mo_assembly_line: { findMany: jest.fn().mockResolvedValue([line]) },
       bom_dispatch: { findFirst: jest.fn().mockResolvedValue({ id: 28, revision: 1, uploaded_at: new Date() }), findMany: jest.fn().mockResolvedValue([]) },
       bom_assembly: { findMany: jest.fn().mockResolvedValue(bomRows) },
@@ -2330,7 +2330,7 @@ describe('ManufacturingOrderService — Complete waits for QC on every operation
   const M = (asm: number, op: number, passed: string | null) => ({ bom_assembly_id: asm, qty_qc_passed: passed, work_order: { source_routing_op_id: op, sequence: SEQ[op] ?? -1 } })
   function make(marks: unknown[], shop = 'PRE_SHOP') {
     const prisma = {
-      manufacturing_order: { findUnique: jest.fn().mockResolvedValue({ id: 51, mo_code: 'MO-P2600028', status: 'IN_PROGRESS', kind: 'ASSEMBLY', shop_type: shop, routing_template_id: 17 }) },
+      manufacturing_order: { findUnique: jest.fn().mockResolvedValue({ id: 51, mo_code: 'MO-P2600028', status: 'IN_PROGRESS', kind: 'ASSEMBLY', shop_type: shop, has_preshop_op: shop === 'PRE_SHOP', routing_template_id: 17 }) },
       mrp_routing_workcenter: { findMany: jest.fn().mockImplementation(({ where }: any) => Promise.resolve(where.template?.code ? [OPS[0]] : OPS.slice(1))) },
       mo_assembly_line: { findMany: jest.fn().mockResolvedValue(LINES) },
       work_order_mark: { findMany: jest.fn().mockResolvedValue(marks) },
