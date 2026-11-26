@@ -771,6 +771,9 @@ export interface BomDecision {
   bom_assembly_id: number; target_assembly_id: number | null
   old_mark: string; new_mark: string | null; fields: BomFieldChange[]; parts: BomPartChange[]
   qty_planned: number; qty_done: number; new_qty: number | null; is_last_mark: boolean
+  // the accept's pool: Σ qty of open WOs of this MO + operation on the old or target row; on_target = WOs already on the target row
+  op_total_planned: number
+  on_target: { work_order_id: number; wo_code: string; qty_planned: number; qty_done: number }[]
 }
 export interface BomUpdateInfo { id: number; at: string; by: string; text: string } // id: the History row
 export interface BomUpdates { decisions: BomDecision[]; done_wo_info: BomDecision[]; info: BomUpdateInfo[]; badge: number }

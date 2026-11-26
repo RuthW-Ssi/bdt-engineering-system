@@ -826,7 +826,7 @@ describe('WorkOrdersService.acceptNewVersion — target successor + qty per WO (
     const mark = makeMark({ qty_planned: opts.qtyPlanned ?? 6 })
     const latestAsm = { ...mark.bom_assembly, id: 200, dispatch_id: 20, qty: opts.bomQty ?? 8 }
     const prisma: any = {
-      work_order: { findUnique: jest.fn().mockResolvedValue({ id: 1, mo_id: 10, source_routing_op_id: 7 }) },
+      work_order: { findUnique: jest.fn().mockResolvedValue({ id: 1, mo_id: 10, source_routing_op_id: 7 }), findMany: jest.fn().mockResolvedValue([]) },
       work_order_mark: { findFirst: jest.fn().mockResolvedValue(mark), update: jest.fn(), findMany: jest.fn().mockResolvedValue(opts.others ?? []) },
       bom_dispatch: { findUnique: jest.fn().mockResolvedValue(makeDispatch(10, new Date('2026-01-01'))) },
       bom_assembly: { findFirst: jest.fn().mockResolvedValue(latestAsm) },
@@ -953,6 +953,60 @@ describe('WorkOrdersService.acceptNewVersion — target successor + qty per WO (
       .rejects.toThrow(new BadRequestException('จำนวนรวมเกิน BOM ใหม่ (8) — ระบุจำนวนแต่ละ WO'))
     const ok = await run([{ work_order_id: 1, qty: 5 }, { work_order_id: 2, qty: 3 }, { work_order_id: 3, qty: 8 }])
     expect(ok.work_order_mark.update).toHaveBeenCalledWith(expect.objectContaining({ where: { id: 3 }, data: expect.objectContaining({ qty_planned: 8 }) }))
+  })
+
+  // Ruling 21 (I5): a WO of the same MO + operation already on the target row
+  // takes part in the qty split — its qty can be set in the same accept.
+  describe('WOs already on the target row', () => {
+    const onTarget = { id: 3, work_order_id: 3, bom_assembly_id: 200, qty_planned: 4, qty_done: 0, qty_qc_passed: null, qty_rework: null, qty_renew: null, actual_finish: null, work_order: { source_routing_op_id: 7 } }
+    const mine = { id: 1, work_order_id: 1, bom_assembly_id: 100, qty_planned: 6, work_order: { source_routing_op_id: 7 } }
+    const wire = (prisma: any, target = onTarget) => {
+      prisma.work_order_mark.findMany = jest.fn(({ where }: any) => Promise.resolve(
+        where.bom_assembly_id === 200 ? [target] : where.bom_assembly_id?.in ? [mine, target] : []))
+      prisma.work_order.findMany = jest.fn().mockResolvedValue([{ id: 1, source_routing_op_id: 7 }])
+    }
+
+    it('6 on the old row + 4 on the target, BOM 8: qty_by_wo 5 + 3 → both set', async () => {
+      const { prisma, svc } = setup({ qtyPlanned: 6, bomQty: 8 })
+      wire(prisma)
+      await svc.acceptNewVersion(1, 'tester', { bom_assembly_id: 100, target_assembly_id: 200, qty_by_wo: [{ work_order_id: 1, qty: 5 }, { work_order_id: 3, qty: 3 }] } as any)
+      expect(prisma.work_order_mark.update).toHaveBeenCalledWith({ where: { id: 3 }, data: { qty_planned: 3 } })
+      expect(prisma.work_order_event.create).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ work_order_id: 3, work_order_mark_id: 3, event_type: 'EDIT' }) }))
+      const q = prisma.work_order_mark.findMany.mock.calls.find((c: any) => c[0].where.bom_assembly_id === 200)[0].where
+      expect(q).toEqual({ bom_assembly_id: 200, removed_at: null, work_order_id: { notIn: [1] }, work_order: { mo_id: 10, status: { notIn: ['DONE', 'CANCELLED'] }, source_routing_op_id: { in: [7] } } })
+    })
+
+    it('the target WO\'s qty counts in the total: 4 + 4 kept, BOM 6 → 400', async () => {
+      const { prisma, svc } = setup({ qtyPlanned: 6, bomQty: 6 })
+      wire(prisma)
+      await expect(svc.acceptNewVersion(1, 'tester', { bom_assembly_id: 100, target_assembly_id: 200, qty_by_wo: [{ work_order_id: 1, qty: 4 }] } as any))
+        .rejects.toThrow(new BadRequestException('จำนวนรวมเกิน BOM ใหม่ (6) — ระบุจำนวนแต่ละ WO'))
+    })
+
+    it('a WO on neither row is still not part of the accept', async () => {
+      const { prisma, svc } = setup({ qtyPlanned: 6, bomQty: 8 })
+      wire(prisma)
+      await expect(svc.acceptNewVersion(1, 'tester', { bom_assembly_id: 100, target_assembly_id: 200, qty_by_wo: [{ work_order_id: 9, qty: 1 }] } as any))
+        .rejects.toThrow('qty_by_wo: WO 9 is not part of this accept')
+    })
+
+    // Final review T6: a sibling can't go below what it already did — only the
+    // WO the accept is sent from has the QC breakdown path
+    it('lowering a target-row WO below its qty_done → 400', async () => {
+      const { prisma, svc } = setup({ qtyPlanned: 6, bomQty: 8 })
+      wire(prisma, { ...onTarget, qty_done: 3 })
+      await expect(svc.acceptNewVersion(1, 'tester', { bom_assembly_id: 100, target_assembly_id: 200, qty_by_wo: [{ work_order_id: 1, qty: 6 }, { work_order_id: 3, qty: 2 }] } as any))
+        .rejects.toThrow(new BadRequestException('จำนวนต่ำกว่าที่ทำแล้ว (3) — แก้จาก WO นั้นก่อน'))
+      expect(prisma.work_order_mark.update).not.toHaveBeenCalled()
+    })
+  })
+
+  it('T6: lowering a moved sibling below its qty_done → 400 "จำนวนต่ำกว่าที่ทำแล้ว (3) — แก้จาก WO นั้นก่อน"', async () => {
+    const { prisma, svc } = setup({ qtyPlanned: 6, bomQty: 8, others: [{ ...other, qty_done: 3 }] })
+    await expect(svc.acceptNewVersion(1, 'tester', {
+      bom_assembly_id: 100, target_assembly_id: 200, apply_to_other_wos: true, qty_by_wo: [{ work_order_id: 1, qty: 5 }, { work_order_id: 2, qty: 2 }],
+    } as any)).rejects.toThrow(new BadRequestException('จำนวนต่ำกว่าที่ทำแล้ว (3) — แก้จาก WO นั้นก่อน'))
+    expect(prisma.work_order_mark.update).not.toHaveBeenCalled()
   })
 
   // Fix round 1 (finding 3): the total is read inside the accept transaction,

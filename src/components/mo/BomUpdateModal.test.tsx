@@ -22,7 +22,7 @@ const decision = (over: Partial<BomDecision> = {}): BomDecision => ({
   work_order_id: 1, wo_code: 'WO-001', wo_status: 'IN_PROGRESS', work_order_mark_id: 11,
   bom_assembly_id: 100, target_assembly_id: 200, old_mark: 'BUH1', new_mark: 'BUH1',
   fields: [{ field: 'L', from: '6000', to: '6100' }], parts: [{ action: 'remove', part_mark: 'p9', changes: [] }],
-  qty_planned: 4, qty_done: 0, new_qty: 4, is_last_mark: false, ...over,
+  qty_planned: 4, qty_done: 0, new_qty: 4, is_last_mark: false, op_total_planned: 4, on_target: [], ...over,
 })
 const updates = (over: Partial<BomUpdates> = {}): BomUpdates => ({ decisions: [], done_wo_info: [], info: [], badge: 0, ...over })
 
@@ -97,6 +97,39 @@ describe('BomUpdateModal', () => {
     await waitFor(() => expect(acceptNewVersion).toHaveBeenCalledWith(1, expect.objectContaining({
       bom_assembly_id: 100, target_assembly_id: 200, apply_to_other_wos: true, qty_by_wo: [{ work_order_id: 1, qty: 2 }],
     })))
+  })
+
+  // Ruling 21 (I5): a WO already on the target row is part of the split
+  it('asks qty from op_total_planned and lists the WO already on the target row', async () => {
+    renderModal(updates({
+      decisions: [decision({ qty_planned: 4, new_qty: 5, op_total_planned: 7, on_target: [{ work_order_id: 3, wo_code: 'WO-003', qty_planned: 3, qty_done: 0 }] })],
+      badge: 1,
+    }))
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Accept' })).toBeEnabled())
+    fireEvent.click(screen.getByRole('button', { name: 'Accept' }))
+    const dialog = await screen.findByRole('dialog', { name: /Accept BOM change/ })
+    const t = within(dialog).getByLabelText('WO-003 quantity') as HTMLInputElement
+    const save = within(dialog).getByRole('button', { name: 'Save' })
+    expect(save).toBeDisabled() // 4 + 3 > 5
+    fireEvent.change(t, { target: { value: '1' } })
+    expect(save).toBeEnabled()
+    vi.mocked(acceptNewVersion).mockResolvedValue({} as Awaited<ReturnType<typeof acceptNewVersion>>)
+    fireEvent.click(save)
+    await waitFor(() => expect(acceptNewVersion).toHaveBeenCalledWith(1, expect.objectContaining({ qty_by_wo: [{ work_order_id: 3, qty: 1 }] })))
+  })
+
+  // Final review T6: only the WO the accept is sent from may go below its Done
+  it('a target-row WO below its Done blocks Save', async () => {
+    renderModal(updates({
+      decisions: [decision({ qty_planned: 4, new_qty: 5, op_total_planned: 7, on_target: [{ work_order_id: 3, wo_code: 'WO-003', qty_planned: 3, qty_done: 2 }] })],
+      badge: 1,
+    }))
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Accept' })).toBeEnabled())
+    fireEvent.click(screen.getByRole('button', { name: 'Accept' }))
+    const dialog = await screen.findByRole('dialog', { name: /Accept BOM change/ })
+    fireEvent.change(within(dialog).getByLabelText('WO-003 quantity'), { target: { value: '1' } })
+    expect(within(dialog).getByRole('button', { name: 'Save' })).toBeDisabled()
+    expect(within(dialog).getByText(/WO-003 is below its Done \(2\)/)).toBeInTheDocument()
   })
 
   it('accept shows the server message on 400/409', async () => {

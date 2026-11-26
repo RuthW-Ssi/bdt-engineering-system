@@ -242,8 +242,11 @@ export function BomUpdateModal({ moId, canWrite, operations = [], onClose }: {
 }
 
 /** Accept one changed row on every open WO holding it. Each WO keeps its qty
- *  (decision 14); when the WOs of one operation together exceed the new BOM
- *  qty, a qty per WO is asked and any total above it blocks Save. */
+ *  (decision 14); when the WOs of one operation — with those already on the
+ *  target row (ruling 21) — together exceed the new BOM qty, a qty per WO is
+ *  asked and any total above it blocks Save. */
+interface QtyRow { work_order_id: number; wo_code: string; qty_planned: number; qty_done: number; op: number; onTarget: boolean }
+
 function AcceptDialog({ group, seqOf, opName, onClose, onDone }: {
   group: Group
   seqOf: Map<number, number>
@@ -253,32 +256,44 @@ function AcceptDialog({ group, seqOf, opName, onClose, onDone }: {
 }) {
   const d0 = group.first
   const newQty = d0.new_qty
-  const [qty, setQty] = useState<Record<number, string>>(() => Object.fromEntries(group.wos.map(w => [w.work_order_id, String(w.qty_planned)])))
+  const opOf = (woId: number) => seqOf.get(woId) ?? -1
+  // the WOs moved by the accept, then the WOs of the same operation already on the target row
+  const rows: QtyRow[] = group.wos.map(w => ({ work_order_id: w.work_order_id, wo_code: w.wo_code, qty_planned: w.qty_planned, qty_done: w.qty_done, op: opOf(w.work_order_id), onTarget: false }))
+  for (const w of group.wos) {
+    for (const t of w.on_target ?? []) {
+      if (!rows.some(r => r.work_order_id === t.work_order_id)) rows.push({ ...t, op: opOf(w.work_order_id), onTarget: true })
+    }
+  }
+  const [qty, setQty] = useState<Record<number, string>>(() => Object.fromEntries(rows.map(w => [w.work_order_id, String(w.qty_planned)])))
   const [note, setNote] = useState('')
   const [breakdown, setBreakdown] = useState<QcBreakdown>(EMPTY_QC_BREAKDOWN)
   const [error, setError] = useState<string | null>(null)
   const [pending, setPending] = useState(false)
 
-  const opOf = (woId: number) => seqOf.get(woId) ?? -1
-  const sumOp = (op: number, get: (w: BomDecision) => number) => group.wos.filter(w => opOf(w.work_order_id) === op).reduce((s, w) => s + get(w), 0)
-  const ops = [...new Set(group.wos.map(w => opOf(w.work_order_id)))]
-  const entered = (w: BomDecision) => Number(qty[w.work_order_id] || 0)
+  const entered = (w: QtyRow) => Number(qty[w.work_order_id] || 0)
+  const sumOp = (op: number, get: (w: QtyRow) => number) => rows.filter(w => w.op === op).reduce((s, w) => s + get(w), 0)
+  const ops = [...new Set(rows.map(w => w.op))]
+  // the server's pool total (op_total_planned) — never less than what's listed
+  const opTotal = (op: number) => Math.max(sumOp(op, w => w.qty_planned), ...group.wos.filter(w => opOf(w.work_order_id) === op).map(w => w.op_total_planned ?? 0))
+  const hidden = (op: number) => opTotal(op) - sumOp(op, w => w.qty_planned)
   // ask per-WO qty only when keeping every WO's qty would exceed the new BOM qty
-  const askQty = newQty != null && ops.some(op => sumOp(op, w => w.qty_planned) > newQty)
-  const over = newQty != null && ops.some(op => sumOp(op, entered) > newQty)
-  const badInput = group.wos.some(w => qty[w.work_order_id] === '' || !Number.isInteger(entered(w)) || entered(w) < 0)
-  const maxFor = (w: BomDecision) => newQty == null ? undefined : Math.max(0, newQty - (sumOp(opOf(w.work_order_id), entered) - entered(w)))
-  // the server asks one QC breakdown, for the WO the accept is sent from
-  const belowDone = group.wos.filter(w => w.qty_done > entered(w))
+  const askQty = newQty != null && ops.some(op => opTotal(op) > newQty)
+  const over = newQty != null && ops.some(op => sumOp(op, entered) + hidden(op) > newQty)
+  const badInput = rows.some(w => qty[w.work_order_id] === '' || !Number.isInteger(entered(w)) || entered(w) < 0)
+  const maxFor = (w: QtyRow) => newQty == null ? undefined : Math.max(0, newQty - hidden(w.op) - (sumOp(w.op, entered) - entered(w)))
+  // the server asks one QC breakdown, for the WO the accept is sent from; a WO
+  // already on the target row can't go below its Done here (final review T6)
+  const belowDone = group.wos.filter(w => w.qty_done > Number(qty[w.work_order_id] || 0))
+  const targetBelowDone = rows.filter(w => w.onTarget && w.qty_done > entered(w))
   const primary = belowDone[0] ?? group.wos[0]
   const needsBreakdown = belowDone.length > 0
-  const canSave = !over && !badInput && belowDone.length <= 1 && (!needsBreakdown || qcBreakdownValid(breakdown, primary.qty_done))
+  const canSave = !over && !badInput && belowDone.length <= 1 && targetBelowDone.length === 0 && (!needsBreakdown || qcBreakdownValid(breakdown, primary.qty_done))
 
   async function save() {
     if (!canSave || d0.target_assembly_id == null) return
     setError(null)
     setPending(true)
-    const changed = group.wos.filter(w => entered(w) !== w.qty_planned).map(w => ({ work_order_id: w.work_order_id, qty: entered(w) }))
+    const changed = rows.filter(w => entered(w) !== w.qty_planned).map(w => ({ work_order_id: w.work_order_id, qty: entered(w) }))
     const qcNum = (s: string) => (needsBreakdown && s !== '' ? Number(s) : undefined)
     try {
       await acceptNewVersion(primary.work_order_id, {
@@ -312,13 +327,13 @@ function AcceptDialog({ group, seqOf, opName, onClose, onDone }: {
         {askQty && (
           <div style={{ marginBottom: 10 }}>
             <div style={{ fontSize: 12.5, color: '#8A4B0D', marginBottom: 6 }}>Total is above the new BOM qty ({newQty}) — enter the quantity for each WO.</div>
-            {group.wos.map(w => {
+            {rows.map(w => {
               const max = maxFor(w)
               const tooMuch = max != null && entered(w) > max
               return (
                 <label key={w.work_order_id} className="flex items-center" style={{ gap: 10, fontSize: 12.5, marginBottom: 6 }}>
                   <span style={{ fontFamily: 'monospace', fontWeight: 700, width: 130 }}>{w.wo_code}</span>
-                  <span style={{ color: '#888', flex: 1 }}>{opName(w.work_order_id)} · now {w.qty_planned} · done {w.qty_done}</span>
+                  <span style={{ color: '#888', flex: 1 }}>{w.onTarget ? 'already on the new BOM row' : opName(w.work_order_id)} · now {w.qty_planned} · done {w.qty_done}</span>
                   <input type="number" min={0} step={1} max={max} aria-label={`${w.wo_code} quantity`} value={qty[w.work_order_id]}
                     onChange={e => setQty(q => ({ ...q, [w.work_order_id]: e.target.value }))}
                     style={{ width: 80, padding: '5px 8px', fontSize: 13, borderRadius: 4, border: `1px solid ${tooMuch ? '#C8202A' : '#C2C2C2'}` }} />
@@ -328,6 +343,7 @@ function AcceptDialog({ group, seqOf, opName, onClose, onDone }: {
             {over && <div style={{ fontSize: 11.5, color: '#C8202A' }}>Total must not be above {newQty}</div>}
           </div>
         )}
+        {targetBelowDone.map(w => <div key={w.work_order_id} style={{ fontSize: 11.5, color: '#C8202A', marginBottom: 6 }}>{w.wo_code} is below its Done ({w.qty_done}) — change it on that WO first</div>)}
         {belowDone.length > 1 && <div style={{ fontSize: 11.5, color: '#C8202A', marginBottom: 6 }}>Only one WO can go below its Done quantity per accept</div>}
         {needsBreakdown && belowDone.length === 1 && (
           <>

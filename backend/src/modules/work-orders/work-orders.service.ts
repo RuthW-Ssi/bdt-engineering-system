@@ -1559,9 +1559,18 @@ export class WorkOrdersService {
     // unless qty_by_wo gives a new one — the BOM qty is never copied onto a WO.
     const qtyByWo = new Map((dto.qty_by_wo ?? []).map(e => [e.work_order_id, Number(e.qty)]))
     const inAccept = new Set([id, ...others.map(o => o.work_order_id)])
-    const stray = [...qtyByWo.keys()].filter(w => !inAccept.has(w))
+    // Ruling 21: a WO of the same MO + operation whose mark is already on the
+    // target row shares the new BOM qty — qty_by_wo may set it too
+    const onTarget = [...qtyByWo.keys()].some(w => !inAccept.has(w)) ? await this.targetRowMarks(wo.mo_id, latestAsm.id, inAccept) : []
+    const adjusted = onTarget.filter(m => qtyByWo.has(m.work_order_id))
+    const stray = [...qtyByWo.keys()].filter(w => !inAccept.has(w) && !onTarget.some(m => m.work_order_id === w))
     if (stray.length) throw new BadRequestException(`qty_by_wo: WO ${stray.join(', ')} is not part of this accept`)
     const qtyFor = (woId: number, current: Prisma.Decimal | number) => qtyByWo.get(woId) ?? Number(current)
+    // T6: only this WO has the QC breakdown path — a sibling can't drop below what it already did
+    for (const m of [...others, ...adjusted]) {
+      const done = m.qty_done == null ? 0 : Number(m.qty_done)
+      if (qtyByWo.has(m.work_order_id) && qtyByWo.get(m.work_order_id)! < done) throw new BadRequestException(`จำนวนต่ำกว่าที่ทำแล้ว (${done}) — แก้จาก WO นั้นก่อน`)
+    }
     const newQtyPlanned = qtyFor(id, mark.qty_planned)
     const newBomQty = latestAsm.qty == null ? null : Number(latestAsm.qty)
 
@@ -1659,7 +1668,7 @@ export class WorkOrdersService {
     await this.prisma.$transaction(async (tx) => {
       // Read + checked inside the tx, rows locked (fix round 1): a concurrent
       // accept / WO create can't slip a qty past the total.
-      if (newBomQty != null) await this.assertWithinBomQty(tx, wo, mark.id, originalBomAssemblyId, latestAsm.id, newQtyPlanned, others, qtyFor, newBomQty)
+      if (newBomQty != null) await this.assertWithinBomQty(tx, wo, mark.id, originalBomAssemblyId, latestAsm.id, newQtyPlanned, [...others, ...adjusted], qtyFor, newBomQty)
       await tx.work_order_mark.update({
         where: { id: mark.id },
         data: {
@@ -1723,8 +1732,35 @@ export class WorkOrdersService {
           await this.woAutoCreate.recomputeParts(tx, wo.mo_id, other.work_order_id, userName)
         }
       }
+
+      // WOs already on the target row whose qty this accept sets (ruling 21)
+      for (const m of adjusted) {
+        const q = qtyFor(m.work_order_id, m.qty_planned)
+        if (q === Number(m.qty_planned)) continue
+        await tx.work_order_mark.update({ where: { id: m.id }, data: { qty_planned: q } })
+        await tx.work_order_event.create({
+          data: {
+            work_order_id: m.work_order_id, work_order_mark_id: m.id, event_type: 'EDIT', recorded_by: userName,
+            notes: `จำนวนตาม BOM update (accept จาก WO ${id})`,
+            changes: diffProgress(m, { qty_planned: q }) as unknown as Prisma.InputJsonValue,
+          },
+        })
+        await this.woAutoCreate.recomputeDuration(tx, m.work_order_id)
+        await this.woAutoCreate.recomputeConsume(tx, m.work_order_id, userName)
+        await this.woAutoCreate.recomputeParts(tx, wo.mo_id, m.work_order_id, userName)
+      }
     })
     return this.findOne(id)
+  }
+
+  /** Non-removed marks on the target row of open WOs (not DONE / CANCELLED) of
+   *  the same MO, on an operation of a WO in the accept, outside the accept. */
+  private async targetRowMarks(moId: number, targetId: number, inAccept: Set<number>) {
+    const ops = (await this.prisma.work_order.findMany({ where: { id: { in: [...inAccept] } }, select: { source_routing_op_id: true } })).map(w => w.source_routing_op_id)
+    return this.prisma.work_order_mark.findMany({
+      where: { bom_assembly_id: targetId, removed_at: null, work_order_id: { notIn: [...inAccept] },
+        work_order: { mo_id: moId, status: { notIn: ['DONE', 'CANCELLED'] }, source_routing_op_id: { in: ops.filter((o): o is number => o != null) } } },
+    })
   }
 
   /** The version an accept moves to when the caller names none: the mark's

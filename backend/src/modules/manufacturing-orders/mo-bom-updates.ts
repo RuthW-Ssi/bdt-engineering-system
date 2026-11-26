@@ -15,6 +15,11 @@ export type DecisionItem = {
   target_assembly_id: number | null // null = removed from the BOM
   old_mark: string; new_mark: string | null; fields: FieldChange[]; parts: PartChange[]
   qty_planned: number; qty_done: number; new_qty: number | null; is_last_mark: boolean
+  // ruling 21: the accept's pool — Σ qty_planned of non-removed marks on open
+  // (not DONE / CANCELLED) WOs of this MO + this WO's operation, on the old or
+  // the target row; on_target = those WOs already on the target row
+  op_total_planned: number
+  on_target: { work_order_id: number; wo_code: string; qty_planned: number; qty_done: number }[]
 }
 export type InfoItem = { id: number; at: string; by: string; text: string } // id: the History row (ack by id, ruling 19)
 export type BomUpdates = { decisions: DecisionItem[]; done_wo_info: DecisionItem[]; info: InfoItem[]; badge: number }
@@ -37,7 +42,7 @@ async function woMarkItems(db: Db, lineage: Lineage, moId: number, cutoff: Date 
     select: {
       id: true, work_order_id: true, bom_assembly_id: true, qty_planned: true, qty_done: true,
       bom_assembly: { select: { assembly_mark: true, status: true, dispatch: { select: { source: true, revision: true } } } },
-      work_order: { select: { wo_code: true, status: true } },
+      work_order: { select: { wo_code: true, status: true, source_routing_op_id: true } },
     },
     orderBy: [{ work_order_id: 'asc' }, { id: 'asc' }],
   })
@@ -64,6 +69,9 @@ async function woMarkItems(db: Db, lineage: Lineage, moId: number, cutoff: Date 
     return p
   }
 
+  const isOpen = (status: string) => status !== 'DONE' && status !== 'CANCELLED'
+  const poolOf = (op: number | null, rows: number[]) => marks.filter(x => isOpen(x.work_order.status) && x.work_order.source_routing_op_id === op && rows.includes(x.bom_assembly_id))
+
   const open: DecisionItem[] = []
   const done: DecisionItem[] = []
   for (const m of marks) {
@@ -78,6 +86,10 @@ async function woMarkItems(db: Db, lineage: Lineage, moId: number, cutoff: Date 
       bom_assembly_id: m.bom_assembly_id, target_assembly_id: c.target_assembly_id,
       old_mark: m.bom_assembly.assembly_mark, new_mark: c.new_mark, fields: c.fields, parts: c.parts,
       qty_planned: num(m.qty_planned), qty_done: num(m.qty_done), new_qty: c.new_qty, is_last_mark: liveOnWo.get(m.work_order_id) === 1,
+      op_total_planned: poolOf(m.work_order.source_routing_op_id, [m.bom_assembly_id, ...(c.target_assembly_id != null ? [c.target_assembly_id] : [])])
+        .reduce((t, x) => t + num(x.qty_planned), 0),
+      on_target: c.target_assembly_id == null ? [] : poolOf(m.work_order.source_routing_op_id, [c.target_assembly_id])
+        .map(x => ({ work_order_id: x.work_order_id, wo_code: x.work_order.wo_code, qty_planned: num(x.qty_planned), qty_done: num(x.qty_done) })),
     }
     ;(m.work_order.status === 'DONE' ? done : open).push(item)
   }

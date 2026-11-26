@@ -42,7 +42,7 @@ describe('bomUpdates', () => {
       work_order_id: 10, wo_code: 'WO-10', wo_status: 'IN_PROGRESS', work_order_mark_id: 1,
       bom_assembly_id: 100, target_assembly_id: 200, old_mark: 'RF10', new_mark: 'RF10',
       fields: FIELDS, parts: [{ action: 'remove', part_mark: 'p2', changes: [] }],
-      qty_planned: 2, qty_done: 1, new_qty: 4, is_last_mark: false,
+      qty_planned: 2, qty_done: 1, new_qty: 4, is_last_mark: false, op_total_planned: 2, on_target: [],
     }])
     expect(r.done_wo_info).toEqual([])
     expect(r.badge).toBe(1)
@@ -154,5 +154,27 @@ describe('bomBadge (ruling 22)', () => {
     await expect(bomBadge(db as any, lineage as any, { id: 7, bom_ack_at: null }, cache)).resolves.toBe(2)
     expect(lineage.successorOf.mock.calls.map(c => [c[1], c[2]])).toEqual([[100, cache]])
     expect(lineage.diffRows.mock.calls[0][3]).toBe(cache)
+  })
+})
+
+// Ruling 21 (I5): the pool the accept splits — old + target row, same operation
+describe('bomUpdates — op pool', () => {
+  it('op_total_planned sums open WOs of the same op on the old or target row; on_target lists the target-row WOs', async () => {
+    const withOp = (m: Mark, op: number) => ({ ...m, work_order: { ...m.work_order, source_routing_op_id: op } })
+    const target = { ...mark(4, 13, 200, 'RF10', 'NOT_STARTED', '3', null), bom_assembly: { assembly_mark: 'RF10', status: 'ACTIVE', dispatch: { source: 'BOM_UPLOAD', revision: 0 } } }
+    const { db, lineage } = make([
+      withOp(mark(1, 10, 100, 'RF10', 'IN_PROGRESS', '4', '1'), 7),
+      withOp(mark(2, 12, 100, 'RF10', 'PAUSED', '2', null), 7),
+      withOp(mark(3, 14, 100, 'RF10', 'IN_PROGRESS', '9', null), 8), // other operation
+      withOp(target as Mark, 7),
+      withOp(mark(5, 15, 200, 'RF10', 'DONE', '5', '5'), 7), // DONE: not in the pool
+    ] as any)
+    const r = await bomUpdates(db as any, lineage as any, { id: 7, bom_ack_at: null })
+    const byWo = new Map(r.decisions.map(d => [d.work_order_id, d]))
+    expect(byWo.get(10)!.op_total_planned).toBe(9) // 4 + 2 + 3
+    expect(byWo.get(10)!.on_target).toEqual([{ work_order_id: 13, wo_code: 'WO-13', qty_planned: 3, qty_done: 0 }])
+    expect(byWo.get(14)!.op_total_planned).toBe(9)
+    expect(byWo.get(14)!.on_target).toEqual([])
+    expect(db.work_order_mark.findMany.mock.calls[0][0].select.work_order).toEqual({ select: { wo_code: true, status: true, source_routing_op_id: true } })
   })
 })
