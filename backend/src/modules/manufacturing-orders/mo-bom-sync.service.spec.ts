@@ -176,7 +176,7 @@ describe('MoBomSyncService.syncZone', () => {
     expect(tx.mo_assembly_line.delete.mock.invocationCallOrder[0]).toBeLessThan(tx.mo_assembly_line.update.mock.invocationCallOrder[0])
     expect(tx.mo_assembly_line.create).not.toHaveBeenCalled()
     expect(reasons()[0]).toContain('RF18 ชื่อ mark RF10 → RF18')
-    expect(tx.bom_mark_rename.updateMany).toHaveBeenCalledWith({ where: { id: { in: [55] }, used_at: null }, data: { used_at: expect.any(Date) } })
+    expect(tx.bom_mark_rename.updateMany).not.toHaveBeenCalled() // ruling 8: the sync never stamps used_at
   })
 
   it('stray line already on a WO is kept; the removed line stays removed', async () => {
@@ -242,7 +242,23 @@ describe('MoBomSyncService.syncZone', () => {
     expect(data).not.toHaveProperty('has_preshop_op')
     const [r] = second.reasons()
     expect(r.startsWith('อัปเดตตาม BOM Full shop upload 2: ')).toBe(true)
-    expect(r).toContain('MO type Pre-shop → Full shop')
+    expect(r).toContain('ประเภท MO: Full shop (เดิม Pre-shop)')
+    expect(r).not.toContain('MO type')
+    // ruling 9: the type is printed → a flip alone bumps Rev
+    expect(second.moService.bumpRevision).toHaveBeenCalledTimes(1)
+    expect(r).toContain('Rev.1 → Rev.2')
+  })
+
+  it('FULL_SHOP MO with allFullShop false → shop_type untouched', async () => {
+    const { svc, tx, writes } = setup({
+      mo: { id: 7, status: 'IN_PROGRESS', shop_type: 'FULL_SHOP', has_preshop_op: false, revision: 1 },
+      current: [row(40, 'M1', 30, 1, 'BOM_UPLOAD', 'MAIN')],
+      allFullShop: false,
+    })
+    const res = await svc.syncZone(SCOPE, 'eng1')
+    expect(tx.manufacturing_order.update).not.toHaveBeenCalled()
+    expect(writes()).toEqual([])
+    expect(res).toEqual({ moId: 7, changed: false })
   })
 
   it('DONE MO + added mark → status IN_PROGRESS with status row by actor', async () => {
@@ -282,6 +298,7 @@ describe('MoBomSyncService.syncZone', () => {
     expect(await svc.syncZone(SCOPE, 'eng1')).toEqual({ moId: null, changed: false })
     expect(tx.manufacturing_order.findFirst).toHaveBeenCalledWith(expect.objectContaining({
       where: { kind: 'ASSEMBLY', status: { not: 'CANCELLED' }, project_id: 1, zone_id: 2, sub_zone_id: null },
+      orderBy: { id: 'desc' },
     }))
     expect(lineage.currentZoneBom).not.toHaveBeenCalled()
   })

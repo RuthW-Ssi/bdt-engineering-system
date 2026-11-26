@@ -40,7 +40,7 @@ export class MoBomSyncService {
   /** Apply the zone's BOM change to its ASSEMBLY MO (DONE included). `db`: run
    *  inside the caller's transaction (the BOM save); else its own. Idempotent. */
   async syncZone(scope: Scope, actor: string, db?: Tx): Promise<{ moId: number | null; changed: boolean }> {
-    return db ? this.run(db, scope, actor) : this.prisma.$transaction(tx => this.run(tx, scope, actor))
+    return db ? this.run(db, scope, actor) : this.prisma.$transaction(tx => this.run(tx, scope, actor), { timeout: 60_000 })
   }
 
   private async run(tx: Tx, scope: Scope, actor: string): Promise<{ moId: number | null; changed: boolean }> {
@@ -48,6 +48,7 @@ export class MoBomSyncService {
     const found = await tx.manufacturing_order.findFirst({
       where: { kind: 'ASSEMBLY', status: { not: 'CANCELLED' }, project_id: scope.projectId, zone_id: scope.zoneId, sub_zone_id: scope.subZoneId },
       select: { id: true },
+      orderBy: { id: 'desc' },
     })
     if (!found) return { moId: null, changed: false }
     await tx.$queryRaw`SELECT id FROM manufacturing_order WHERE id = ${found.id} FOR UPDATE`
@@ -66,12 +67,11 @@ export class MoBomSyncService {
     const items: string[] = [] // visible History items
     let wrote = false // any write at all (an identical switch is silent but still a write)
     const touched: number[] = [] // assembly ids whose open WOs may need a top-up
-    const usedRenames: number[] = []
     const live = new Map(lines.filter(l => !l.removed_at).map(l => [l.bom_assembly_id, l])) // assembly id → non-removed line
     const deleted = new Set<number>()
 
     /** Move one line onto the row that replaced its row (steps 2 and 3). */
-    const repoint = async (line: LineRow, to: CurrentRow, renameIds: number[], unRemove: boolean) => {
+    const repoint = async (line: LineRow, to: CurrentRow, unRemove: boolean) => {
       const other = lines.find(l => l.id !== line.id && !deleted.has(l.id) && l.bom_assembly_id === to.id)
       if (other) {
         // the successor already has a line (added by an earlier sync before the
@@ -101,7 +101,6 @@ export class MoBomSyncService {
       }
       live.delete(line.bom_assembly_id)
       live.set(to.id, line)
-      usedRenames.push(...renameIds)
       wrote = true
     }
 
@@ -109,7 +108,7 @@ export class MoBomSyncService {
     for (const line of lines) {
       if (line.removed_at || deleted.has(line.id)) continue
       const s = await this.lineage.successorOf(tx, line.bom_assembly_id)
-      if (s.kind === 'replaced') await repoint(line, s.row, s.renameIds, false)
+      if (s.kind === 'replaced') await repoint(line, s.row, false)
       else if (s.kind === 'gone') {
         const { label: l } = await label()
         await tx.mo_assembly_line.update({ where: { id: line.id }, data: { removed_at: new Date(), removed_reason: `ลบใน BOM ${l}` } })
@@ -122,7 +121,7 @@ export class MoBomSyncService {
     for (const line of lines) {
       if (!line.removed_at || deleted.has(line.id)) continue
       const s = await this.lineage.successorOf(tx, line.bom_assembly_id)
-      if (s.kind === 'replaced') await repoint(line, s.row, s.renameIds, true)
+      if (s.kind === 'replaced') await repoint(line, s.row, true)
     }
 
     // 4. marks new in this BOM version (ruling 1: isNewInVersion true only; null = no earlier version → none)
@@ -142,22 +141,19 @@ export class MoBomSyncService {
     }
     const lineChanged = items.length > 0
 
-    // 5. MO type follows the zone; has_preshop_op is never cleared
-    if (!bom.empty) {
-      const type = bom.allFullShop ? 'FULL_SHOP' : 'PRE_SHOP'
-      if (type !== mo.shop_type) {
-        await tx.manufacturing_order.update({ where: { id: moId }, data: { shop_type: type } })
-        items.push(`MO type ${mo.shop_type === 'PRE_SHOP' ? 'Pre-shop' : 'Full shop'} → ${type === 'PRE_SHOP' ? 'Pre-shop' : 'Full shop'}`)
-        wrote = true
-      }
+    // 5. MO type: Pre-shop → Full shop once the whole zone is Full shop, never
+    //    back (ruling 7); has_preshop_op is never cleared. No " → " in the item:
+    //    moHistory would read "MO" as a mark.
+    let typeFlipped = false
+    if (!bom.empty && bom.allFullShop && mo.shop_type === 'PRE_SHOP') {
+      await tx.manufacturing_order.update({ where: { id: moId }, data: { shop_type: 'FULL_SHOP' } })
+      items.push('ประเภท MO: Full shop (เดิม Pre-shop)')
+      typeFlipped = wrote = true
     }
 
-    // 6. printed data changed → Rev bump; open WOs on touched rows follow
-    if (lineChanged) {
-      await this.mo.bumpRevision(tx, mo, items)
-      await this.mo.syncWos(tx, moId, touched, actor)
-    }
-    if (usedRenames.length) await tx.bom_mark_rename.updateMany({ where: { id: { in: [...new Set(usedRenames)] }, used_at: null }, data: { used_at: new Date() } })
+    // 6. printed data changed (lines, or the MO type — ruling 9) → Rev bump; open WOs on touched rows follow
+    if (lineChanged || typeFlipped) await this.mo.bumpRevision(tx, mo, items)
+    if (lineChanged) await this.mo.syncWos(tx, moId, touched, actor)
 
     // 7. DONE MO got new marks → back to IN_PROGRESS (decision 17, automatic by design)
     let status: MoStatus = mo.status
@@ -194,7 +190,7 @@ export class MoBomSyncService {
       orderBy: { id: 'desc' },
     })
     const d = ds.find(isBomVersion)
-    if (!d) return { kind: 'Full shop', label: '' }
+    if (!d) return { kind: 'Full shop', label: `rev ${ds[0]?.revision ?? 0}` } // never an empty label
     if (d.source !== 'BOM_UPLOAD') return { kind: 'Pre-shop', label: `rev ${d.revision}` }
     const n = (await uploadNumbersOf(tx, [d.id])).get(d.id)
     return { kind: 'Full shop', label: n != null ? `upload ${n}` : `rev ${d.revision}` }
