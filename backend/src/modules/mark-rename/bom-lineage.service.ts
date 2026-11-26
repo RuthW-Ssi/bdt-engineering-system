@@ -10,7 +10,7 @@ import { partRenameChain, renameChain, type RenameRow } from './mark-alias'
 
 export type Scope = { projectId: number; zoneId: number; subZoneId: number | null }
 export type Slot = 'MAIN' | 'ACC' | null
-export type CurrentRow = { id: number; assembly_mark: string; slot: Slot; dispatch_id: number; source: 'PRE_SHOP' | 'BOM_UPLOAD'; qty: number }
+export type CurrentRow = { id: number; assembly_mark: string; slot: Slot; dispatch_id: number; source: 'PRE_SHOP' | 'BOM_UPLOAD'; qty: number; uploaded_at?: Date }
 export type Successor =
   | { kind: 'mo_owned' } // row is PRE_SHOP revision 0 (MO page)
   | { kind: 'current' } // row still ACTIVE
@@ -19,6 +19,12 @@ export type Successor =
 
 type Db = Pick<Prisma.TransactionClient, 'bom_assembly' | 'bom_dispatch' | 'bom_mark_rename'>
 type DispatchKind = { source: string; revision: number }
+type ZoneBom = { rows: CurrentRow[]; allFullShop: boolean; empty: boolean }
+/** Per-call memo (ruling 22): one read of a zone's BOM / renames shared by
+ *  many lookups — only for read-only callers (the MO list badge). */
+export type LineageCache = { bom: Map<string, Promise<ZoneBom>>; renames: Map<string, Promise<RenameRow[]>> }
+export const newLineageCache = (): LineageCache => ({ bom: new Map(), renames: new Map() })
+const key = (s: Scope, k = '') => `${s.projectId}:${s.zoneId}:${s.subZoneId ?? '-'}:${k}`
 
 /** A BOM version: a Full shop, or a BOM-page pre-shop (rev ≥ 1). MO pre-shop (rev 0) never is. */
 export const isBomVersion = (d: DispatchKind) => d.source === 'BOM_UPLOAD' || (d.source === 'PRE_SHOP' && d.revision >= 1)
@@ -29,16 +35,22 @@ export class BomLineageService {
   /** ACTIVE rows of the scope's BOM versions (status ≠ error). allFullShop: no
    *  pre-shop row left; a Separate zone also needs a Full shop row in BOTH MAIN
    *  and ACC (decision 11, controller ruling 4). */
-  async currentZoneBom(db: Db, scope: Scope): Promise<{ rows: CurrentRow[]; allFullShop: boolean; empty: boolean }> {
+  async currentZoneBom(db: Db, scope: Scope, cache?: LineageCache): Promise<ZoneBom> {
+    if (cache) {
+      const k = key(scope)
+      if (!cache.bom.has(k)) cache.bom.set(k, this.currentZoneBom(db, scope))
+      return cache.bom.get(k)!
+    }
     const found = await db.bom_assembly.findMany({
       where: { status: 'ACTIVE', dispatch: { project_id: scope.projectId, zone_id: scope.zoneId, sub_zone_id: scope.subZoneId, status: { not: 'error' } } },
-      select: { id: true, assembly_mark: true, slot: true, dispatch_id: true, qty: true, dispatch: { select: { source: true, revision: true, upload_mode: true } } },
+      select: { id: true, assembly_mark: true, slot: true, dispatch_id: true, qty: true, dispatch: { select: { source: true, revision: true, upload_mode: true, uploaded_at: true } } },
       orderBy: { id: 'asc' },
     })
     const bom = found.filter(r => isBomVersion(r.dispatch))
     const rows: CurrentRow[] = bom.map(r => ({
       id: r.id, assembly_mark: r.assembly_mark, slot: slotOf(r.slot), dispatch_id: r.dispatch_id,
       source: r.dispatch.source as CurrentRow['source'], qty: r.qty == null ? 0 : Number(r.qty),
+      ...(r.dispatch.uploaded_at ? { uploaded_at: r.dispatch.uploaded_at } : {}),
     }))
     const separate = bom.some(r => r.slot != null || r.dispatch.upload_mode === 'separate')
     const fullIn = (slot: Slot) => rows.some(r => r.slot === slot && r.source === 'BOM_UPLOAD')
@@ -51,7 +63,7 @@ export class BomLineageService {
    *  partRenameChain in WO accept) → replaced + renamedFrom; 2) else the same
    *  mark, current → replaced (no renamedFrom), also when a chain exists but
    *  none of its hops is current; 3) else gone. */
-  async successorOf(db: Db, assemblyId: number): Promise<Successor> {
+  async successorOf(db: Db, assemblyId: number, cache?: LineageCache): Promise<Successor> {
     const row = await db.bom_assembly.findUnique({
       where: { id: assemblyId },
       select: { id: true, assembly_mark: true, slot: true, status: true, dispatch_id: true,
@@ -64,10 +76,10 @@ export class BomLineageService {
     const d = row.dispatch
     const scope = { projectId: d.project_id, zoneId: d.zone_id, subZoneId: d.sub_zone_id }
     const slot = slotOf(row.slot)
-    const current = (await this.currentZoneBom(db, scope)).rows.filter(r => r.slot === slot)
+    const current = (await this.currentZoneBom(db, scope, cache)).rows.filter(r => r.slot === slot)
     const byMark = new Map(current.map(r => [r.assembly_mark, r]))
 
-    const renames = await this.renames(db, scope, 'ASSEMBLY')
+    const renames = await this.renames(db, scope, 'ASSEMBLY', cache)
     const chain = renameChain(renames, 'ASSEMBLY', row.assembly_mark, row.dispatch_id)
     for (let i = chain.length - 1; i > 0; i--) {
       const hit = byMark.get(chain[i].mark)
@@ -75,6 +87,23 @@ export class BomLineageService {
     }
     const same = byMark.get(row.assembly_mark)
     return same ? { kind: 'replaced', row: same, renameIds: [] } : { kind: 'gone' }
+  }
+
+  /** When a dropped row left the BOM (ruling 16): the upload time of the first
+   *  BOM version after the row's own that holds rows of its slot; null = none. */
+  async supersededAt(db: Db, assemblyId: number): Promise<Date | null> {
+    const row = await db.bom_assembly.findUnique({
+      where: { id: assemblyId },
+      select: { slot: true, dispatch_id: true, dispatch: { select: { project_id: true, zone_id: true, sub_zone_id: true } } },
+    })
+    if (!row) return null
+    const later = await db.bom_dispatch.findMany({
+      where: { project_id: row.dispatch.project_id, zone_id: row.dispatch.zone_id, sub_zone_id: row.dispatch.sub_zone_id, status: { not: 'error' },
+        id: { gt: row.dispatch_id }, assemblies: { some: { slot: row.slot } } },
+      select: { id: true, source: true, revision: true, uploaded_at: true },
+      orderBy: { id: 'asc' },
+    })
+    return later.find(isBomVersion)?.uploaded_at ?? null
   }
 
   /** Ruling 1: is a current row's mark new in its version? null = no earlier
@@ -105,12 +134,12 @@ export class BomLineageService {
 
   /** Old row vs new row, with confirmed part renames between their versions
    *  (furthest hop present in the new row, as in WO accept). */
-  async diffRows(db: Db, oldAssemblyId: number, newAssemblyId: number): Promise<AssemblyDiff> {
+  async diffRows(db: Db, oldAssemblyId: number, newAssemblyId: number, cache?: LineageCache): Promise<AssemblyDiff> {
     const oldRow = await loadAsmSnapshot(db, oldAssemblyId)
     const newRow = await loadAsmSnapshot(db, newAssemblyId)
     const own = await db.bom_dispatch.findUnique({ where: { id: oldRow.dispatch_id }, select: { project_id: true, zone_id: true, sub_zone_id: true } })
     const renames = own
-      ? (await this.renames(db, { projectId: own.project_id, zoneId: own.zone_id, subZoneId: own.sub_zone_id }, 'PART')).filter(r => r.dispatch_id <= newRow.dispatch_id)
+      ? (await this.renames(db, { projectId: own.project_id, zoneId: own.zone_id, subZoneId: own.sub_zone_id }, 'PART', cache)).filter(r => r.dispatch_id <= newRow.dispatch_id)
       : []
     const newMarks = new Set(newRow.parts.map(p => p.part_mark))
     const map = new Map<string, string>()
@@ -122,7 +151,12 @@ export class BomLineageService {
   }
 
   /** Confirmed pairs of the scope recorded on BOM versions (MO pre-shop pairings left out). */
-  private async renames(db: Db, scope: Scope, kind: 'ASSEMBLY' | 'PART'): Promise<RenameRow[]> {
+  private async renames(db: Db, scope: Scope, kind: 'ASSEMBLY' | 'PART', cache?: LineageCache): Promise<RenameRow[]> {
+    if (cache) {
+      const k = key(scope, kind)
+      if (!cache.renames.has(k)) cache.renames.set(k, this.renames(db, scope, kind))
+      return cache.renames.get(k)!
+    }
     const rows = await db.bom_mark_rename.findMany({
       where: { project_id: scope.projectId, zone_id: scope.zoneId, sub_zone_id: scope.subZoneId, kind },
       select: { id: true, kind: true, from_mark: true, to_mark: true, dispatch_id: true, dispatch: { select: { source: true, revision: true } } },

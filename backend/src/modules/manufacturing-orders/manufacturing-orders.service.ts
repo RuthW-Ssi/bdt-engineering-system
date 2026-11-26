@@ -34,7 +34,7 @@ import { bomVersionLabel } from './bom-version-label'
 
 // pg_advisory_xact_lock(class, zone_id) class for "one MO per zone" — the
 // two-int key space can't collide with the scheduler's single-bigint key.
-const ZONE_MO_LOCK = 4201
+export const ZONE_MO_LOCK = 4201
 
 /**
  * P3 status state machine: allowed forward transitions.
@@ -1272,9 +1272,13 @@ export class ManufacturingOrderService {
       const shopType = bom.allFullShop ? 'FULL_SHOP' as const : 'PRE_SHOP' as const
 
       const mo_code = await this.codeGen.generate(tx, shopType)
+      const now = new Date()
       const created = await tx.manufacturing_order.create({
         data: {
           mo_code,
+          // follows the BOM from now on (rulings 16-17)
+          follows_bom: true,
+          bom_cutoff_at: now,
           shop_type: shopType,
           has_preshop_op: !bom.allFullShop, // op 000 stays even after a later flip (decision 5)
           primary_mark_prefix_code: dto.primary_mark_prefix_code ?? null,

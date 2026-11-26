@@ -17,7 +17,7 @@ const row = (id: number, mark: string, dispatch_id: number, qty = 2, source: Cur
 const identical: AssemblyDiff = { identical: true, renamed: false, fields: [], parts: [] }
 
 function setup(opts: {
-  mo?: { id: number; status: string; shop_type: string; has_preshop_op: boolean; revision: number } | null
+  mo?: { id: number; status: string; shop_type: string; has_preshop_op: boolean; revision: number; follows_bom?: boolean; bom_cutoff_at?: Date | null } | null
   lines?: Line[]
   current?: CurrentRow[]
   allFullShop?: boolean
@@ -301,5 +301,64 @@ describe('MoBomSyncService.syncZone', () => {
       orderBy: { id: 'desc' },
     }))
     expect(lineage.currentZoneBom).not.toHaveBeenCalled()
+  })
+
+  // ── final-review fix wave (rulings 16-18) ──────────────────────────────────
+  const FOLLOWS = { id: 7, status: 'IN_PROGRESS', shop_type: 'PRE_SHOP', has_preshop_op: true, revision: 1, follows_bom: true, bom_cutoff_at: new Date('2026-11-27T00:00:00Z') }
+
+  it('takes the per-zone MO lock (same key as create) before the MO row lock (ruling 18)', async () => {
+    const { svc, tx } = setup({ mo: FOLLOWS })
+    await svc.syncZone(SCOPE, 'eng1')
+    const calls = tx.$queryRaw.mock.calls
+    expect(calls[0][0].join('?')).toContain('pg_advisory_xact_lock')
+    expect(calls[0].slice(1)).toEqual([4201, 2])
+    expect(calls[1][0].join('?')).toContain('FOR UPDATE')
+  })
+
+  it('follows_bom: Separate MAIN-only pre-shop MO → ACC saved → ACC marks added (C1)', async () => {
+    const { svc, tx } = setup({
+      mo: FOLLOWS,
+      lines: [{ id: 1, bom_assembly_id: 40, qty: 1, line_seq: 0, removed_at: null, mark: 'M1', rowQty: 1 }],
+      current: [row(40, 'M1', 20, 1, 'PRE_SHOP', 'MAIN'), row(41, 'A1', 21, 3, 'PRE_SHOP', 'ACC')],
+      newInVersion: { 41: null }, // first ACC version: no earlier version of the slot
+      asms: [{ id: 41, mark: 'A1', qty: 3, dispatch_id: 21 }],
+    })
+    await svc.syncZone(SCOPE, 'eng1')
+    expect(tx.mo_assembly_line.create).toHaveBeenCalledTimes(1)
+    expect(tx.mo_assembly_line.create.mock.calls[0][0].data).toMatchObject({ mo_id: 7, bom_assembly_id: 41, line_seq: 1 })
+  })
+
+  it('follows_bom: a missed sync self-heals — the next save adds the previously-new mark (I6)', async () => {
+    const { svc, tx } = setup({
+      mo: FOLLOWS,
+      lines: [{ id: 1, bom_assembly_id: 10, qty: 2, line_seq: 0, removed_at: null, mark: 'RF10', rowQty: 2 }],
+      current: [row(10, 'RF10', 20), row(30, 'RF30', 20)],
+      newInVersion: { 30: false }, // no longer new in the latest version
+      asms: [{ id: 30, mark: 'RF30', qty: 2, dispatch_id: 20 }],
+    })
+    await svc.syncZone(SCOPE, 'eng1')
+    expect(tx.mo_assembly_line.create.mock.calls.map(c => c[0].data.bom_assembly_id)).toEqual([30])
+  })
+
+  it('follows_bom: a row covered as the successor of a line row is not added again', async () => {
+    const { svc, tx } = setup({
+      mo: FOLLOWS,
+      lines: [{ id: 1, bom_assembly_id: 10, qty: 2, line_seq: 0, removed_at: null, mark: 'RF10', rowQty: 2 }],
+      current: [row(11, 'RF10', 20)],
+      // superseded before the cutoff → not repointed, but still covers row 11
+      successors: { 10: { kind: 'replaced', row: { ...row(11, 'RF10', 20), uploaded_at: new Date('2026-11-20T00:00:00Z') }, renameIds: [] } },
+    })
+    await svc.syncZone(SCOPE, 'eng1')
+    expect(tx.mo_assembly_line.create).not.toHaveBeenCalled()
+  })
+
+  it('legacy MO (follows_bom false): a not-new unlined row is still not added', async () => {
+    const { svc, tx } = setup({
+      lines: [{ id: 1, bom_assembly_id: 10, qty: 2, line_seq: 0, removed_at: null, mark: 'RF10', rowQty: 2 }],
+      current: [row(10, 'RF10', 20), row(30, 'RF30', 20)],
+      newInVersion: { 30: false },
+    })
+    await svc.syncZone(SCOPE, 'eng1')
+    expect(tx.mo_assembly_line.create).not.toHaveBeenCalled()
   })
 })

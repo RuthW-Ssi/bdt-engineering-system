@@ -1591,6 +1591,12 @@ model manufacturing_order {
   has_preshop_op           Boolean             @default(false)
   // When the user last acknowledged the BOM changes shown against this MO.
   bom_ack_at               DateTime?           @db.Timestamptz
+  // MO follows the BOM (2026-11-26, rulings 16-17): created from the zone's
+  // BOM → every current row not on a line is added by the sync; legacy MOs
+  // (false) only get marks new in a version. Sync + decisions only act on BOM
+  // changes whose dispatch was uploaded after bom_cutoff_at.
+  follows_bom              Boolean             @default(false)
+  bom_cutoff_at            DateTime?           @db.Timestamptz
   // MO version (2026-10-09): +1 each time the assembly / part data that goes on
   // the printed MO/WO changes after Confirm — uploads, part edits, BOM compare
   // results, mark renames. Plan-date edits and DRAFT changes don't count.

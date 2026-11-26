@@ -610,6 +610,16 @@ describe('ManufacturingOrderService.create — from the zone\'s BOM', () => {
     expect(codeGen.generate).toHaveBeenCalledWith(tx, 'FULL_SHOP')
   })
 
+  it('a created MO follows the BOM from its create time (rulings 16-17)', async () => {
+    const { svc, tx } = make(FULL)
+    const before = Date.now()
+    await svc.create(DTO as any, 1, 'tao')
+    const data = tx.manufacturing_order.create.mock.calls[0][0].data
+    expect(data.follows_bom).toBe(true)
+    expect(data.bom_cutoff_at).toBeInstanceOf(Date)
+    expect(data.bom_cutoff_at.getTime()).toBeGreaterThanOrEqual(before)
+  })
+
   it('zone with no current BOM → 400 "Zone นี้ยังไม่มี BOM — รอทีม Engineer อัปโหลดก่อน"', async () => {
     const { svc, tx } = make({ rows: [], allFullShop: false, empty: true })
     await expect(svc.create(DTO as any, 1, 'tao')).rejects.toThrow(new BadRequestException('Zone นี้ยังไม่มี BOM — รอทีม Engineer อัปโหลดก่อน'))

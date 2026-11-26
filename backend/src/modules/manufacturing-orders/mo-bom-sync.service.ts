@@ -1,11 +1,11 @@
 import { Injectable } from '@nestjs/common'
 import { MoStatus, Prisma } from '@prisma/client'
 import { PrismaService } from '../../prisma/prisma.service'
-import { BomLineageService, type CurrentRow, type Scope } from '../mark-rename/bom-lineage.service'
+import { BomLineageService, type CurrentRow, type Scope, type Successor } from '../mark-rename/bom-lineage.service'
 import { loadAsmSnapshot, partLineText, type AssemblyDiff } from '../mark-rename/assembly-diff'
 import { bomVersionLabel } from './bom-version-label'
 import { ASM_FIELDS, asmValues, valueText } from './preshop/asm-fields'
-import { ManufacturingOrderService } from './manufacturing-orders.service'
+import { ManufacturingOrderService, ZONE_MO_LOCK } from './manufacturing-orders.service'
 
 // MO follows the BOM (2026-11-26, wiki features/mo-bom-sync-plan.md). Runs
 // right after a BOM save: lines on rows the save superseded move to the row
@@ -44,7 +44,9 @@ export class MoBomSyncService {
   }
 
   private async run(tx: Tx, scope: Scope, actor: string): Promise<{ moId: number | null; changed: boolean }> {
-    // 1. the scope's MO, locked like WO create (wo-auto-create createOrAddMarks)
+    // 1. the zone lock MO create takes (ruling 18: a create and a BOM save can't
+    //    interleave), then the scope's MO, locked like WO create (createOrAddMarks)
+    await tx.$queryRaw`SELECT 1 FROM (SELECT pg_advisory_xact_lock(${ZONE_MO_LOCK}::int, ${scope.zoneId}::int)) l`
     const found = await tx.manufacturing_order.findFirst({
       where: { kind: 'ASSEMBLY', status: { not: 'CANCELLED' }, project_id: scope.projectId, zone_id: scope.zoneId, sub_zone_id: scope.subZoneId },
       select: { id: true },
@@ -52,7 +54,7 @@ export class MoBomSyncService {
     })
     if (!found) return { moId: null, changed: false }
     await tx.$queryRaw`SELECT id FROM manufacturing_order WHERE id = ${found.id} FOR UPDATE`
-    const mo = await tx.manufacturing_order.findUnique({ where: { id: found.id }, select: { id: true, status: true, shop_type: true, revision: true } })
+    const mo = await tx.manufacturing_order.findUnique({ where: { id: found.id }, select: { id: true, status: true, shop_type: true, revision: true, follows_bom: true, bom_cutoff_at: true } })
     if (!mo || mo.status === 'CANCELLED') return { moId: null, changed: false }
     const moId = mo.id
 
@@ -69,6 +71,11 @@ export class MoBomSyncService {
     const touched: number[] = [] // assembly ids whose open WOs may need a top-up
     const live = new Map(lines.filter(l => !l.removed_at).map(l => [l.bom_assembly_id, l])) // assembly id → non-removed line
     const deleted = new Set<number>()
+    const succMemo = new Map<number, Promise<Successor>>() // the BOM doesn't change during the sync
+    const successorOf = (id: number) => {
+      if (!succMemo.has(id)) succMemo.set(id, this.lineage.successorOf(tx, id))
+      return succMemo.get(id)!
+    }
 
     /** Move one line onto the row that replaced its row (steps 2 and 3). */
     const repoint = async (line: LineRow, to: CurrentRow, unRemove: boolean) => {
@@ -107,7 +114,7 @@ export class MoBomSyncService {
     // 2. live lines whose row was superseded
     for (const line of lines) {
       if (line.removed_at || deleted.has(line.id)) continue
-      const s = await this.lineage.successorOf(tx, line.bom_assembly_id)
+      const s = await successorOf(line.bom_assembly_id)
       if (s.kind === 'replaced') await repoint(line, s.row, false)
       else if (s.kind === 'gone') {
         const { label: l } = await label()
@@ -120,18 +127,29 @@ export class MoBomSyncService {
     // 3. removed lines whose row now has a successor (rename paired after the upload)
     for (const line of lines) {
       if (!line.removed_at || deleted.has(line.id)) continue
-      const s = await this.lineage.successorOf(tx, line.bom_assembly_id)
+      const s = await successorOf(line.bom_assembly_id)
       if (s.kind === 'replaced') await repoint(line, s.row, true)
     }
 
-    // 4. marks new in this BOM version (ruling 1: isNewInVersion true only; null = no earlier version → none)
+    // 4. rows to add. An MO created from the BOM follows it (ruling 17): every
+    //    current row no live line covers (its own row, or the row that replaced
+    //    it) — a missed sync heals on the next save. A legacy MO only takes marks
+    //    new in this BOM version (ruling 1: isNewInVersion true only; null → none).
     const bom = await this.lineage.currentZoneBom(tx, scope)
     const onAnyLine = () => new Set(lines.filter(l => !deleted.has(l.id)).map(l => l.bom_assembly_id).concat([...live.keys()]))
+    const covered = new Set<number>()
+    if (mo.follows_bom) {
+      for (const id of live.keys()) {
+        covered.add(id)
+        const s = await successorOf(id)
+        if (s.kind === 'replaced') covered.add(s.row.id)
+      }
+    }
     const added: string[] = []
     let seq = Math.max(-1, ...lines.map(l => l.line_seq))
     for (const r of bom.rows) {
-      if (onAnyLine().has(r.id)) continue
-      if ((await this.lineage.isNewInVersion(tx, r)) !== true) continue
+      if (mo.follows_bom ? covered.has(r.id) : onAnyLine().has(r.id)) continue
+      if (!mo.follows_bom && (await this.lineage.isNewInVersion(tx, r)) !== true) continue
       await tx.mo_assembly_line.create({ data: { mo_id: moId, bom_assembly_id: r.id, qty: new Prisma.Decimal(r.qty), line_seq: ++seq } })
       live.set(r.id, { id: -1, bom_assembly_id: r.id, qty: r.qty, line_seq: seq, removed_at: null, bom_assembly: { assembly_mark: r.assembly_mark, qty: r.qty } })
       items.push(...(await this.newMarkLines(tx, r.id, r.qty)))
