@@ -18,7 +18,7 @@ import { UpdateMoActualDatesDto } from './dto/update-actual-dates.dto'
 import { CreateWoDto, PreviewWoDto } from './dto/create-wo.dto'
 import { ASM_FIELDS, ASM_SELECT, asmValues, valueChanges, valueText, type AsmValues } from './preshop/asm-fields'
 import { PreshopService } from './preshop/preshop.service'
-import { nameSimilar, pairParts, pairPartsWithRenames, pairScore } from './preshop/pair-score'
+import { pairParts, pairPartsWithRenames } from './preshop/pair-score'
 import { PRESHOP_TEMPLATE_CODE } from './preshop/preshop-op'
 import { fmtBkk } from '../../common/history-format'
 import { actualsTracking, parseActualDates } from '../../common/actual-dates'
@@ -27,6 +27,10 @@ import { MarkAliasService, formerMarksOf } from '../mark-rename/mark-alias.servi
 import { followRenames, partRenameChain, scopeKey, type RenameRow } from '../mark-rename/mark-alias'
 import { planPartRepoint } from '../mark-rename/part-repoint'
 import { uploadNumbersOf } from '../bom-upload/upload-number'
+// MO follows the BOM (2026-11-26, wiki features/mo-bom-sync-plan.md)
+import { BomLineageService } from '../mark-rename/bom-lineage.service'
+import { bomUpdates, openDecisionCount, BOM_ACK_REASON, type BomUpdates } from './mo-bom-updates'
+import { bomVersionLabel } from './bom-version-label'
 
 // pg_advisory_xact_lock(class, zone_id) class for "one MO per zone" — the
 // two-int key space can't collide with the scheduler's single-bigint key.
@@ -98,6 +102,7 @@ const DETAIL_INCLUDE = {
     },
   },
   assembly_lines: {
+    where: { removed_at: null }, // dropped by the BOM (2026-11-26)
     orderBy: { line_seq: 'asc' as const },
     include: {
       bom_assembly: {
@@ -145,15 +150,6 @@ function assemblyDiff(
   return out
 }
 
-/** A mark new to the MO, with every value and part it brings (History). */
-function newMarkLog(a: Partial<AsmValues> & { assembly_mark: string; qty: number; parts: Parameters<typeof partText>[0][] }) {
-  const m = a.assembly_mark.trim()
-  const v = asmValues(a)
-  // sets, then every value the mark brings (2026-10-09: name / W / H / area too)
-  const values = ASM_FIELDS.filter(f => v[f.key] != null).map(f => `${f.label} ${valueText(v[f.key])}`)
-  return [`เพิ่ม ${m} (${[`ชุด ${a.qty}`, ...values].join(', ')})`, ...a.parts.map(p => `${m} part ${partText(p)}`)]
-}
-
 /** A pre-shop part must be complete enough to pick and build with
  *  (2026-10-08): mark, profile, L, kg each and count per set; grade optional. */
 function partProblems(parts: { part_mark: string; profile: string; length_mm: number; unit_weight_kg: number; qty: number }[]): string[] {
@@ -172,38 +168,6 @@ function partProblems(parts: { part_mark: string; profile: string; length_mm: nu
   return out
 }
 
-type RenameScope = { project_id: number; zone_id: number; sub_zone_id: number | null }
-
-/** One spec-matched part rename a renaming row needs, planned (not yet
- *  applied) against a single dispatch (2026-10-22, fix round 1, item 6). */
-interface PendingPartRename {
-  assemblyId: number
-  dispatchId: number
-  scope: RenameScope
-  row: { id: number; part_id: number; qty: Prisma.Decimal | string | number; profile: string | null; grade: string | null; length_mm: Prisma.Decimal | string | number | null; weight_kg: Prisma.Decimal | string | number | null }
-  from: string
-  to: string
-  sets: number
-}
-
-/** Safe apply order for a batch of part renames spanning several assemblies
- *  in one save (2026-10-22, fix round 1, item 6): a rename whose target name
- *  (`to`) is still some OTHER pending rename's source name (`from`) in the
- *  same dispatch must wait — so a chain P1→P2 while P2→P3 applies P2→P3
- *  first, vacating 'P2' before P1 claims it. A genuine cycle (no safe pick
- *  left) falls back to the given order rather than looping forever. */
-export function orderPartRenames<T extends { dispatchId: number; from: string; to: string }>(items: T[]): T[] {
-  const key = (dispatchId: number, mark: string) => `${dispatchId}|${mark}`
-  const remaining = [...items]
-  const ordered: T[] = []
-  while (remaining.length) {
-    const fromKeys = new Set(remaining.map(i => key(i.dispatchId, i.from)))
-    const idx = remaining.findIndex(i => !fromKeys.has(key(i.dispatchId, i.to)))
-    ordered.push(remaining.splice(idx < 0 ? 0 : idx, 1)[0])
-  }
-  return ordered
-}
-
 @Injectable()
 export class ManufacturingOrderService {
   constructor(
@@ -220,6 +184,8 @@ export class ManufacturingOrderService {
     private readonly preshop: PreshopService = new PreshopService(),
     // mark/part renamed in the BOM (2026-10-21) — pre-pairs + used_at
     private readonly alias: MarkAliasService = new MarkAliasService(prisma),
+    // MO follows the BOM (2026-11-26) — the zone's current BOM, successor rows
+    private readonly lineage: BomLineageService = new BomLineageService(),
   ) {}
 
   // ── List (filter status | mark_prefix | project · search mo_code) ──────────
@@ -256,10 +222,12 @@ export class ManufacturingOrderService {
           select: { id: true, code: true, name: true, _count: { select: { operations: true } } },
         },
         zone: { select: { id: true, code: true, label: true } },
-        _count: { select: { assembly_lines: true, part_lines: true } },
+        _count: { select: { assembly_lines: { where: { removed_at: null } }, part_lines: true } },
       },
     })
-    return rows.map((r) => ({
+    // BOM update badge (2026-11-26, spec §4) — live ASSEMBLY MOs only
+    const badges = await Promise.all(rows.map(r => (r.kind === 'ASSEMBLY' && r.status !== 'CANCELLED' ? bomUpdates(this.prisma, this.lineage, r).then(u => u.badge) : 0)))
+    return rows.map((r, i) => ({
       id: r.id,
       mo_code: r.mo_code,
       status: r.status,
@@ -276,6 +244,7 @@ export class ManufacturingOrderService {
       zone: r.zone ?? null,
       operation_count: r.routing_template?._count.operations ?? 0, // from routing template (ops no longer stored on MO)
       create_date: r.create_date,
+      bom_update_badge: badges[i],
     }))
   }
 
@@ -501,7 +470,7 @@ export class ManufacturingOrderService {
   async getAssemblies(id: number, operationId?: number) {
     const mo = await this.requireMo(id)
     const lines = await this.prisma.mo_assembly_line.findMany({
-      where: { mo_id: id },
+      where: { mo_id: id, removed_at: null },
       orderBy: { line_seq: 'asc' },
       include: {
         bom_assembly: {
@@ -606,7 +575,7 @@ export class ManufacturingOrderService {
 
     // 1. Fetch all assembly lines for this MO with their parts
     const lines = await this.prisma.mo_assembly_line.findMany({
-      where: { mo_id: id },
+      where: { mo_id: id, removed_at: null },
       include: {
         bom_assembly: {
           include: {
@@ -689,330 +658,12 @@ export class ManufacturingOrderService {
     return [...partMap.values()].sort((a, b) => a.part_mark.localeCompare(b.part_mark))
   }
 
-  // ── Upload: add assemblies to an MO from ONE source (2026-10-07/08) ─────────
-  // Any status but DONE / CANCELLED; a Full shop MO takes BOM picks only. New
-  // marks are added. For a mark the MO already has, the user compared old vs
-  // new and chose (or typed) every value (2026-10-08) — the upload carries
-  // that FINAL state (sets, L, kg/set, parts) and it is applied as is; sets
-  // never below what WOs planned, parts on a WO never removed. dry_run
-  // returns the MO's current values per mark to compare against. Logged.
-  async mergePreshop(id: number, dto: MergePreshopDto, userId: number, userName: string) {
-    const mo = await this.requireMo(id)
-    if (mo.status === 'DONE' || mo.status === 'CANCELLED') throw new ConflictException(`MO ${mo.mo_code} is ${mo.status} — nothing can be added`)
-    if (mo.shop_type !== 'PRE_SHOP' && (dto.source !== 'BOM' || dto.preshop_assemblies?.length)) throw new BadRequestException('A Full shop MO takes assemblies from the BOM only')
-    if (mo.shop_type === 'PRE_SHOP' && (dto.source === 'BOM' || dto.assembly_lines?.length)) {
-      throw new BadRequestException('MO Pre-shop รับข้อมูลจาก BOM ผ่าน "เทียบกับ BOM" เท่านั้น')
-    }
-    if (!mo.project_id || !mo.zone_id) throw new BadRequestException(`MO ${mo.mo_code} has no project/zone`)
-    // Once the zone has a real BOM the pre-shop data is closed (2026-10-22, Tao):
-    // a Pre-shop MO then takes its data from the BOM only, via "เทียบกับ BOM".
-    if (mo.shop_type === 'PRE_SHOP') {
-      const realBom = await this.prisma.bom_dispatch.findFirst({
-        where: { project_id: mo.project_id, zone_id: mo.zone_id, sub_zone_id: mo.sub_zone_id ?? null, source: 'BOM_UPLOAD' },
-        select: { id: true },
-      })
-      if (realBom) throw new ConflictException('zone นี้มี BOM แล้ว — อัปโหลด Dispatch Note / Pre-shop drawing ไม่ได้ ให้ใช้ "เทียบกับ BOM" ที่หน้า MO แทน')
-    }
-
-    const lines = await this.prisma.mo_assembly_line.findMany({
-      where: { mo_id: id }, orderBy: { line_seq: 'asc' },
-      include: { bom_assembly: { select: {
-        id: true, assembly_mark: true, dispatch_id: true, ...ASM_SELECT, dispatch: { select: { source: true } },
-        assembly_parts: { orderBy: { sequence: 'asc' }, select: { id: true, qty: true, part_id: true, _count: { select: { work_order_parts: { where: { updated_by: { not: null } } } } }, part: { select: { part_mark: true, profile: true, length_mm: true, grade: true, weight_kg: true } } } },
-      } } },
-    })
-    const byMark = new Map(lines.map(l => [l.bom_assembly.assembly_mark, l]))
-    const n = (v: unknown) => (v == null ? null : Number(v))
-    const partsOf = (l: (typeof lines)[number]) => l.bom_assembly.assembly_parts.map(ap => ({
-      part_mark: ap.part.part_mark, profile: ap.part.profile ?? '', length_mm: n(ap.part.length_mm) ?? 0, grade: ap.part.grade ?? '', qty: Number(ap.qty), unit_weight_kg: n(ap.part.weight_kg) ?? 0,
-    }))
-    const planned = await this.prisma.work_order_mark.findMany({
-      where: { removed_at: null, bom_assembly_id: { in: lines.map(l => l.bom_assembly_id) }, work_order: { mo_id: id, status: { not: 'CANCELLED' } } },
-      select: { bom_assembly_id: true, qty_planned: true, work_order: { select: { source_routing_op_id: true } } },
-    })
-    // Sets already issued for a mark = the most any one operation's WOs planned.
-    const issued = (asmId: number) => {
-      const perOp = new Map<number | null, number>()
-      for (const p of planned) if (p.bom_assembly_id === asmId) perOp.set(p.work_order.source_routing_op_id, (perOp.get(p.work_order.source_routing_op_id) ?? 0) + Number(p.qty_planned))
-      return Math.max(0, ...perOp.values())
-    }
-    const existingOf = (line: (typeof lines)[number]) => {
-      const b = line.bom_assembly
-      return { qty: Number(line.qty), ...asmValues(b), parts: partsOf(line), wo_qty: issued(line.bom_assembly_id), wo_parts: b.assembly_parts.filter(ap => ap._count.work_order_parts > 0).map(ap => ap.part.part_mark) }
-    }
-
-    const pre = (dto.preshop_assemblies ?? []).map(a => ({ ...a, assembly_mark: a.assembly_mark.trim(), rename_from: a.rename_from?.trim() || undefined }))
-    const fileMarks = new Set(pre.map(a => a.assembly_mark))
-    // A bad upload with the same mark twice can't half-apply (2026-10-22,
-    // fix round 1, item 4) — flagged cheaply on the dry run too, from the
-    // same pass, so the preview already says so before the user saves.
-    const markCounts = new Map<string, number>()
-    for (const a of pre) markCounts.set(a.assembly_mark, (markCounts.get(a.assembly_mark) ?? 0) + 1)
-    const duplicateMarks = [...markCounts.entries()].filter(([, n]) => n > 1).map(([m]) => m)
-    // Every mark the MO already carries from a pre-shop upload, absent from
-    // this file — a `new` row may be the same piece under one of these names
-    // (2026-10-22, [[preshop-mark-rename-plan]]). A mark linked to the real
-    // BOM ("เทียบกับ BOM") switched dispatches and is never PRE_SHOP any
-    // more, so it is never offered. Ordered name-similar first, then by the
-    // existing pairScore as a tie-break only — never filtered, never a %.
-    const renamePool = lines.filter(l => l.bom_assembly.dispatch.source === 'PRE_SHOP' && !fileMarks.has(l.bom_assembly.assembly_mark))
-    const rows = pre.map(a => {
-      const line = byMark.get(a.assembly_mark)
-      if (!line) {
-        const nowSide = { ...asmValues(a), parts: a.parts }
-        const rename_candidates = renamePool
-          .map(l => ({
-            line_id: l.id, assembly_mark: l.bom_assembly.assembly_mark, existing: existingOf(l),
-            name_similar: nameSimilar(l.bom_assembly.assembly_mark, a.assembly_mark),
-            score: pairScore(l.bom_assembly.assembly_mark, { ...asmValues(l.bom_assembly), parts: partsOf(l) }, a.assembly_mark, nowSide),
-          }))
-          .sort((x, y) => (Number(y.name_similar) - Number(x.name_similar)) || (y.score - x.score) || x.assembly_mark.localeCompare(y.assembly_mark))
-          .map(({ line_id, assembly_mark, existing }) => ({ line_id, assembly_mark, existing }))
-        return { assembly_mark: a.assembly_mark, status: 'new' as const, existing: null, rename_candidates }
-      }
-      const was = { ...asmValues(line.bom_assembly), parts: partsOf(line) }
-      const changes = this.preshop.sizeChanges(was, { ...asmValues(a), parts: a.parts })
-      return { assembly_mark: a.assembly_mark, status: changes.length ? 'changed' as const : 'same' as const, existing: existingOf(line) }
-    })
-    if (dto.dry_run) return { rows, ...(duplicateMarks.length ? { duplicate_marks: duplicateMarks } : {}) }
-    if (duplicateMarks.length) throw new BadRequestException(`${duplicateMarks.join(', ')}: mark ซ้ำกันในไฟล์ที่อัปโหลด — แก้ไฟล์ก่อนบันทึก`)
-
-    // Pair a renamed mark (2026-10-22, [[preshop-mark-rename-plan]]): the row
-    // is applied IN PLACE on that absent pre-shop line, never as a new
-    // assembly. These are the cheap, non-racy checks (plain 400, input
-    // shape only) — the authoritative existence/source/clash re-check reads
-    // fresh via tx right before the write (fix round 1, item 5), so a
-    // genuinely concurrent change is still a clean 400/409, never a raw 500.
-    const renameFrom = new Map<string, (typeof lines)[number]>()
-    for (const a of pre) {
-      if (!a.rename_from) continue
-      const from = a.rename_from
-      if (pre.filter(x => x.rename_from === from).length > 1) throw new BadRequestException(`${from}: ถูกจับคู่กับมากกว่า 1 mark — เลือกได้ครั้งเดียว`)
-      const fromLine = byMark.get(from)
-      if (!fromLine) throw new BadRequestException(`${from}: ไม่พบ mark นี้ใน MO — จับคู่ไม่ได้`)
-      if (fromLine.bom_assembly.dispatch.source !== 'PRE_SHOP') throw new BadRequestException(`${from}: ไม่ใช่ mark จาก Pre-shop — จับคู่ไม่ได้`)
-      if (fileMarks.has(from)) throw new BadRequestException(`${from}: ยังอยู่ในไฟล์ที่อัปโหลด — จับคู่ไม่ได้`)
-      if (byMark.has(a.assembly_mark)) throw new BadRequestException(`${a.assembly_mark}: มีอยู่ใน MO แล้ว — ไม่ต้องจับคู่`)
-      renameFrom.set(a.assembly_mark, fromLine)
-    }
-    const lineFor = (a: (typeof pre)[number]) => byMark.get(a.assembly_mark) ?? renameFrom.get(a.assembly_mark)
-
-    // sets are checked only on save — the dry run compares as soon as a file
-    // is read, before the user typed them (a pre-shop PDF has none)
-    const unset = pre.filter(a => !(a.qty > 0)).map(a => a.assembly_mark)
-    if (unset.length) throw new BadRequestException(`${unset.join(', ')}: ยังไม่ได้กรอกจำนวนชุด`)
-
-    // Every mark must end up with complete parts (2026-10-08, user: a Dispatch
-    // Note means production starts — estimates are fine, blanks are not).
-    const noParts = pre.filter(a => !a.parts.length && !lineFor(a)?.bom_assembly.assembly_parts.length).map(a => a.assembly_mark)
-    if (noParts.length) throw new BadRequestException(`${noParts.join(', ')}: ยังไม่มี part — ใส่ part ก่อนบันทึก`)
-    const badParts = pre.flatMap(a => partProblems(a.parts).map(e => `${a.assembly_mark} · ${e}`))
-    if (badParts.length) throw new BadRequestException(badParts.join(' · '))
-    for (const a of pre) {
-      const line = lineFor(a)
-      const floor = line ? issued(line.bom_assembly_id) : 0
-      if (line && a.qty < floor) throw new BadRequestException(`${a.assembly_mark}: ออก WO ไปแล้ว ${floor} ชุด — ต่ำกว่านี้ไม่ได้`)
-    }
-
-    // A new mark is logged with every value it brings (2026-10-08, user: every
-    // assembly / part field in History — what, when, who). A paired (renamed)
-    // row is NOT a new mark — it is applied in the transaction loop below.
-    const trulyNew = pre.filter(a => !lineFor(a))
-    const log: string[] = trulyNew.flatMap(newMarkLog)
-    const fresh = trulyNew
-    const warnings: string[] = []
-    const scope = { project_id: mo.project_id!, zone_id: mo.zone_id!, sub_zone_id: mo.sub_zone_id ?? null }
-
-    let bomLines = dto.assembly_lines ?? []
-    if (bomLines.length) {
-      const marks = new Map((await this.prisma.bom_assembly.findMany({ where: { id: { in: bomLines.map(l => l.bom_assembly_id) } }, select: { id: true, assembly_mark: true } })).map(a => [a.id, a.assembly_mark]))
-      bomLines = bomLines.filter(l => {
-        const m = marks.get(l.bom_assembly_id)
-        if (m && byMark.has(m)) { warnings.push(`${m} มีใน MO อยู่แล้ว — ข้าม`); return false }
-        return true
-      })
-      if (bomLines.length) {
-        await this.resolveZone(bomLines.map(l => l.bom_assembly_id), undefined, mo.zone_id)
-        await this.assertQtyWithinRemaining(bomLines, id)
-        for (const l of bomLines) log.push(`เพิ่ม ${marks.get(l.bom_assembly_id) ?? l.bom_assembly_id} (${l.qty}) จาก BOM`)
-      }
-    }
-
-    try {
-      await this.prisma.$transaction(async (tx) => {
-        // Fix round 1, item 5/6: every renaming row is re-validated fresh via
-        // tx (existence / PRE_SHOP source / target clash) right before any
-        // write, and every part rename it needs is PLANNED (read-only) here
-        // too — across every renaming row — before any of them are applied,
-        // so a chain spanning two assemblies (P1→P2 while P2→P3) can be
-        // ordered safely instead of racing itself.
-        const renameOps: { a: (typeof pre)[number]; line: (typeof lines)[number]; fromMark: string }[] = []
-        const pendingPartRenames: PendingPartRename[] = []
-        for (const a of pre) {
-          const line = lineFor(a)
-          if (!line || !renameFrom.has(a.assembly_mark)) continue
-          const fromMark = line.bom_assembly.assembly_mark
-          const freshRow = await tx.bom_assembly.findUnique({ where: { id: line.bom_assembly_id }, select: { assembly_mark: true, dispatch_id: true, dispatch: { select: { source: true } } } })
-          if (!freshRow || freshRow.assembly_mark !== fromMark || freshRow.dispatch.source !== 'PRE_SHOP') {
-            throw new BadRequestException(`${fromMark}: มีคนแก้ MO นี้ไปแล้ว — เปิดหน้าใหม่`)
-          }
-          const clash = await tx.bom_assembly.findFirst({ where: { dispatch_id: freshRow.dispatch_id, assembly_mark: a.assembly_mark, id: { not: line.bom_assembly_id } } })
-          if (clash) throw new BadRequestException(`${a.assembly_mark}: มีชื่อนี้อยู่แล้วใน BOM ชุดเดียวกับ ${fromMark} — จับคู่ไม่ได้`)
-          renameOps.push({ a, line, fromMark })
-          if (a.parts.length) pendingPartRenames.push(...(await this.planPartRenames(tx, line.bom_assembly_id, line.bom_assembly.dispatch_id, scope, a.parts, a.qty)))
-        }
-        const partLogsByAssembly = new Map<number, string[]>()
-        for (const item of orderPartRenames(pendingPartRenames)) {
-          const partLines = await this.applyPendingPartRename(tx, item, userId, userName)
-          partLogsByAssembly.set(item.assemblyId, [...(partLogsByAssembly.get(item.assemblyId) ?? []), ...partLines])
-        }
-        const renameLogByAssembly = new Map<number, string[]>()
-        for (const { a, line, fromMark } of renameOps) {
-          await tx.bom_assembly.update({ where: { id: line.bom_assembly_id }, data: { assembly_mark: a.assembly_mark } })
-          line.bom_assembly.assembly_mark = a.assembly_mark // so applyAssemblyState's own logging uses the NEW name
-          await this.recordAssemblyMarkRename(tx, scope, line.bom_assembly.dispatch_id, line.bom_assembly_id, fromMark, a.assembly_mark, userName)
-          const partLog = (partLogsByAssembly.get(line.bom_assembly_id) ?? []).map(x => `${a.assembly_mark} ${x}`)
-          renameLogByAssembly.set(line.bom_assembly_id, [`${a.assembly_mark} ชื่อ mark ${fromMark} → ${a.assembly_mark}`, ...partLog])
-        }
-
-        for (const a of pre) {
-          const line = lineFor(a)
-          if (!line) continue
-          const changed: string[] = [...(renameLogByAssembly.get(line.bom_assembly_id) ?? [])]
-          changed.push(...(await this.applyAssemblyState(tx, line, a, userId)))
-          log.push(...changed)
-          if (changed.length) await this.syncWos(tx, id, [line.bom_assembly_id], userName, changed)
-        }
-        let seq = lines.length
-        if (fresh.length) {
-          const ids = await this.preshop.createDispatch(tx, { project_id: mo.project_id!, zone_id: mo.zone_id!, sub_zone_id: mo.sub_zone_id ?? null }, fresh, userId)
-          await tx.mo_assembly_line.createMany({ data: fresh.map(a => ({ mo_id: id, bom_assembly_id: ids.get(a.assembly_mark)!, qty: new Prisma.Decimal(a.qty), line_seq: seq++ })) })
-        }
-        if (bomLines.length) {
-          await tx.mo_assembly_line.createMany({ data: bomLines.map(l => ({ mo_id: id, bom_assembly_id: l.bom_assembly_id, qty: new Prisma.Decimal(l.qty), line_seq: seq++ })) })
-        }
-        if (log.length) {
-          await this.bumpRevision(tx, mo, log)
-          for (const note of dto.notes ?? []) log.push(`คำเตือนตอนอ่านไฟล์: ${note}`)
-          const label = { DISPATCH_NOTE: 'Dispatch Note', PRESHOP_PDF: 'Pre-shop drawing', DN_PDF: 'Dispatch Note + Pre-shop drawing', BOM: 'BOM' }[dto.source]
-          await tx.mo_status_history.create({
-            data: { mo_id: id, from_status: mo.status, to_status: mo.status, changed_by: userName, reason: `เพิ่มข้อมูลจาก ${label}${dto.filename ? ` (${dto.filename})` : ''}: ${log.join(' · ')}` },
-          })
-        }
-      })
-    } catch (e) {
-      // Fix round 1, item 3: whatever TOCTOU window is left (a genuine race
-      // between two concurrent saves) hits a unique constraint, not a crash.
-      if (e instanceof Prisma.PrismaClientKnownRequestError && e.code === 'P2002') throw new ConflictException('มีคนแก้ MO นี้พร้อมกัน — เปิดหน้าใหม่แล้วลองอีกครั้ง')
-      throw e
-    }
-    return { mo: await this.findOne(id), rows, warnings, changed: log.length }
-  }
-
-  /** Records a pre-shop mark paired by the user — an upsert, never a blind
-   *  insert (2026-10-22, fix round 1, item 3): at most one row per (ref,
-   *  kind) per dispatch, "original name → current name". Renaming X→Y when
-   *  a row already pairs this ref's ORIGINAL name to X just moves that
-   *  row's to_mark to Y (collapsing a same-dispatch multi-hop chain, e.g.
-   *  A→B then B→C, into one A→C row); if Y is back to that original name,
-   *  the pairing nets to nothing and the row is dropped. A PAIR event is
-   *  always written, even when the row itself collapses or drops, so
-   *  History never loses the step. ASSEMBLY ref = the assembly's own id
-   *  (always in-place, so stable); PART ref = the bom_assembly_part
-   *  junction row id (stable even when a SHARED part's bom_part changes —
-   *  see applyPendingPartRename). used_at is stamped right away — there is
-   *  no separate undo here (re-upload and pair back instead). */
-  private async upsertMarkRename(
-    tx: Prisma.TransactionClient, scope: RenameScope, dispatchId: number, kind: 'ASSEMBLY' | 'PART',
-    refId: number, fromMark: string, toMark: string, userName: string, label: string,
-  ): Promise<void> {
-    const existing = await tx.bom_mark_rename.findFirst({ where: { dispatch_id: dispatchId, kind, to_ref_id: refId, to_mark: fromMark } })
-    if (existing) {
-      if (toMark === existing.from_mark) await tx.bom_mark_rename.delete({ where: { id: existing.id } })
-      else await tx.bom_mark_rename.update({ where: { id: existing.id }, data: { to_mark: toMark, confirmed_by: userName, confirmed_at: new Date(), used_at: new Date() } })
-    } else {
-      await tx.bom_mark_rename.create({ data: {
-        project_id: scope.project_id, zone_id: scope.zone_id, sub_zone_id: scope.sub_zone_id, dispatch_id: dispatchId,
-        kind, from_mark: fromMark, to_mark: toMark, from_ref_id: refId, to_ref_id: refId,
-        confirmed_by: userName, used_at: new Date(),
-      } })
-    }
-    await tx.bom_mark_rename_event.create({ data: {
-      dispatch_id: dispatchId, kind, action: 'PAIR', from_mark: fromMark, to_mark: toMark, recorded_by: userName,
-      changes: [{ field: label, old: fromMark, new: toMark }] as unknown as Prisma.InputJsonValue,
-    } })
-  }
-
-  /** Records a pre-shop assembly mark paired by the user — see upsertMarkRename. */
-  private async recordAssemblyMarkRename(
-    tx: Prisma.TransactionClient, scope: RenameScope, dispatchId: number, assemblyId: number, fromMark: string, toMark: string, userName: string,
-  ): Promise<void> {
-    await this.upsertMarkRename(tx, scope, dispatchId, 'ASSEMBLY', assemblyId, fromMark, toMark, userName, 'ชื่อ mark')
-  }
-
-  /** Every spec-matched part rename one renaming row needs — planned via a
-   *  fresh tx read, no writes yet (2026-10-22, fix round 1, item 6): pairs
-   *  the row's current parts with the file's by name then spec (pairParts).
-   *  Planning (read) is split from applying (write) so a part-rename chain
-   *  spanning several assemblies in one save can be ordered safely —
-   *  see orderPartRenames / applyPendingPartRename. */
-  private async planPartRenames(
-    tx: Prisma.TransactionClient, assemblyId: number, dispatchId: number, scope: RenameScope,
-    newParts: PreshopPartDto[], sets: number,
-  ): Promise<PendingPartRename[]> {
-    const rows = await tx.bom_assembly_part.findMany({
-      where: { assembly_id: assemblyId },
-      select: { id: true, qty: true, part_id: true, part: { select: { part_mark: true, profile: true, length_mm: true, grade: true, weight_kg: true } } },
-    })
-    const n = (v: unknown) => (v == null ? null : Number(v))
-    const was = rows.map(r => ({ part_mark: r.part.part_mark, profile: r.part.profile ?? '', length_mm: n(r.part.length_mm) ?? 0, grade: r.part.grade ?? '', qty: Number(r.qty), unit_weight_kg: n(r.part.weight_kg) ?? 0 }))
-    const now = newParts.map(p => ({ part_mark: p.part_mark.trim(), profile: p.profile, length_mm: p.length_mm, grade: p.grade, qty: p.qty, unit_weight_kg: p.unit_weight_kg }))
-    const byMark = new Map(rows.map(r => [r.part.part_mark, r]))
-    const out: PendingPartRename[] = []
-    for (const p of pairParts(was, now)) {
-      if (p.how !== 'spec' || !p.to || p.to === p.from) continue
-      const row = byMark.get(p.from)!
-      out.push({
-        assemblyId, dispatchId, scope, from: p.from, to: p.to, sets,
-        row: { id: row.id, part_id: row.part_id, qty: row.qty, profile: row.part.profile, grade: row.part.grade, length_mm: row.part.length_mm, weight_kg: row.part.weight_kg },
-      })
-    }
-    return out
-  }
-
-  /** Applies one planned part rename (2026-10-22, fix round 1, item 2): a
-   *  part shared with ANOTHER assembly is never renamed in place — that
-   *  would rename it for them too. This assembly's own bom_assembly_part
-   *  row is re-pointed onto a split-off (or already-existing) bom_part
-   *  instead, carrying this assembly's own share of the qty — its id never
-   *  changes, so a WO withdrawal against it stays put. A non-shared part is
-   *  renamed in place as before. A target name clashing with another part
-   *  already in the dispatch is left for applyParts' ordinary diff.
-   *  Returns the History line, "<from> ชื่อ <from> → <to>" (the caller
-   *  prefixes the assembly mark). */
-  private async applyPendingPartRename(tx: Prisma.TransactionClient, item: PendingPartRename, userId: number, userName: string): Promise<string[]> {
-    const totalQty = new Prisma.Decimal(Number(item.row.qty) * item.sets)
-    const shared = await tx.bom_assembly_part.count({ where: { part_id: item.row.part_id, assembly_id: { not: item.assemblyId } } })
-    if (shared > 0) {
-      let target = await tx.bom_part.findFirst({ where: { dispatch_id: item.dispatchId, part_mark: item.to } })
-      if (!target) {
-        target = await tx.bom_part.create({ data: {
-          dispatch_id: item.dispatchId, part_mark: item.to, profile: item.row.profile, grade: item.row.grade,
-          length_mm: item.row.length_mm as Prisma.Decimal | null, weight_kg: item.row.weight_kg as Prisma.Decimal | null,
-          qty: totalQty, create_uid: userId, write_uid: userId,
-        } })
-      } else {
-        await tx.bom_part.update({ where: { id: target.id }, data: { qty: { increment: totalQty } } })
-      }
-      await tx.bom_assembly_part.update({ where: { id: item.row.id }, data: { part_id: target.id } })
-      await tx.bom_part.update({ where: { id: item.row.part_id }, data: { qty: { decrement: totalQty } } })
-    } else {
-      const clash = await tx.bom_part.findFirst({ where: { dispatch_id: item.dispatchId, part_mark: item.to, id: { not: item.row.part_id } } })
-      if (clash) return []
-      await tx.bom_part.update({ where: { id: item.row.part_id }, data: { part_mark: item.to, write_uid: userId } })
-    }
-    await this.upsertMarkRename(tx, item.scope, item.dispatchId, 'PART', item.row.id, item.from, item.to, userName, 'ชื่อ part')
-    return [`${item.from} ชื่อ ${item.from} → ${item.to}`]
+  // ── Upload on the MO page — closed (2026-11-26, decision 4, spec §8) ──────
+  // Pre-shop data comes from the BOM page only; the MO follows the BOM
+  // (MoBomSyncService). Refused for every MO, old ones included.
+  async mergePreshop(id: number, _dto: MergePreshopDto, _userId: number, _userName: string): Promise<never> {
+    await this.requireMo(id)
+    throw new BadRequestException('อัปโหลด pre-shop ที่หน้า BOM')
   }
 
   /** Puts one MO line's assembly into the state the user chose: sets (part
@@ -1252,7 +903,7 @@ export class ManufacturingOrderService {
   // newer BOM revision arrives.
   private async preshopLines(id: number) {
     return this.prisma.mo_assembly_line.findMany({
-      where: { mo_id: id }, orderBy: { line_seq: 'asc' },
+      where: { mo_id: id, removed_at: null }, orderBy: { line_seq: 'asc' },
       include: { bom_assembly: { select: {
         id: true, assembly_mark: true, dispatch_id: true, rev: true, ...ASM_SELECT, attributes: true, dispatch: { select: { source: true } },
         assembly_parts: { orderBy: { sequence: 'asc' }, select: { id: true, qty: true, part_id: true, _count: { select: { work_order_parts: { where: { updated_by: { not: null } } } } }, part: { select: { part_mark: true, profile: true, length_mm: true, grade: true, weight_kg: true } } } },
@@ -1544,7 +1195,7 @@ export class ManufacturingOrderService {
     const mo = await this.requireMo(id)
     if (mo.status === 'DONE' || mo.status === 'CANCELLED') throw new ConflictException(`MO ${mo.mo_code} is ${mo.status} — parts can't change`)
     const line = await this.prisma.mo_assembly_line.findFirst({
-      where: { id: lineId, mo_id: id },
+      where: { id: lineId, mo_id: id, removed_at: null },
       include: { bom_assembly: { select: { id: true, assembly_mark: true, dispatch_id: true, dispatch: { select: { source: true } } } } },
     })
     if (!line) throw new NotFoundException(`Line ${lineId} is not on MO ${mo.mo_code}`)
@@ -1575,10 +1226,13 @@ export class ManufacturingOrderService {
     })
   }
 
-  // ── Create (snapshot + P13 validate + P15 lock) ─────────────────────────────
+  // ── Create from the zone's BOM (2026-11-26, spec §2) ───────────────────────
+  // Lines = every current assembly of the zone at full BOM qty — no picking
+  // (assembly_lines / shop_type / preshop_assemblies are ignored). The type
+  // follows the BOM: Full shop only when the whole zone is (ruling 4). One
+  // live MO per zone, checked under a per-zone lock (2026-11-04).
   async create(dto: CreateMoDto, userId: number, userName: string) {
-    const shopType = dto.shop_type ?? 'FULL_SHOP'
-    // Every MO picks its routing at create, pre-shop too (2026-10-08).
+    // Every MO picks its routing at create (2026-10-08).
     if (!dto.routing_template_id) throw new BadRequestException('routing_template_id is required')
     {
       const template = await this.prisma.routing_template.findUnique({
@@ -1594,44 +1248,36 @@ export class ManufacturingOrderService {
       if (!prefix) throw new NotFoundException(`Mark prefix ${dto.primary_mark_prefix_code} not found`)
     }
 
-    const pre = dto.preshop_assemblies ?? []
-    if (shopType === 'FULL_SHOP' && pre.length) throw new BadRequestException('Uploaded assemblies are only for a PRE_SHOP MO')
-    // PRE_SHOP may start EMPTY (project, zone, plan) — assemblies come later
-    // from an upload on the MO page (2026-10-07). FULL_SHOP picks them now.
-    if (shopType === 'FULL_SHOP' && !dto.assembly_lines.length) throw new BadRequestException('At least one assembly is required')
-    if (shopType === 'PRE_SHOP') {
-      if (!dto.project_id || !dto.zone_id) throw new BadRequestException('A pre-shop MO needs project_id and zone_id')
-      await this.assertZone(dto.project_id, dto.zone_id, dto.sub_zone_id)
-      // the real BOM is in → pick from it (Full shop) instead (2026-10-09, user)
-      if (await this.zoneHasBom(dto.zone_id)) throw new BadRequestException('Zone นี้มี BOM แล้ว — สร้างเป็น Full shop แทน')
-    }
-
-    // One MO per zone (2026-10-07): the MO's zone is the one picked, or its BOM
-    // lines' zone; every line must be in it; no other live MO may hold it.
-    const scope = await this.resolveZone(dto.assembly_lines.map(l => l.bom_assembly_id), dto.project_id, dto.zone_id)
-
-    if (dto.assembly_lines.length) await this.assertQtyWithinRemaining(dto.assembly_lines)
+    if (!dto.project_id || !dto.zone_id) throw new BadRequestException('An MO needs project_id and zone_id')
+    await this.assertZone(dto.project_id, dto.zone_id, dto.sub_zone_id)
+    const projectId = dto.project_id
+    const zoneId = dto.zone_id
+    // sub-zone is out of scope — used exactly as given (spec §7)
+    const scope = { projectId, zoneId, subZoneId: dto.sub_zone_id ?? null }
 
     const confirm = dto.confirm === true
     const status: MoStatus = confirm ? 'CONFIRMED' : 'DRAFT'
 
     const mo = await this.prisma.$transaction(async (tx) => {
-      if (scope.zone_id != null) {
-        // Checked under a per-zone lock (2026-11-04): two creates for one zone
-        // at the same moment would otherwise both see "no MO yet" and make two.
-        await tx.$queryRaw`SELECT 1 FROM (SELECT pg_advisory_xact_lock(${ZONE_MO_LOCK}::int, ${scope.zone_id}::int)) l`
-        const other = await this.zoneMo(scope.zone_id, tx)
-        if (other) throw new ConflictException(`Zone นี้มี ${other.mo_code} อยู่แล้ว (1 zone ได้ 1 MO)`)
-      }
+      // Checked under a per-zone lock (2026-11-04): two creates for one zone
+      // at the same moment would otherwise both see "no MO yet" and make two.
+      await tx.$queryRaw`SELECT 1 FROM (SELECT pg_advisory_xact_lock(${ZONE_MO_LOCK}::int, ${zoneId}::int)) l`
+      const other = await this.zoneMo(zoneId, tx)
+      if (other) throw new ConflictException(`Zone นี้มี ${other.mo_code} อยู่แล้ว (1 zone ได้ 1 MO)`)
+
+      const bom = await this.lineage.currentZoneBom(tx, scope)
+      if (bom.empty) throw new BadRequestException('Zone นี้ยังไม่มี BOM — รอทีม Engineer อัปโหลดก่อน')
+      const shopType = bom.allFullShop ? 'FULL_SHOP' as const : 'PRE_SHOP' as const
+
       const mo_code = await this.codeGen.generate(tx, shopType)
       const created = await tx.manufacturing_order.create({
         data: {
           mo_code,
           shop_type: shopType,
-          has_preshop_op: shopType === 'PRE_SHOP',
+          has_preshop_op: !bom.allFullShop, // op 000 stays even after a later flip (decision 5)
           primary_mark_prefix_code: dto.primary_mark_prefix_code ?? null,
-          project_id: scope.project_id,
-          zone_id: scope.zone_id,
+          project_id: projectId,
+          zone_id: zoneId,
           sub_zone_id: dto.sub_zone_id ?? null,
           routing_template_id: dto.routing_template_id ?? null,
           status,
@@ -1639,34 +1285,17 @@ export class ManufacturingOrderService {
           plan_finish: dto.plan_finish ? new Date(dto.plan_finish) : null,
           create_uid: userId,
           write_uid: userId,
-          assembly_lines: {
-            create: dto.assembly_lines.map((l, i) => ({
-              bom_assembly_id: l.bom_assembly_id,
-              qty: new Prisma.Decimal(l.qty),
-              line_seq: i,
-            })),
-          },
         },
       })
-
-      // Pre-shop upload → PRE_SHOP BOM dispatch; its assemblies become lines
-      // after any picked from the BOM (qty = the sets entered).
-      if (pre.length) {
-        const ids = await this.preshop.createDispatch(tx, { project_id: dto.project_id!, zone_id: dto.zone_id!, sub_zone_id: dto.sub_zone_id ?? null }, pre, userId)
-        await tx.mo_assembly_line.createMany({
-          data: pre.map((a, i) => ({
-            mo_id: created.id,
-            bom_assembly_id: ids.get(a.assembly_mark.trim())!,
-            qty: new Prisma.Decimal(a.qty),
-            line_seq: dto.assembly_lines.length + i,
-          })),
-        })
-      }
+      await tx.mo_assembly_line.createMany({
+        data: bom.rows.map((r, i) => ({ mo_id: created.id, bom_assembly_id: r.id, qty: new Prisma.Decimal(r.qty), line_seq: i })),
+      })
 
       // History starts at creation (2026-10-08: every change is in History).
+      const { kind, label } = await bomVersionLabel(tx, scope)
       await tx.mo_status_history.create({
         data: { mo_id: created.id, from_status: 'DRAFT', to_status: 'DRAFT', changed_by: userName,
-          reason: `สร้าง MO (${shopType === 'PRE_SHOP' ? 'Pre-shop' : 'Full shop'})${pre.length ? `: ${pre.flatMap(newMarkLog).join(' · ')}` : ''}` },
+          reason: `สร้าง MO จาก BOM ${kind} ${label}: ${bom.rows.map(r => `เพิ่ม ${r.assembly_mark} (ชุด ${r.qty})`).join(' · ')}` },
       })
       if (confirm) {
         await tx.mo_status_history.create({
@@ -1681,7 +1310,7 @@ export class ManufacturingOrderService {
         // Multi-mark redesign (2026-09-17): WO creation is no longer automatic on
         // confirm — see createWorkOrder() / POST /mo/:id/work-orders below.
       }
-      return created
+      return { ...created, lines: bom.rows.length }
     })
 
     await this.mail.log({
@@ -1689,9 +1318,37 @@ export class ManufacturingOrderService {
       res_id: mo.id,
       author_id: userId,
       message_type: 'audit',
-      subject: `MO ${mo.mo_code} created (${status}) · ${shopType === 'PRE_SHOP' ? 'Pre-shop drawing' : 'Full shop drawing'}${pre.length ? ` · ${pre.length} uploaded assemblies` : ''}`,
+      subject: `MO ${mo.mo_code} created (${status}) · ${mo.shop_type === 'PRE_SHOP' ? 'Pre-shop drawing' : 'Full shop drawing'} · ${mo.lines} assemblies from the BOM`,
     })
     return this.findOne(mo.id)
+  }
+
+  // ── BOM updates (2026-11-26, spec §4) — read model in mo-bom-updates.ts ─────
+  async getBomUpdates(id: number): Promise<BomUpdates> {
+    const mo = await this.requireMo(id)
+    if (mo.kind !== 'ASSEMBLY') return { decisions: [], done_wo_info: [], info: [], badge: 0 }
+    return bomUpdates(this.prisma, this.lineage, mo)
+  }
+
+  /** Acknowledge: clears the information items from the badge; decisions stay. */
+  async ackBomUpdates(id: number, userName: string): Promise<BomUpdates> {
+    const mo = await this.requireMo(id)
+    await this.prisma.$transaction(async (tx) => {
+      await tx.manufacturing_order.update({ where: { id }, data: { bom_ack_at: new Date() } })
+      await tx.mo_status_history.create({ data: { mo_id: id, from_status: mo.status, to_status: mo.status, changed_by: userName, reason: BOM_ACK_REASON } })
+    })
+    return this.getBomUpdates(id)
+  }
+
+  /** Open WO decisions — Complete waits for 0 (decision 10). */
+  async openDecisionCount(id: number): Promise<number> {
+    return openDecisionCount(this.prisma, this.lineage, id)
+  }
+
+  /** What an MO created now would get: assemblies and type (null = no BOM yet). */
+  async zoneBomSummary(projectId: number, zoneId: number): Promise<{ assemblies: number; shop_type: 'PRE_SHOP' | 'FULL_SHOP' | null }> {
+    const bom = await this.lineage.currentZoneBom(this.prisma, { projectId, zoneId, subZoneId: null })
+    return { assemblies: bom.rows.length, shop_type: bom.empty ? null : bom.allFullShop ? 'FULL_SHOP' : 'PRE_SHOP' }
   }
 
   // ── Edit DRAFT only ─────────────────────────────────────────────────────────
@@ -1721,7 +1378,7 @@ export class ManufacturingOrderService {
 
     // Before-state for the edit log (2026-10-07: every MO edit says who changed what).
     const beforeLines = await this.prisma.mo_assembly_line.findMany({
-      where: { mo_id: id }, orderBy: { line_seq: 'asc' },
+      where: { mo_id: id, removed_at: null }, orderBy: { line_seq: 'asc' },
       select: { bom_assembly_id: true, qty: true, bom_assembly: { select: { assembly_mark: true } } },
     })
     const afterMarks = dto.assembly_lines
@@ -1793,7 +1450,7 @@ export class ManufacturingOrderService {
     const mo = await this.requireMo(id)
     if (mo.kind !== 'ASSEMBLY' || mo.routing_template_id == null) return []
     const ops = await this.moOperations(mo)
-    const lines = await this.prisma.mo_assembly_line.findMany({ where: { mo_id: id }, orderBy: { line_seq: 'asc' }, select: { bom_assembly_id: true, qty: true, bom_assembly: { select: { assembly_mark: true } } } })
+    const lines = await this.prisma.mo_assembly_line.findMany({ where: { mo_id: id, removed_at: null }, orderBy: { line_seq: 'asc' }, select: { bom_assembly_id: true, qty: true, bom_assembly: { select: { assembly_mark: true } } } })
     const marks = await this.prisma.work_order_mark.findMany({
       where: { removed_at: null, work_order: { mo_id: id, status: { not: 'CANCELLED' } } },
       select: { bom_assembly_id: true, qty_qc_passed: true, work_order: { select: { sequence: true } } },
@@ -1820,15 +1477,22 @@ export class ManufacturingOrderService {
     // An empty MO (a new PRE_SHOP, or one switched to FULL_SHOP) can't be
     // confirmed / started until Upload has given it assemblies, and it has a routing.
     if (mo.kind === 'ASSEMBLY' && (dto.to_status === 'CONFIRMED' || dto.to_status === 'IN_PROGRESS')) {
-      if ((await this.prisma.mo_assembly_line.count({ where: { mo_id: id } })) === 0) {
+      if ((await this.prisma.mo_assembly_line.count({ where: { mo_id: id, removed_at: null } })) === 0) {
         throw new ConflictException('ยังไม่มี assembly — กด Upload เพื่อเพิ่มข้อมูลก่อน')
       }
       if (mo.routing_template_id == null) throw new ConflictException('ยังไม่ได้เลือก routing — แก้ไข MO แล้วเลือก routing ก่อน')
     }
-    // Complete waits until every mark is compared with the zone's latest BOM (2026-10-09, user)
     if (mo.kind === 'ASSEMBLY' && dto.to_status === 'DONE') {
-      const cmp = await this.bomCompare(id)
-      if (cmp.pending > 0) throw new ConflictException(`ยังเทียบกับ BOM ไม่ครบ ${cmp.pending} mark — กด "เทียบกับ BOM" ให้เสร็จก่อนปิดงาน`)
+      // Complete waits for every open WO decision of the BOM update (decision 10, 2026-11-26)
+      const open = await this.openDecisionCount(id)
+      if (open > 0) throw new ConflictException(`ยังมี ${open} mark บน WO ที่ต้องตัดสินใจตาม BOM update — กด "BOM update" ให้เสร็จก่อนปิดงาน`)
+      // a legacy MO still holding MO-page pre-shop lines (rev 0) also waits for
+      // "เทียบกับ BOM" (2026-10-09, user); the BOM page's versions don't need it
+      const rev0 = await this.prisma.mo_assembly_line.count({ where: { mo_id: id, removed_at: null, bom_assembly: { dispatch: { source: 'PRE_SHOP', revision: 0 } } } })
+      if (rev0 > 0) {
+        const cmp = await this.bomCompare(id)
+        if (cmp.pending > 0) throw new ConflictException(`ยังเทียบกับ BOM ไม่ครบ ${cmp.pending} mark — กด "เทียบกับ BOM" ให้เสร็จก่อนปิดงาน`)
+      }
       // …and every mark passed QC in full on every operation (2026-10-09, user)
       const short = await this.qcShortfalls(id)
       if (short.length) {

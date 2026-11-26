@@ -849,7 +849,7 @@ describe('WorkOrderAutoCreateService.computePartBudget', () => {
       expect.objectContaining({ where: expect.objectContaining({ bom_assembly_part_id: 500, work_order: { mo_id: 42 } }) }),
     )
     expect(tx.mo_assembly_line.findUnique).toHaveBeenCalledWith(
-      expect.objectContaining({ where: { mo_id_bom_assembly_id: { mo_id: 42, bom_assembly_id: 1 } } }),
+      expect.objectContaining({ where: { mo_id_bom_assembly_id: { mo_id: 42, bom_assembly_id: 1 }, removed_at: null } }),
     )
   })
 
@@ -962,5 +962,23 @@ describe('WorkOrderAutoCreateService.createOrAddMarks — history', () => {
     const r = await new WorkOrderAutoCreateService().createOrAddMarks(tx, 1, 1, [{ assembly_line_id: 1, qty: 2 }], 'tao')
     expect(tx.work_order_event.create).toHaveBeenCalledWith({ data: { work_order_id: 900, event_type: 'CREATED', notes: 'สร้าง WO · 1 mark: BUH1-3 ×2', recorded_by: 'tao' } })
     expect(tx.mo_status_history.create).toHaveBeenCalledWith({ data: { mo_id: 1, from_status: 'IN_PROGRESS', to_status: 'IN_PROGRESS', changed_by: 'tao', reason: `สร้าง ${r.wo_code} (Operation 010 · 1 mark: BUH1-3 ×2)` } })
+  })
+})
+
+// MO follows the BOM (2026-11-26): a line the BOM dropped (removed_at set) is
+// not on the MO any more — no WO, no mark budget, no part budget for it.
+describe('WorkOrderAutoCreateService — removed MO lines', () => {
+  it('removed lines excluded from WO budget (computeMarkBudget): line reads filter removed_at', async () => {
+    const tx = makeTx({ mo_assembly_line: { findMany: jest.fn().mockResolvedValue([]), findUnique: jest.fn().mockResolvedValue(null) } })
+    const svc = new WorkOrderAutoCreateService()
+    await expect(svc.createOrAddMarks(tx, 1, 1, [{ assembly_line_id: 1, qty: 1 }], 'tester')).rejects.toThrow('Assembly line(s) not found on MO 1: 1')
+    expect(tx.mo_assembly_line.findMany.mock.calls[0][0].where).toEqual({ id: { in: [1] }, mo_id: 1, removed_at: null })
+    await expect(svc.previewMarksImpact(tx, 1, 1, [{ assembly_line_id: 1, qty: 1 }])).rejects.toThrow('not found')
+    expect(tx.mo_assembly_line.findMany.mock.calls[1][0].where).toEqual({ id: { in: [1] }, mo_id: 1, removed_at: null })
+
+    tx.bom_assembly_part = { findUniqueOrThrow: jest.fn().mockResolvedValue({ assembly_id: 100, qty: 3 }) }
+    const r = await svc.computePartBudget(tx, 1, 500)
+    expect(tx.mo_assembly_line.findUnique.mock.calls[0][0].where).toEqual({ mo_id_bom_assembly_id: { mo_id: 1, bom_assembly_id: 100 }, removed_at: null })
+    expect(r.total).toBe(0)
   })
 })

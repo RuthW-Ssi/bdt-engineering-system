@@ -1,0 +1,106 @@
+import { bomUpdates, openDecisionCount, BOM_ACK_REASON } from './mo-bom-updates'
+
+// MO follows the BOM (2026-11-26, wiki features/mo-bom-sync-plan.md §4,
+// decisions 10/12/15): what the MO page's BOM update button lists.
+
+type Mark = { id: number; work_order_id: number; bom_assembly_id: number; qty_planned: string; qty_done: string | null; bom_assembly: { assembly_mark: string }; work_order: { wo_code: string; status: string } }
+const mark = (id: number, wo: number, asm: number, mk: string, status = 'IN_PROGRESS', planned = '2', done: string | null = '1'): Mark => ({
+  id, work_order_id: wo, bom_assembly_id: asm, qty_planned: planned, qty_done: done, bom_assembly: { assembly_mark: mk }, work_order: { wo_code: `WO-${wo}`, status },
+})
+const row = (id: number, mk: string, qty = 3) => ({ id, assembly_mark: mk, slot: null, dispatch_id: 30, source: 'BOM_UPLOAD' as const, qty })
+const FIELDS = [{ field: 'L', from: '6000', to: '6100' }]
+
+function make(marks: Mark[], history: { from_status: string; to_status: string; reason: string; changed_by: string; changed_at: Date }[] = []) {
+  const db = {
+    work_order_mark: { findMany: jest.fn().mockImplementation(({ where }: any) => Promise.resolve(
+      marks.filter(m => !where.work_order.status?.notIn || !where.work_order.status.notIn.includes(m.work_order.status)),
+    )) },
+    mo_status_history: { findMany: jest.fn().mockImplementation(({ where }: any) => Promise.resolve(
+      history.filter(h => !where.changed_at || h.changed_at > where.changed_at.gt),
+    )) },
+  }
+  const lineage = {
+    successorOf: jest.fn().mockImplementation((_db: unknown, id: number) => Promise.resolve(
+      id === 100 ? { kind: 'replaced', row: row(200, 'RF10', 4), renameIds: [] }
+        : id === 101 ? { kind: 'gone' }
+          : id === 102 ? { kind: 'replaced', row: row(202, 'RF12'), renameIds: [] } // identical data, new id
+            : id === 103 ? { kind: 'mo_owned' }
+              : { kind: 'current' },
+    )),
+    diffRows: jest.fn().mockImplementation((_db: unknown, _o: number, n: number) => Promise.resolve(
+      n === 202 ? { identical: true, renamed: false, fields: [], parts: [] } : { identical: false, renamed: false, fields: FIELDS, parts: [{ action: 'remove', part_mark: 'p2', changes: [] }] },
+    )),
+  }
+  return { db, lineage }
+}
+
+describe('bomUpdates', () => {
+  it('changed mark on IN_PROGRESS WO → decision with target and fields', async () => {
+    const { db, lineage } = make([mark(1, 10, 100, 'RF10'), mark(2, 10, 104, 'RF5')])
+    const r = await bomUpdates(db as any, lineage as any, { id: 7, bom_ack_at: null })
+    expect(r.decisions).toEqual([{
+      work_order_id: 10, wo_code: 'WO-10', wo_status: 'IN_PROGRESS', work_order_mark_id: 1,
+      bom_assembly_id: 100, target_assembly_id: 200, old_mark: 'RF10', new_mark: 'RF10',
+      fields: FIELDS, parts: [{ action: 'remove', part_mark: 'p2', changes: [] }],
+      qty_planned: 2, qty_done: 1, new_qty: 4, is_last_mark: false,
+    }])
+    expect(r.done_wo_info).toEqual([])
+    expect(r.badge).toBe(1)
+    // live marks of non-cancelled WOs of this MO only
+    expect(db.work_order_mark.findMany.mock.calls[0][0].where).toEqual({ removed_at: null, work_order: { mo_id: 7, status: { not: 'CANCELLED' } } })
+  })
+
+  it('gone mark on DONE WO → done_wo_info only', async () => {
+    const { db, lineage } = make([mark(1, 11, 101, 'RF7', 'DONE', '2', '2')])
+    const r = await bomUpdates(db as any, lineage as any, { id: 7, bom_ack_at: null })
+    expect(r.decisions).toEqual([])
+    expect(r.done_wo_info).toEqual([expect.objectContaining({
+      work_order_id: 11, wo_status: 'DONE', bom_assembly_id: 101, target_assembly_id: null, old_mark: 'RF7', new_mark: null,
+      fields: [], parts: [], new_qty: null, qty_done: 2, is_last_mark: true,
+    })])
+    expect(r.badge).toBe(0) // DONE-WO items are information, never counted as open
+  })
+
+  it('identical successor, current row and MO-page pre-shop row are never decisions (ruling 3)', async () => {
+    const { db, lineage } = make([mark(1, 10, 102, 'RF12'), mark(2, 10, 103, 'P1'), mark(3, 10, 104, 'RF5')])
+    const r = await bomUpdates(db as any, lineage as any, { id: 7, bom_ack_at: null })
+    expect(r.decisions).toEqual([])
+    expect(lineage.diffRows).toHaveBeenCalledTimes(1) // only the replaced one is diffed
+  })
+
+  it('one row on several WOs is resolved once; the last live mark of a WO says so', async () => {
+    const { db, lineage } = make([mark(1, 10, 100, 'RF10'), mark(2, 12, 100, 'RF10'), mark(3, 10, 104, 'RF5')])
+    const r = await bomUpdates(db as any, lineage as any, { id: 7, bom_ack_at: null })
+    expect(r.decisions.map(d => [d.work_order_id, d.is_last_mark])).toEqual([[10, false], [12, true]])
+    expect(lineage.successorOf.mock.calls.filter(c => c[1] === 100)).toHaveLength(1)
+  })
+
+  it('info = BOM update rows after bom_ack_at', async () => {
+    const t = (h: number) => new Date(Date.UTC(2026, 10, 26, h))
+    const history = [
+      { from_status: 'DRAFT', to_status: 'DRAFT', reason: 'สร้าง MO จาก BOM Pre-shop rev 1: เพิ่ม RF5 (ชุด 2)', changed_by: 'eng', changed_at: t(1) },
+      { from_status: 'IN_PROGRESS', to_status: 'IN_PROGRESS', reason: 'อัปเดตตาม BOM Full shop upload 2: ลบ RF7', changed_by: 'eng', changed_at: t(5) },
+      { from_status: 'DONE', to_status: 'IN_PROGRESS', reason: 'อัปเดตตาม BOM แต่เป็น status row', changed_by: 'eng', changed_at: t(6) },
+    ]
+    const { db, lineage } = make([], history)
+    const all = await bomUpdates(db as any, lineage as any, { id: 7, bom_ack_at: null })
+    expect(all.info.map(i => i.text)).toEqual([history[0].reason, history[1].reason])
+    expect(all.info[1]).toEqual({ at: t(5).toISOString(), by: 'eng', text: history[1].reason })
+    expect(all.badge).toBe(2)
+    const where = db.mo_status_history.findMany.mock.calls[0][0].where
+    expect(where).toEqual({ mo_id: 7, OR: [{ reason: { startsWith: 'อัปเดตตาม BOM ' } }, { reason: { startsWith: 'สร้าง MO จาก BOM' } }] })
+
+    const after = await bomUpdates(db as any, lineage as any, { id: 7, bom_ack_at: t(3) })
+    expect(after.info.map(i => i.text)).toEqual([history[1].reason])
+    expect(db.mo_status_history.findMany.mock.calls[1][0].where.changed_at).toEqual({ gt: t(3) })
+    expect(BOM_ACK_REASON).toBe('รับทราบ BOM update')
+  })
+})
+
+describe('openDecisionCount', () => {
+  it('counts decisions on open WOs only — DONE WOs never block Complete (decision 15)', async () => {
+    const { db, lineage } = make([mark(1, 10, 100, 'RF10'), mark(2, 11, 101, 'RF7', 'DONE'), mark(3, 12, 101, 'RF7', 'PAUSED')])
+    await expect(openDecisionCount(db as any, lineage as any, 7)).resolves.toBe(2)
+    expect(db.work_order_mark.findMany.mock.calls[0][0].where.work_order.status).toEqual({ notIn: ['CANCELLED', 'DONE'] })
+  })
+})

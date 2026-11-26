@@ -68,7 +68,7 @@ export class WorkOrderAutoCreateService {
     const qtyByLineId = new Map(marks.map((m) => [m.assembly_line_id, m.qty]))
     const uniqueLineIds = [...qtyByLineId.keys()]
     const lines = await tx.mo_assembly_line.findMany({
-      where: { id: { in: uniqueLineIds }, mo_id: moId },
+      where: { id: { in: uniqueLineIds }, mo_id: moId, removed_at: null }, // a line the BOM dropped takes no WO (2026-11-26)
       include: { bom_assembly: { select: { id: true, dispatch_id: true, assembly_mark: true } } },
     })
     const foundLineIds = new Set(lines.map((l) => l.id))
@@ -372,7 +372,7 @@ export class WorkOrderAutoCreateService {
       select: { assembly_id: true, qty: true },
     })
     const line = await client.mo_assembly_line.findUnique({
-      where: { mo_id_bom_assembly_id: { mo_id: moId, bom_assembly_id: bap.assembly_id } },
+      where: { mo_id_bom_assembly_id: { mo_id: moId, bom_assembly_id: bap.assembly_id }, removed_at: null },
       select: { qty: true },
     })
     // Pieces, not kg (2026-09-21) — bap.qty is already a per-one-assembly
@@ -569,7 +569,7 @@ export class WorkOrderAutoCreateService {
     const qtyByLineId = new Map(marks.map((m) => [m.assembly_line_id, m.qty]))
     const uniqueLineIds = [...qtyByLineId.keys()]
     const lines = await client.mo_assembly_line.findMany({
-      where: { id: { in: uniqueLineIds }, mo_id: moId },
+      where: { id: { in: uniqueLineIds }, mo_id: moId, removed_at: null }, // a line the BOM dropped takes no WO (2026-11-26)
       include: { bom_assembly: { select: { id: true, assembly_mark: true, length_mm: true, surface_area_m2: true, width_mm: true, weight_kg: true } } },
     })
     const foundLineIds = new Set(lines.map((l) => l.id))

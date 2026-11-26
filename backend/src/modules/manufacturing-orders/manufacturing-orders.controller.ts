@@ -119,7 +119,7 @@ export class ManufacturingOrderController {
 
   @Post(':id/preshop')
   @RequiresPermission('orders', 'update')
-  @ApiOperation({ summary: 'PRE_SHOP MO · add / fill in assemblies from ONE source (Dispatch Note, pre-shop drawing, BOM) — any status but DONE/CANCELLED, logged in History' })
+  @ApiOperation({ summary: 'Closed (2026-11-26) — always 400: pre-shop is uploaded on the BOM page and the MO follows the BOM' })
   mergePreshop(@Param('id', ParseIntPipe) id: number, @Body() dto: MergePreshopDto, @CurrentUser() user: JwtPayload) {
     return this.svc.mergePreshop(id, dto, user.sub, user.login)
   }
@@ -157,6 +157,27 @@ export class ManufacturingOrderController {
   @ApiOperation({ summary: 'Whether a zone has a real BOM (needed for a Full shop MO)' })
   async zoneBom(@Query('zone_id', ParseIntPipe) zoneId: number) {
     return { has_bom: await this.svc.zoneHasBom(zoneId) }
+  }
+
+  @Get('zone-bom-summary')
+  @RequiresPermission('orders', 'view')
+  @ApiOperation({ summary: 'What a new MO for the zone would take from its current BOM: assembly count and MO type (null = no BOM yet)' })
+  zoneBomSummary(@Query('project_id', ParseIntPipe) projectId: number, @Query('zone_id', ParseIntPipe) zoneId: number) {
+    return this.svc.zoneBomSummary(projectId, zoneId)
+  }
+
+  @Get(':id/bom-updates')
+  @RequiresPermission('orders', 'view')
+  @ApiOperation({ summary: 'BOM updates of the MO: WO decisions, DONE-WO information, unacknowledged BOM update History entries, badge count' })
+  getBomUpdates(@Param('id', ParseIntPipe) id: number) {
+    return this.svc.getBomUpdates(id)
+  }
+
+  @Post(':id/bom-updates/ack')
+  @RequiresPermission('orders', 'update')
+  @ApiOperation({ summary: 'Acknowledge the BOM update information (bom_ack_at = now, logged in History); decisions stay open' })
+  ackBomUpdates(@Param('id', ParseIntPipe) id: number, @CurrentUser() user: JwtPayload) {
+    return this.svc.ackBomUpdates(id, user.login)
   }
 
   @Get('zone-check')

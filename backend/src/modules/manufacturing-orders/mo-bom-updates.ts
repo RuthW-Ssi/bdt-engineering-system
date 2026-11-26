@@ -1,0 +1,101 @@
+import type { Prisma } from '@prisma/client'
+import type { BomLineageService } from '../mark-rename/bom-lineage.service'
+import type { FieldChange, PartChange } from '../mark-rename/assembly-diff'
+
+// MO follows the BOM (2026-11-26, wiki features/mo-bom-sync-plan.md §4): what
+// the MO page's BOM update button lists. Read only. A WO mark keeps its own
+// row when the sync moves the MO line (Task 3) — when that row was replaced
+// by changed data, or dropped, the factory decides (decisions 8/12); on a
+// DONE WO it is information only (decision 15). Ruling 3: a successor with
+// identical data is no decision (the sync already moved those marks).
+
+export type DecisionItem = {
+  work_order_id: number; wo_code: string; wo_status: string; work_order_mark_id: number
+  bom_assembly_id: number // the WO mark's current row
+  target_assembly_id: number | null // null = removed from the BOM
+  old_mark: string; new_mark: string | null; fields: FieldChange[]; parts: PartChange[]
+  qty_planned: number; qty_done: number; new_qty: number | null; is_last_mark: boolean
+}
+export type InfoItem = { at: string; by: string; text: string }
+export type BomUpdates = { decisions: DecisionItem[]; done_wo_info: DecisionItem[]; info: InfoItem[]; badge: number }
+
+/** History reasons the info list shows (sync rows, create row) and the ack row. */
+export const BOM_UPDATE_PREFIX = 'อัปเดตตาม BOM '
+export const BOM_CREATE_PREFIX = 'สร้าง MO จาก BOM'
+export const BOM_ACK_REASON = 'รับทราบ BOM update'
+
+type Db = Pick<Prisma.TransactionClient, 'work_order_mark' | 'mo_status_history' | 'bom_assembly' | 'bom_dispatch' | 'bom_mark_rename'>
+type Lineage = Pick<BomLineageService, 'successorOf' | 'diffRows'>
+type Change = Pick<DecisionItem, 'target_assembly_id' | 'new_mark' | 'new_qty' | 'fields' | 'parts'>
+
+const num = (v: unknown) => (v == null ? 0 : Number(v))
+
+/** WO marks of the MO whose row needs the factory: [open WOs, DONE WOs]. */
+async function woMarkItems(db: Db, lineage: Lineage, moId: number, openOnly: boolean): Promise<{ open: DecisionItem[]; done: DecisionItem[] }> {
+  const marks = await db.work_order_mark.findMany({
+    where: { removed_at: null, work_order: { mo_id: moId, status: openOnly ? { notIn: ['CANCELLED', 'DONE'] } : { not: 'CANCELLED' } } },
+    select: {
+      id: true, work_order_id: true, bom_assembly_id: true, qty_planned: true, qty_done: true,
+      bom_assembly: { select: { assembly_mark: true } }, work_order: { select: { wo_code: true, status: true } },
+    },
+    orderBy: [{ work_order_id: 'asc' }, { id: 'asc' }],
+  })
+  const liveOnWo = new Map<number, number>()
+  for (const m of marks) liveOnWo.set(m.work_order_id, (liveOnWo.get(m.work_order_id) ?? 0) + 1)
+
+  // one row may sit on several WOs — resolve it once
+  const changes = new Map<number, Promise<Change | null>>()
+  const changeOf = (assemblyId: number) => {
+    let p = changes.get(assemblyId)
+    if (!p) {
+      p = (async (): Promise<Change | null> => {
+        const s = await lineage.successorOf(db, assemblyId)
+        if (s.kind === 'gone') return { target_assembly_id: null, new_mark: null, new_qty: null, fields: [], parts: [] }
+        if (s.kind !== 'replaced' || s.row.id === assemblyId) return null // mo_owned / current
+        const d = await lineage.diffRows(db, assemblyId, s.row.id)
+        if (d.identical) return null
+        return { target_assembly_id: s.row.id, new_mark: s.row.assembly_mark, new_qty: s.row.qty, fields: d.fields, parts: d.parts }
+      })()
+      changes.set(assemblyId, p)
+    }
+    return p
+  }
+
+  const open: DecisionItem[] = []
+  const done: DecisionItem[] = []
+  for (const m of marks) {
+    const c = await changeOf(m.bom_assembly_id)
+    if (!c) continue
+    const item: DecisionItem = {
+      work_order_id: m.work_order_id, wo_code: m.work_order.wo_code, wo_status: m.work_order.status, work_order_mark_id: m.id,
+      bom_assembly_id: m.bom_assembly_id, target_assembly_id: c.target_assembly_id,
+      old_mark: m.bom_assembly.assembly_mark, new_mark: c.new_mark, fields: c.fields, parts: c.parts,
+      qty_planned: num(m.qty_planned), qty_done: num(m.qty_done), new_qty: c.new_qty, is_last_mark: liveOnWo.get(m.work_order_id) === 1,
+    }
+    ;(m.work_order.status === 'DONE' ? done : open).push(item)
+  }
+  return { open, done }
+}
+
+/** The MO's BOM updates: decisions, DONE-WO information, unacknowledged
+ *  History rows of kind BOM update (after bom_ack_at; all when never acked). */
+export async function bomUpdates(db: Db, lineage: Lineage, mo: { id: number; bom_ack_at: Date | null }): Promise<BomUpdates> {
+  const { open, done } = await woMarkItems(db, lineage, mo.id, false)
+  const rows = await db.mo_status_history.findMany({
+    where: {
+      mo_id: mo.id,
+      OR: [{ reason: { startsWith: BOM_UPDATE_PREFIX } }, { reason: { startsWith: BOM_CREATE_PREFIX } }],
+      ...(mo.bom_ack_at ? { changed_at: { gt: mo.bom_ack_at } } : {}),
+    },
+    select: { from_status: true, to_status: true, reason: true, changed_by: true, changed_at: true },
+    orderBy: { changed_at: 'asc' },
+  })
+  // edits only (from = to); a status row (e.g. the auto-reopen) is not an update entry
+  const info = rows.filter(r => r.from_status === r.to_status).map(r => ({ at: r.changed_at.toISOString(), by: r.changed_by, text: r.reason }))
+  return { decisions: open, done_wo_info: done, info, badge: open.length + info.length }
+}
+
+/** Open WO decisions — MO Complete waits for 0 (decision 10). */
+export async function openDecisionCount(db: Db, lineage: Lineage, moId: number): Promise<number> {
+  return (await woMarkItems(db, lineage, moId, true)).open.length
+}

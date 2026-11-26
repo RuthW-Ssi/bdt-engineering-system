@@ -1,9 +1,9 @@
 import { Injectable } from '@nestjs/common'
 import { MoStatus, Prisma } from '@prisma/client'
 import { PrismaService } from '../../prisma/prisma.service'
-import { BomLineageService, isBomVersion, type CurrentRow, type Scope } from '../mark-rename/bom-lineage.service'
+import { BomLineageService, type CurrentRow, type Scope } from '../mark-rename/bom-lineage.service'
 import { loadAsmSnapshot, partLineText, type AssemblyDiff } from '../mark-rename/assembly-diff'
-import { uploadNumbersOf } from '../bom-upload/upload-number'
+import { bomVersionLabel } from './bom-version-label'
 import { ASM_FIELDS, asmValues, valueText } from './preshop/asm-fields'
 import { ManufacturingOrderService } from './manufacturing-orders.service'
 
@@ -62,7 +62,7 @@ export class MoBomSyncService {
       orderBy: { line_seq: 'asc' },
     })
     let labelCache: { kind: 'Pre-shop' | 'Full shop'; label: string } | null = null
-    const label = async () => (labelCache ??= await this.versionLabel(tx, scope))
+    const label = async () => (labelCache ??= await bomVersionLabel(tx, scope))
 
     const items: string[] = [] // visible History items
     let wrote = false // any write at all (an identical switch is silent but still a write)
@@ -178,21 +178,5 @@ export class MoBomSyncService {
     const v = asmValues(a)
     const values = ASM_FIELDS.filter(f => v[f.key] != null).map(f => `${f.label} ${valueText(v[f.key])}`)
     return [`เพิ่ม ${a.mark} (${[`ชุด ${qty}`, ...values].join(', ')})`, ...a.parts.map(p => `${a.mark} part ${partLineText(p)}`)]
-  }
-
-  /** The zone's newest BOM version: Full shop → "upload <n>" (same upload number
-   *  as BomDiffService.computeVersionLabels, via the pure helper — the MO module
-   *  must not import bom-upload's Nest module), pre-shop → "rev <N>". */
-  private async versionLabel(tx: Tx, scope: Scope): Promise<{ kind: 'Pre-shop' | 'Full shop'; label: string }> {
-    const ds = await tx.bom_dispatch.findMany({
-      where: { project_id: scope.projectId, zone_id: scope.zoneId, sub_zone_id: scope.subZoneId, status: { not: 'error' }, source: { in: ['BOM_UPLOAD', 'PRE_SHOP'] } },
-      select: { id: true, source: true, revision: true },
-      orderBy: { id: 'desc' },
-    })
-    const d = ds.find(isBomVersion)
-    if (!d) return { kind: 'Full shop', label: `rev ${ds[0]?.revision ?? 0}` } // never an empty label
-    if (d.source !== 'BOM_UPLOAD') return { kind: 'Pre-shop', label: `rev ${d.revision}` }
-    const n = (await uploadNumbersOf(tx, [d.id])).get(d.id)
-    return { kind: 'Full shop', label: n != null ? `upload ${n}` : `rev ${d.revision}` }
   }
 }

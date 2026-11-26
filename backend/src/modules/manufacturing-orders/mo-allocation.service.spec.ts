@@ -15,7 +15,7 @@ import { MoAllocationService, ALLOCATING_STATUSES } from './mo-allocation.servic
 type FakeDispatch = { project_id: number; zone_id: number; sub_zone_id: number | null }
 type FakeAssembly = { id: number; assembly_mark: string; qty: number; status: string; dispatch: FakeDispatch; dispatch_id?: number }
 type FakeMo = { id: number; status: string; mo_code: string }
-type FakeLine = { id: number; mo_id: number; bom_assembly_id: number; qty: number }
+type FakeLine = { id: number; mo_id: number; bom_assembly_id: number; qty: number; removed_at?: Date | null }
 type FakeRename = { id: number; kind: string; from_mark: string; to_mark: string; dispatch_id: number; project_id: number; zone_id: number; sub_zone_id: number | null }
 
 function matchesDispatch(where: any, d: FakeDispatch): boolean {
@@ -31,6 +31,7 @@ function makeFakePrisma(assemblies: FakeAssembly[], mos: FakeMo[], lines: FakeLi
     return lines.filter((l) => {
       const mo = mos.find((m) => m.id === l.mo_id)
       if (!mo) return false
+      if (where.removed_at === null && l.removed_at) return false
       if (where.mo?.status?.in && !where.mo.status.in.includes(mo.status)) return false
       if (where.mo_id?.not !== undefined && l.mo_id === where.mo_id.not) return false
       if (where.bom_assembly_id !== undefined && l.bom_assembly_id !== where.bom_assembly_id) return false
@@ -304,5 +305,20 @@ describe('MoAllocationService', () => {
       await svc.allocatedFor(2)
       expect(alias.renamesFor).toHaveBeenCalledWith(d)
     })
+  })
+})
+
+// MO follows the BOM (2026-11-26): a line the BOM dropped (removed_at) holds no allocation.
+describe('MoAllocationService — removed lines', () => {
+  const row: FakeAssembly = { id: 1, assembly_mark: 'RF5', qty: 10, status: 'ACTIVE', dispatch: { project_id: 1, zone_id: 1, sub_zone_id: null } }
+  const mos: FakeMo[] = [{ id: 100, status: 'IN_PROGRESS', mo_code: 'MO-1' }]
+  const lines: FakeLine[] = [{ id: 1, mo_id: 100, bom_assembly_id: 1, qty: 4 }, { id: 2, mo_id: 100, bom_assembly_id: 1, qty: 3, removed_at: new Date() }]
+
+  it('removed lines count nowhere: remaining, breakdown, maps', async () => {
+    const svc = new MoAllocationService(makeFakePrisma([row], mos, lines) as any)
+    await expect(svc.remainingFor(1)).resolves.toBe(6)
+    await expect(svc.allocationBreakdown(1)).resolves.toEqual([{ mo_code: 'MO-1', qty: 4 }])
+    expect((await svc.allocationMap()).get(1)).toBe(4)
+    expect((await svc.allocationBreakdownMap()).get(1)).toEqual([{ mo_code: 'MO-1', qty: 4 }])
   })
 })
