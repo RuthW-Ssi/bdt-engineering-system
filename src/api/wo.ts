@@ -476,7 +476,12 @@ export async function getBomVersionStatus(id: number): Promise<BomVersionStatus[
 
 export async function acceptNewVersion(
   id: number,
-  body: MarkQcBreakdownInput & { bom_assembly_id: number; note?: string; apply_to_other_wos?: boolean },
+  // target_assembly_id / qty_by_wo: the MO page's BOM update (2026-11-26) — the successor
+  // row it offered, and each WO's qty after the accept (unlisted WOs keep theirs)
+  body: MarkQcBreakdownInput & {
+    bom_assembly_id: number; note?: string; apply_to_other_wos?: boolean
+    target_assembly_id?: number; qty_by_wo?: { work_order_id: number; qty: number }[]
+  },
 ): Promise<WoDetail> {
   return (await apiClient.post(`/wo/${id}/accept-new-version`, body)).data
 }
