@@ -561,7 +561,18 @@ describe('WorkOrdersService.acceptNewVersion (per-mark)', () => {
     return prisma
   }
 
-  it('re-points bom_assembly_id/bom_dispatch_id_snapshot/qty_planned on the target mark and recomputes duration', async () => {
+  // Decision 14 (Task 6): the WO's qty changes only through qty_by_wo — the BOM qty is never copied.
+  it('without qty_by_wo the mark keeps its qty_planned (decision 14)', async () => {
+    const mark = makeMark()
+    const prisma = makePrisma(mark, { ...mark.bom_assembly, id: 200, dispatch_id: 20, qty: 8 })
+    const svc = new WorkOrdersService(prisma, makeAutoCreate() as any, {} as any)
+    jest.spyOn(svc, 'findOne').mockResolvedValue({ id: 1 } as any)
+    await svc.acceptNewVersion(1, 'tester', { bom_assembly_id: 100 } as any)
+    expect(prisma.work_order_mark.update.mock.calls[0][0].data.qty_planned).toBe(5)
+    expect(prisma.work_order_event.create.mock.calls[0][0].data.changes).toBeUndefined()
+  })
+
+  it('re-points bom_assembly_id/bom_dispatch_id_snapshot/qty_planned (from qty_by_wo) on the target mark and recomputes duration', async () => {
     const mark = makeMark()
     const latestAsm = { ...mark.bom_assembly, id: 200, dispatch_id: 20, qty: 8 }
     const prisma = makePrisma(mark, latestAsm)
@@ -569,7 +580,7 @@ describe('WorkOrdersService.acceptNewVersion (per-mark)', () => {
     const svc = new WorkOrdersService(prisma, autoCreate as any, {} as any)
     jest.spyOn(svc, 'findOne').mockResolvedValue({ id: 1 } as any)
 
-    const result = await svc.acceptNewVersion(1, 'tester', { bom_assembly_id: 100 } as any)
+    const result = await svc.acceptNewVersion(1, 'tester', { bom_assembly_id: 100, qty_by_wo: [{ work_order_id: 1, qty: 8 }] } as any)
 
     expect(prisma.work_order_mark.update).toHaveBeenCalledWith({
       where: { id: 1 },
@@ -595,7 +606,7 @@ describe('WorkOrdersService.acceptNewVersion (per-mark)', () => {
     const prisma = makePrisma(raised, { ...raised.bom_assembly, id: 200, dispatch_id: 20, qty: 8 })
     const svc = new WorkOrdersService(prisma, makeAutoCreate() as any, {} as any)
     jest.spyOn(svc, 'findOne').mockResolvedValue({ id: 1 } as any)
-    await svc.acceptNewVersion(1, 'tester', { bom_assembly_id: 100 } as any)
+    await svc.acceptNewVersion(1, 'tester', { bom_assembly_id: 100, qty_by_wo: [{ work_order_id: 1, qty: 8 }] } as any)
     expect(prisma.work_order_mark.update.mock.calls[0][0].data.actual_finish).toBeNull()
     expect(prisma.work_order_event.create.mock.calls[0][0].data.changes).toContainEqual({ field: 'actual_finish', old: FIN.toISOString(), new: null })
 
@@ -613,7 +624,7 @@ describe('WorkOrdersService.acceptNewVersion (per-mark)', () => {
     const prisma = makePrisma(mark, latestAsm)
     const svc = new WorkOrdersService(prisma, makeAutoCreate() as any, {} as any)
 
-    await expect(svc.acceptNewVersion(1, 'tester', { bom_assembly_id: 100 } as any)).rejects.toThrow(BadRequestException)
+    await expect(svc.acceptNewVersion(1, 'tester', { bom_assembly_id: 100, qty_by_wo: [{ work_order_id: 1, qty: 3 }] } as any)).rejects.toThrow(/QC breakdown/)
     expect(prisma.work_order_mark.update).not.toHaveBeenCalled()
   })
 
@@ -624,8 +635,8 @@ describe('WorkOrdersService.acceptNewVersion (per-mark)', () => {
     const svc = new WorkOrdersService(prisma, makeAutoCreate() as any, {} as any)
 
     await expect(
-      svc.acceptNewVersion(1, 'tester', { bom_assembly_id: 100, qty_qc_passed: 10 } as any),
-    ).rejects.toThrow(BadRequestException)
+      svc.acceptNewVersion(1, 'tester', { bom_assembly_id: 100, qty_qc_passed: 10, qty_by_wo: [{ work_order_id: 1, qty: 3 }] } as any),
+    ).rejects.toThrow('QC breakdown cannot exceed qty_done')
   })
 
   it('accepts + persists a QC breakdown when provided and within bound, appends note to the event', async () => {
@@ -635,7 +646,7 @@ describe('WorkOrdersService.acceptNewVersion (per-mark)', () => {
     const svc = new WorkOrdersService(prisma, makeAutoCreate() as any, {} as any)
     jest.spyOn(svc, 'findOne').mockResolvedValue({ id: 1 } as any)
 
-    await svc.acceptNewVersion(1, 'tester', { bom_assembly_id: 100, qty_qc_passed: 1, qty_renew: 1, note: 'reused 2 offcuts' } as any)
+    await svc.acceptNewVersion(1, 'tester', { bom_assembly_id: 100, qty_qc_passed: 1, qty_renew: 1, note: 'reused 2 offcuts', qty_by_wo: [{ work_order_id: 1, qty: 3 }] } as any)
 
     expect(prisma.work_order_mark.update).toHaveBeenCalledWith({
       where: { id: 1 },
@@ -663,7 +674,7 @@ describe('WorkOrdersService.acceptNewVersion (per-mark)', () => {
     const svc = new WorkOrdersService(prisma, makeAutoCreate() as any, {} as any)
     jest.spyOn(svc, 'findOne').mockResolvedValue({ id: 1 } as any)
 
-    await svc.acceptNewVersion(1, 'tester', { bom_assembly_id: 100, qty_qc_passed: 5 } as any)
+    await svc.acceptNewVersion(1, 'tester', { bom_assembly_id: 100, qty_qc_passed: 5, qty_by_wo: [{ work_order_id: 1, qty: 3 }] } as any)
 
     expect(prisma.work_order_mark.update).toHaveBeenCalledWith({
       where: { id: 1 },
@@ -726,7 +737,7 @@ describe('WorkOrdersService.acceptNewVersion (per-mark)', () => {
 
   it('apply_to_other_wos: re-points every other WO\'s matching mark in the same MO too', async () => {
     const mark = makeMark()
-    const latestAsm = { ...mark.bom_assembly, id: 200, dispatch_id: 20, qty: 8 }
+    const latestAsm = { ...mark.bom_assembly, id: 200, dispatch_id: 20, qty: 13 }
     const prisma = makePrisma(mark, latestAsm, { mo_id: 10 })
     const otherMark = { id: 2, work_order_id: 2, bom_assembly_id: 100, qty_planned: 5 }
     prisma.work_order_mark.findMany = jest.fn().mockResolvedValue([otherMark])
@@ -734,7 +745,7 @@ describe('WorkOrdersService.acceptNewVersion (per-mark)', () => {
     const svc = new WorkOrdersService(prisma, autoCreate as any, {} as any)
     jest.spyOn(svc, 'findOne').mockResolvedValue({ id: 1 } as any)
 
-    await svc.acceptNewVersion(1, 'tester', { bom_assembly_id: 100, apply_to_other_wos: true } as any)
+    await svc.acceptNewVersion(1, 'tester', { bom_assembly_id: 100, apply_to_other_wos: true, qty_by_wo: [{ work_order_id: 2, qty: 8 }] } as any)
 
     expect(prisma.work_order_mark.findMany).toHaveBeenCalledWith({
       where: { bom_assembly_id: 100, removed_at: null, work_order_id: { not: 1 }, work_order: { mo_id: 10 } },
@@ -758,13 +769,14 @@ describe('WorkOrdersService.acceptNewVersion (per-mark)', () => {
 
     await svc.acceptNewVersion(1, 'tester', { bom_assembly_id: 100 } as any)
 
-    expect(prisma.work_order_mark.findMany).not.toHaveBeenCalled()
+    expect(prisma.work_order_mark.findMany).not.toHaveBeenCalledWith(expect.objectContaining({ where: expect.objectContaining({ work_order_id: { not: 1 } }) }))
+    expect(prisma.work_order_mark.update).toHaveBeenCalledTimes(1)
   })
 
   it('records the BOM rev move in the accept History (field old → new)', async () => {
     const mark = makeMark()
     ;(mark.bom_assembly as any).rev = 1
-    const prisma = makePrisma(mark, { ...mark.bom_assembly, id: 200, dispatch_id: 20, rev: 2 })
+    const prisma = makePrisma(mark, { ...mark.bom_assembly, id: 200, dispatch_id: 20, rev: 2, qty: 5 })
     const svc = new WorkOrdersService(prisma, makeAutoCreate() as any, {} as any)
     jest.spyOn(svc, 'findOne').mockResolvedValue({ id: 1 } as any)
     await svc.acceptNewVersion(1, 'tester', { bom_assembly_id: 100 } as any)
@@ -778,6 +790,141 @@ describe('WorkOrdersService.acceptNewVersion (per-mark)', () => {
     const prisma = makePrisma(mark, { ...mark.bom_assembly, id: 200, dispatch_id: 20, qty: 1, rev: 1, rev_source: 'MANUAL' })
     const svc = new WorkOrdersService(prisma, makeAutoCreate() as any, {} as any)
     await expect(svc.acceptNewVersion(1, 'tester', { bom_assembly_id: 100 } as any)).rejects.toBeInstanceOf(ConflictException)
+  })
+})
+
+// ═══════════════════════════════════════════════════════════════════════════
+// MO follows the BOM (Task 6, decision 14): accept keeps each WO's qty and
+// can target the BOM successor row the MO page offers.
+// ═══════════════════════════════════════════════════════════════════════════
+describe('WorkOrdersService.acceptNewVersion — target successor + qty per WO (decision 14)', () => {
+  const SUCCESSOR = { id: 200, assembly_mark: 'WH-CO-001', slot: null, dispatch_id: 20, source: 'BOM_UPLOAD', qty: 8 }
+  function setup(opts: { qtyPlanned?: number; bomQty?: number; others?: any[]; successor?: any } = {}) {
+    const mark = makeMark({ qty_planned: opts.qtyPlanned ?? 6 })
+    const latestAsm = { ...mark.bom_assembly, id: 200, dispatch_id: 20, qty: opts.bomQty ?? 8 }
+    const prisma: any = {
+      work_order: { findUnique: jest.fn().mockResolvedValue({ id: 1, mo_id: 10, source_routing_op_id: 7 }) },
+      work_order_mark: { findFirst: jest.fn().mockResolvedValue(mark), update: jest.fn(), findMany: jest.fn().mockResolvedValue(opts.others ?? []) },
+      bom_dispatch: { findUnique: jest.fn().mockResolvedValue(makeDispatch(10, new Date('2026-01-01'))) },
+      bom_assembly: { findFirst: jest.fn().mockResolvedValue(latestAsm) },
+      bom_assembly_part: { findMany: jest.fn().mockResolvedValue([]) },
+      work_order_part: { findMany: jest.fn().mockResolvedValue([]), update: jest.fn(), deleteMany: jest.fn() },
+      bom_mark_rename: { findMany: jest.fn().mockResolvedValue([]), updateMany: jest.fn() },
+      work_order_event: { create: jest.fn() },
+      $transaction: jest.fn().mockImplementation(async (cb: any) => cb(prisma)),
+    }
+    const lineage = { successorOf: jest.fn().mockResolvedValue(opts.successor ?? { kind: 'replaced', row: { ...SUCCESSOR, qty: opts.bomQty ?? 8 }, renameIds: [] }) }
+    const svc = new WorkOrdersService(prisma, makeAutoCreate() as any, {} as any, undefined, lineage as any)
+    jest.spyOn(svc, 'findOne').mockResolvedValue({ id: 1 } as any)
+    return { prisma, lineage, svc }
+  }
+  const other = { id: 2, work_order_id: 2, bom_assembly_id: 100, qty_planned: 4 }
+
+  it('accept with target keeps qty_planned 6', async () => {
+    const { prisma, lineage, svc } = setup({ qtyPlanned: 6, bomQty: 10 })
+    await svc.acceptNewVersion(1, 'tester', { bom_assembly_id: 100, target_assembly_id: 200 } as any)
+    expect(lineage.successorOf).toHaveBeenCalledWith(prisma, 100)
+    expect(prisma.work_order_mark.update).toHaveBeenCalledWith({
+      where: { id: 1 },
+      data: { bom_assembly_id: 200, bom_dispatch_id_snapshot: 20, qty_planned: 6, qty_qc_passed: undefined, qty_rework: undefined, qty_renew: undefined },
+    })
+  })
+
+  it('6+4 of 10 → BOM 8, apply_to_other_wos without qty_by_wo → 400', async () => {
+    const { prisma, svc } = setup({ qtyPlanned: 6, bomQty: 8, others: [other] })
+    await expect(svc.acceptNewVersion(1, 'tester', { bom_assembly_id: 100, target_assembly_id: 200, apply_to_other_wos: true } as any))
+      .rejects.toThrow(new BadRequestException('จำนวนรวมเกิน BOM ใหม่ (8) — ระบุจำนวนแต่ละ WO'))
+    expect(prisma.work_order_mark.findMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: { removed_at: null, bom_assembly_id: { in: [100, 200] }, work_order: { mo_id: 10, source_routing_op_id: 7, status: { not: 'CANCELLED' } } },
+    }))
+    expect(prisma.work_order_mark.update).not.toHaveBeenCalled()
+  })
+
+  it('same with qty_by_wo 5+3 → ok', async () => {
+    const { prisma, svc } = setup({ qtyPlanned: 6, bomQty: 8, others: [other] })
+    await svc.acceptNewVersion(1, 'tester', {
+      bom_assembly_id: 100, target_assembly_id: 200, apply_to_other_wos: true,
+      qty_by_wo: [{ work_order_id: 1, qty: 5 }, { work_order_id: 2, qty: 3 }],
+    } as any)
+    expect(prisma.work_order_mark.update.mock.calls[0][0]).toMatchObject({ where: { id: 1 }, data: { bom_assembly_id: 200, qty_planned: 5 } })
+    expect(prisma.work_order_mark.update).toHaveBeenCalledWith({ where: { id: 2 }, data: { bom_assembly_id: 200, bom_dispatch_id_snapshot: 20, qty_planned: 3 } })
+  })
+
+  it('qty_by_wo 6+4 → 400', async () => {
+    const { prisma, svc } = setup({ qtyPlanned: 6, bomQty: 8, others: [other] })
+    await expect(svc.acceptNewVersion(1, 'tester', {
+      bom_assembly_id: 100, target_assembly_id: 200, apply_to_other_wos: true,
+      qty_by_wo: [{ work_order_id: 1, qty: 6 }, { work_order_id: 2, qty: 4 }],
+    } as any)).rejects.toThrow(new BadRequestException('จำนวนรวมเกิน BOM ใหม่ (8) — ระบุจำนวนแต่ละ WO'))
+    expect(prisma.work_order_mark.update).not.toHaveBeenCalled()
+  })
+
+  it('target not the successor → 409', async () => {
+    for (const successor of [
+      { kind: 'replaced', row: { ...SUCCESSOR, id: 300 }, renameIds: [] },
+      { kind: 'current' },
+      { kind: 'gone' },
+    ]) {
+      const { prisma, svc } = setup({ successor })
+      await expect(svc.acceptNewVersion(1, 'tester', { bom_assembly_id: 100, target_assembly_id: 200 } as any))
+        .rejects.toThrow(new ConflictException('BOM เปลี่ยนอีกแล้ว — เปิด BOM update ใหม่'))
+      expect(prisma.work_order_mark.update).not.toHaveBeenCalled()
+    }
+  })
+
+  it('with target: a renamed successor records the rename and stamps its pair as used (explicit accept)', async () => {
+    const { prisma, svc } = setup({ qtyPlanned: 6, bomQty: 8,
+      successor: { kind: 'replaced', row: { ...SUCCESSOR, assembly_mark: 'WH-CO-009' }, renamedFrom: 'WH-CO-001', renameIds: [41] } })
+    await svc.acceptNewVersion(1, 'tester', { bom_assembly_id: 100, target_assembly_id: 200 } as any)
+    expect(prisma.work_order_event.create.mock.calls[0][0].data.changes).toContainEqual({ field: 'assembly_mark', old: 'WH-CO-001', new: 'WH-CO-009' })
+    expect(prisma.bom_mark_rename.updateMany).toHaveBeenCalledWith(expect.objectContaining({ where: expect.objectContaining({ id: { in: [41] } }) }))
+  })
+
+  it('qty_by_wo naming a WO outside this accept → 400', async () => {
+    const { prisma, svc } = setup({ qtyPlanned: 6, bomQty: 8 })
+    await expect(svc.acceptNewVersion(1, 'tester', {
+      bom_assembly_id: 100, target_assembly_id: 200, qty_by_wo: [{ work_order_id: 99, qty: 1 }],
+    } as any)).rejects.toThrow(BadRequestException)
+    expect(prisma.work_order_mark.update).not.toHaveBeenCalled()
+  })
+})
+
+describe('WorkOrdersService.compareAssemblyToLatest — BOM-page pre-shop rows (Task 6)', () => {
+  function setup(dispatch: { source: string; revision: number }) {
+    const mark = makeMark()
+    ;(mark.bom_assembly as any).rev = 1
+    const rev2 = { ...mark.bom_assembly, id: 200, dispatch_id: 20, rev: 2 }
+    const prisma: any = {
+      work_order: { findUnique: jest.fn().mockResolvedValue({ id: 1, marks: [mark] }) },
+      bom_dispatch: { findUnique: jest.fn().mockImplementation(({ where }: any) => where.id === 10 && dispatch ? Promise.resolve({ ...makeDispatch(10, new Date('2026-01-01')), ...dispatch }) : Promise.resolve(null)) },
+      bom_assembly: { findFirst: jest.fn().mockResolvedValue(rev2), findMany: jest.fn().mockResolvedValue([]) },
+      bom_mark_rename: { findMany: jest.fn().mockResolvedValue([]) },
+    }
+    const lineage = { successorOf: jest.fn().mockResolvedValue({ kind: 'replaced', row: { id: 200, assembly_mark: 'WH-CO-001', slot: null, dispatch_id: 20, source: 'PRE_SHOP', qty: 2 }, renameIds: [] }) }
+    const svc = new WorkOrdersService(prisma, makeAutoCreate() as any, {} as any, undefined, lineage as any)
+    return { prisma, lineage, svc }
+  }
+
+  it('mark on pre-shop rev1 row, rev2 exists → markVersionStatus outdated', async () => {
+    const { lineage, svc } = setup({ source: 'PRE_SHOP', revision: 1 })
+    const [st] = await svc.bomVersionStatus(1)
+    expect(lineage.successorOf).toHaveBeenCalledWith(expect.anything(), 100)
+    expect(st).toMatchObject({ is_outdated: true, latest_assembly_id: 200, latest_dispatch_id: 20 })
+    expect(st.delta_types).toContain('REV_UP')
+  })
+
+  it('rev-0 row → never outdated (unchanged)', async () => {
+    const { lineage, svc } = setup({ source: 'PRE_SHOP', revision: 0 })
+    const [st] = await svc.bomVersionStatus(1)
+    expect(lineage.successorOf).not.toHaveBeenCalled()
+    expect(st).toMatchObject({ is_outdated: false, delta_types: [] })
+  })
+
+  it('pre-shop rev1 row gone from the BOM → REMOVED', async () => {
+    const { lineage, svc } = setup({ source: 'PRE_SHOP', revision: 1 })
+    lineage.successorOf.mockResolvedValue({ kind: 'gone' })
+    const [st] = await svc.bomVersionStatus(1)
+    expect(st.delta_types).toEqual(['REMOVED'])
   })
 })
 
@@ -2331,7 +2478,8 @@ describe('WorkOrdersService — mark renamed in the BOM (2026-10-21)', () => {
   const PART_RENAME = { id: 8, kind: 'PART', from_mark: 'C-x', to_mark: '3C-x', dispatch_id: 20 }
 
   function makeAcceptPrisma(mark: ReturnType<typeof makeMark>, woParts: any[]) {
-    const renamed = { ...mark.bom_assembly, id: 200, dispatch_id: 20, assembly_mark: '3WH-CO-001' }
+    // qty 20: room for every WO's kept qty under decision 14's Σ check (Task 6)
+    const renamed = { ...mark.bom_assembly, id: 200, dispatch_id: 20, assembly_mark: '3WH-CO-001', qty: 20 }
     const prisma: any = {
       work_order: { findUnique: jest.fn().mockResolvedValue({ id: 1, mo_id: 10 }) },
       work_order_mark: { findFirst: jest.fn().mockResolvedValue(mark), update: jest.fn(), findMany: jest.fn().mockResolvedValue([{ bom_assembly_id: 200, qty_planned: 5 }]) },
@@ -2432,7 +2580,7 @@ describe('WorkOrdersService — mark renamed in the BOM (2026-10-21)', () => {
     const mark = makeMark()
     const woParts: any[] = [{ id: 501, work_order_id: 1, bom_assembly_part_id: 11, updated_by: 'tao', qty: 4, weight_kg: 10 }]
     const prisma = makeAcceptPrisma(mark, woParts)
-    prisma.bom_assembly.findFirst = jest.fn(({ where }: any) => Promise.resolve(where.assembly_mark === 'WH-CO-001' || where.id === 200 ? { ...mark.bom_assembly, id: 200, dispatch_id: 20 } : null))
+    prisma.bom_assembly.findFirst = jest.fn(({ where }: any) => Promise.resolve(where.assembly_mark === 'WH-CO-001' || where.id === 200 ? { ...mark.bom_assembly, id: 200, dispatch_id: 20, qty: 20 } : null))
     prisma.bom_assembly_part.findMany = jest.fn(({ where }: any) => Promise.resolve(where.assembly_id === 100
       ? [{ id: 11, qty: 2, part: { part_mark: 'C-f1', weight_kg: 2.5 } }]
       : [{ id: 21, qty: 2, part: { part_mark: 'C-f1', weight_kg: 2.5 } }]))
@@ -2520,7 +2668,8 @@ describe('WorkOrdersService — mark renamed in the BOM, fix round 1', () => {
   const PART_RENAME = { id: 8, kind: 'PART', from_mark: 'C-x', to_mark: '3C-x', dispatch_id: 20 }
 
   function makeAcceptPrisma(mark: ReturnType<typeof makeMark>, woParts: any[]) {
-    const renamed = { ...mark.bom_assembly, id: 200, dispatch_id: 20, assembly_mark: '3WH-CO-001' }
+    // qty 20: room for every WO's kept qty under decision 14's Σ check (Task 6)
+    const renamed = { ...mark.bom_assembly, id: 200, dispatch_id: 20, assembly_mark: '3WH-CO-001', qty: 20 }
     const prisma: any = {
       work_order: { findUnique: jest.fn().mockResolvedValue({ id: 1, mo_id: 10 }) },
       work_order_mark: { findFirst: jest.fn().mockResolvedValue(mark), update: jest.fn(), findMany: jest.fn().mockResolvedValue([{ bom_assembly_id: 200, qty_planned: 5 }]) },
@@ -2568,7 +2717,7 @@ describe('WorkOrdersService — mark renamed in the BOM, fix round 1', () => {
     const mark = makeMark()
     const woParts = [{ id: 501, work_order_id: 1, bom_assembly_part_id: 12, updated_by: 'tao', qty: 1, weight_kg: 1 }]
     const prisma = makeAcceptPrisma(mark, woParts)
-    prisma.bom_assembly.findFirst = jest.fn(({ where }: any) => Promise.resolve(where.assembly_mark === 'WH-CO-001' || where.id === 200 ? { ...mark.bom_assembly, id: 200, dispatch_id: 20 } : null))
+    prisma.bom_assembly.findFirst = jest.fn(({ where }: any) => Promise.resolve(where.assembly_mark === 'WH-CO-001' || where.id === 200 ? { ...mark.bom_assembly, id: 200, dispatch_id: 20, qty: 20 } : null))
     prisma.bom_assembly_part.findMany = jest.fn(({ where }: any) => Promise.resolve(where.assembly_id === 100
       ? [{ id: 12, qty: 1, part: { part_mark: 'C-x', weight_kg: 1 } }]
       : [{ id: 22, qty: 1, part: { part_mark: '3C-x', weight_kg: 1 } }]))
@@ -2589,7 +2738,7 @@ describe('WorkOrdersService — mark renamed in the BOM, fix round 1', () => {
     const mark = makeMark()
     const woParts = [{ id: 503, work_order_id: 1, bom_assembly_part_id: 13, updated_by: null, qty: 2, weight_kg: 5 }]
     const prisma = makeAcceptPrisma(mark, woParts)
-    prisma.bom_assembly.findFirst = jest.fn(({ where }: any) => Promise.resolve(where.assembly_mark === 'WH-CO-001' || where.id === 200 ? { ...mark.bom_assembly, id: 200, dispatch_id: 20 } : null))
+    prisma.bom_assembly.findFirst = jest.fn(({ where }: any) => Promise.resolve(where.assembly_mark === 'WH-CO-001' || where.id === 200 ? { ...mark.bom_assembly, id: 200, dispatch_id: 20, qty: 20 } : null))
     prisma.bom_assembly_part.findMany = jest.fn(({ where }: any) => Promise.resolve(where.assembly_id === 100
       ? [{ id: 13, qty: 1, part: { part_mark: 'C-gone', weight_kg: 1 } }]
       : [{ id: 21, qty: 2, part: { part_mark: 'C-f1', weight_kg: 2.5 } }]))
