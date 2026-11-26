@@ -14,7 +14,7 @@ import { ManufacturingOrderService, ZONE_MO_LOCK } from './manufacturing-orders.
 // factory decides on those (Task 5). Never writes bom_assembly / bom_part.
 
 type Tx = Prisma.TransactionClient
-type LineRow = { id: number; bom_assembly_id: number; qty: Prisma.Decimal | number; line_seq: number; removed_at: Date | null; bom_assembly: { assembly_mark: string; qty: Prisma.Decimal | number | null } }
+type LineRow = { id: number; bom_assembly_id: number; qty: Prisma.Decimal | number; line_seq: number; removed_at: Date | null; bom_assembly: { assembly_mark: string; qty: Prisma.Decimal | number | null; slot?: string | null } }
 
 const num = (v: unknown) => (v == null ? 0 : Number(v))
 
@@ -60,7 +60,7 @@ export class MoBomSyncService {
 
     const lines: LineRow[] = await tx.mo_assembly_line.findMany({
       where: { mo_id: moId },
-      select: { id: true, bom_assembly_id: true, qty: true, line_seq: true, removed_at: true, bom_assembly: { select: { assembly_mark: true, qty: true } } },
+      select: { id: true, bom_assembly_id: true, qty: true, line_seq: true, removed_at: true, bom_assembly: { select: { assembly_mark: true, qty: true, slot: true } } },
       orderBy: { line_seq: 'asc' },
     })
     let labelCache: { kind: 'Pre-shop' | 'Full shop'; label: string } | null = null
@@ -71,6 +71,7 @@ export class MoBomSyncService {
     const touched: number[] = [] // assembly ids whose open WOs may need a top-up
     const live = new Map(lines.filter(l => !l.removed_at).map(l => [l.bom_assembly_id, l])) // assembly id → non-removed line
     const deleted = new Set<number>()
+    const goneSlots = new Set<string | null>() // slots where this sync dropped a mark (ruling 20)
     const succMemo = new Map<number, Promise<Successor>>() // the BOM doesn't change during the sync
     const successorOf = (id: number) => {
       if (!succMemo.has(id)) succMemo.set(id, this.lineage.successorOf(tx, id))
@@ -123,6 +124,7 @@ export class MoBomSyncService {
         const { label: l } = await label()
         await tx.mo_assembly_line.update({ where: { id: line.id }, data: { removed_at: new Date(), removed_reason: `ลบใน BOM ${l}` } })
         live.delete(line.bom_assembly_id)
+        goneSlots.add(line.bom_assembly.slot ?? null)
         items.push(`ลบ ${line.bom_assembly.assembly_mark}`)
         wrote = true
       }
@@ -148,7 +150,7 @@ export class MoBomSyncService {
         if (s.kind === 'replaced') covered.add(s.row.id)
       }
     }
-    const added: string[] = []
+    const added: { mark: string; slot: string | null }[] = []
     let seq = Math.max(-1, ...lines.map(l => l.line_seq))
     for (const r of bom.rows) {
       if (mo.follows_bom ? covered.has(r.id) : onAnyLine().has(r.id)) continue
@@ -156,7 +158,7 @@ export class MoBomSyncService {
       await tx.mo_assembly_line.create({ data: { mo_id: moId, bom_assembly_id: r.id, qty: new Prisma.Decimal(r.qty), line_seq: ++seq } })
       live.set(r.id, { id: -1, bom_assembly_id: r.id, qty: r.qty, line_seq: seq, removed_at: null, bom_assembly: { assembly_mark: r.assembly_mark, qty: r.qty } })
       items.push(...(await this.newMarkLines(tx, r.id, r.qty)))
-      added.push(r.assembly_mark)
+      added.push({ mark: r.assembly_mark, slot: r.slot })
       touched.push(r.id)
       wrote = true
     }
@@ -176,12 +178,16 @@ export class MoBomSyncService {
     if (lineChanged || typeFlipped) await this.mo.bumpRevision(tx, mo, items)
     if (lineChanged) await this.mo.syncWos(tx, moId, touched, actor)
 
-    // 7. DONE MO got new marks → back to IN_PROGRESS (decision 17, automatic by design)
+    // 7. DONE MO got new marks → back to IN_PROGRESS (decision 17, automatic by
+    //    design) — only for marks added in a slot where this sync dropped none
+    //    (ruling 20: an unpaired rename looks like add + gone); otherwise the MO
+    //    stays DONE and the adds show in History and the BOM update badge
     let status: MoStatus = mo.status
-    if (status === 'DONE' && added.length) {
+    const reopenBy = added.filter(a => !goneSlots.has(a.slot)).map(a => a.mark)
+    if (status === 'DONE' && reopenBy.length) {
       const { label: l } = await label()
       await tx.manufacturing_order.update({ where: { id: moId }, data: { status: 'IN_PROGRESS' } })
-      await tx.mo_status_history.create({ data: { mo_id: moId, from_status: 'DONE', to_status: 'IN_PROGRESS', changed_by: actor, reason: `BOM ${l} เพิ่ม mark: ${added.join(', ')}` } })
+      await tx.mo_status_history.create({ data: { mo_id: moId, from_status: 'DONE', to_status: 'IN_PROGRESS', changed_by: actor, reason: `BOM ${l} เพิ่ม mark: ${reopenBy.join(', ')}` } })
       status = 'IN_PROGRESS'
     }
 

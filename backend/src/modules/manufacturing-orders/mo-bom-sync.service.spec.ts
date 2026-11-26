@@ -8,7 +8,7 @@ import type { AssemblyDiff } from '../mark-rename/assembly-diff'
 
 const SCOPE = { projectId: 1, zoneId: 2, subZoneId: null }
 
-type Line = { id: number; bom_assembly_id: number; qty: number; line_seq: number; removed_at: Date | null; mark: string; rowQty: number }
+type Line = { id: number; bom_assembly_id: number; qty: number; line_seq: number; removed_at: Date | null; mark: string; rowQty: number; slot?: CurrentRow['slot'] }
 type Asm = { id: number; mark: string; qty: number; dispatch_id: number; length_mm?: number; parts?: { part_mark: string; profile: string; grade: string; length_mm: number; qty: number; weight_kg: number }[] }
 type Dispatch = { id: number; source: 'PRE_SHOP' | 'BOM_UPLOAD'; revision: number }
 
@@ -43,7 +43,7 @@ function setup(opts: {
     mo_assembly_line: {
       findMany: jest.fn().mockResolvedValue(lines.map(l => ({
         id: l.id, bom_assembly_id: l.bom_assembly_id, qty: l.qty, line_seq: l.line_seq, removed_at: l.removed_at,
-        bom_assembly: { assembly_mark: l.mark, qty: l.rowQty },
+        bom_assembly: { assembly_mark: l.mark, qty: l.rowQty, slot: l.slot ?? null },
       }))),
       update: jest.fn().mockResolvedValue({}),
       delete: jest.fn().mockResolvedValue({}),
@@ -401,5 +401,39 @@ describe('MoBomSyncService.syncZone', () => {
     const fresh = setup({ mo: LEGACY, lines: [line], successors: { 10: { kind: 'gone' } }, supersededAt: { 10: AFTER } })
     await fresh.svc.syncZone(SCOPE, 'eng1')
     expect(fresh.tx.mo_assembly_line.update.mock.calls[0][0].data.removed_at).toBeInstanceOf(Date)
+  })
+
+  // ── ruling 20 (I7): auto-reopen only for a pure add in a slot ──────────────
+  it('DONE Full shop MO: RF10 gone + RF18 added in the same slot → stays DONE, the add is still in History', async () => {
+    const { svc, tx, reasons } = setup({
+      mo: { id: 7, status: 'DONE', shop_type: 'FULL_SHOP', has_preshop_op: false, revision: 3 },
+      lines: [{ id: 1, bom_assembly_id: 10, qty: 1, line_seq: 0, removed_at: null, mark: 'RF10', rowQty: 1 }],
+      current: [row(18, 'RF18', 31, 1, 'BOM_UPLOAD')],
+      allFullShop: true,
+      successors: { 10: { kind: 'gone' } },
+      newInVersion: { 18: true },
+      asms: [{ id: 18, mark: 'RF18', qty: 1, dispatch_id: 31 }],
+      dispatches: [{ id: 30, source: 'BOM_UPLOAD', revision: 0 }, { id: 31, source: 'BOM_UPLOAD', revision: 0 }],
+    })
+    await svc.syncZone(SCOPE, 'eng1')
+    expect(tx.manufacturing_order.update).not.toHaveBeenCalledWith(expect.objectContaining({ data: { status: 'IN_PROGRESS' } }))
+    expect(tx.mo_status_history.create.mock.calls.map(c => c[0].data)).toEqual([expect.objectContaining({ from_status: 'DONE', to_status: 'DONE' })])
+    expect(reasons()[0]).toContain('เพิ่ม RF18')
+    expect(reasons()[0]).toContain('ลบ RF10')
+  })
+
+  it('DONE Separate MO: a gone mark in MAIN does not stop an ACC add from reopening', async () => {
+    const { svc, tx } = setup({
+      mo: { id: 7, status: 'DONE', shop_type: 'FULL_SHOP', has_preshop_op: false, revision: 3 },
+      lines: [{ id: 1, bom_assembly_id: 10, qty: 1, line_seq: 0, removed_at: null, mark: 'M1', rowQty: 1, slot: 'MAIN' }],
+      current: [row(18, 'A9', 31, 1, 'BOM_UPLOAD', 'ACC')],
+      allFullShop: true,
+      successors: { 10: { kind: 'gone' } },
+      newInVersion: { 18: true },
+      asms: [{ id: 18, mark: 'A9', qty: 1, dispatch_id: 31 }],
+      dispatches: [{ id: 30, source: 'BOM_UPLOAD', revision: 0 }, { id: 31, source: 'BOM_UPLOAD', revision: 0 }],
+    })
+    await svc.syncZone(SCOPE, 'eng1')
+    expect(tx.manufacturing_order.update).toHaveBeenCalledWith({ where: { id: 7 }, data: { status: 'IN_PROGRESS' } })
   })
 })
