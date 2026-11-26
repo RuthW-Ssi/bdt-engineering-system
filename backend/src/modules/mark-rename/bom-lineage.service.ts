@@ -1,0 +1,130 @@
+import { Injectable } from '@nestjs/common'
+import type { Prisma } from '@prisma/client'
+import { diffAssemblies, loadAsmSnapshot, type AssemblyDiff } from './assembly-diff'
+import { partRenameChain, renameChain, type RenameRow } from './mark-alias'
+
+// MO follows the BOM (2026-11-26, wiki features/mo-bom-sync-plan.md): which
+// rows are the zone's BOM now, and which row replaced a superseded one.
+// Leaf: Prisma only. Every method takes the client so it runs inside the
+// caller's transaction (the sync runs right after a BOM save).
+
+export type Scope = { projectId: number; zoneId: number; subZoneId: number | null }
+export type Slot = 'MAIN' | 'ACC' | null
+export type CurrentRow = { id: number; assembly_mark: string; slot: Slot; dispatch_id: number; source: 'PRE_SHOP' | 'BOM_UPLOAD'; qty: number }
+export type Successor =
+  | { kind: 'mo_owned' } // row is PRE_SHOP revision 0 (MO page)
+  | { kind: 'current' } // row still ACTIVE
+  | { kind: 'replaced'; row: CurrentRow; renamedFrom?: string; renameIds: number[] }
+  | { kind: 'gone' } // INACTIVE, no same-mark/renamed current row
+
+type Db = Pick<Prisma.TransactionClient, 'bom_assembly' | 'bom_dispatch' | 'bom_mark_rename'>
+type DispatchKind = { source: string; revision: number }
+
+/** A BOM version: a Full shop, or a BOM-page pre-shop (rev ≥ 1). MO pre-shop (rev 0) never is. */
+export const isBomVersion = (d: DispatchKind) => d.source === 'BOM_UPLOAD' || (d.source === 'PRE_SHOP' && d.revision >= 1)
+const slotOf = (s: string | null): Slot => (s === 'MAIN' || s === 'ACC' ? s : null)
+
+@Injectable()
+export class BomLineageService {
+  /** ACTIVE rows of the scope's BOM versions (status ≠ error). allFullShop: no
+   *  pre-shop row left — a Separate zone with ACC still pre-shop is not (decision 11). */
+  async currentZoneBom(db: Db, scope: Scope): Promise<{ rows: CurrentRow[]; allFullShop: boolean; empty: boolean }> {
+    const found = await db.bom_assembly.findMany({
+      where: { status: 'ACTIVE', dispatch: { project_id: scope.projectId, zone_id: scope.zoneId, sub_zone_id: scope.subZoneId, status: { not: 'error' } } },
+      select: { id: true, assembly_mark: true, slot: true, dispatch_id: true, qty: true, dispatch: { select: { source: true, revision: true } } },
+      orderBy: { id: 'asc' },
+    })
+    const rows: CurrentRow[] = found.filter(r => isBomVersion(r.dispatch)).map(r => ({
+      id: r.id, assembly_mark: r.assembly_mark, slot: slotOf(r.slot), dispatch_id: r.dispatch_id,
+      source: r.dispatch.source as CurrentRow['source'], qty: r.qty == null ? 0 : Number(r.qty),
+    }))
+    return { rows, allFullShop: rows.length > 0 && rows.every(r => r.source !== 'PRE_SHOP'), empty: rows.length === 0 }
+  }
+
+  /** The current row that took over a row. A confirmed rename chain is followed
+   *  first (furthest current hop wins, like partRenameChain in WO accept); the
+   *  own name is used only when the mark was never renamed away — so a later,
+   *  unrelated piece reusing the freed name is never taken for it. */
+  async successorOf(db: Db, assemblyId: number): Promise<Successor> {
+    const row = await db.bom_assembly.findUnique({
+      where: { id: assemblyId },
+      select: { id: true, assembly_mark: true, slot: true, status: true, dispatch_id: true,
+        dispatch: { select: { source: true, revision: true, project_id: true, zone_id: true, sub_zone_id: true } } },
+    })
+    if (!row) return { kind: 'gone' }
+    if (row.dispatch.source === 'PRE_SHOP' && row.dispatch.revision === 0) return { kind: 'mo_owned' }
+    if (row.status === 'ACTIVE') return { kind: 'current' }
+
+    const d = row.dispatch
+    const scope = { projectId: d.project_id, zoneId: d.zone_id, subZoneId: d.sub_zone_id }
+    const slot = slotOf(row.slot)
+    const current = (await this.currentZoneBom(db, scope)).rows.filter(r => r.slot === slot)
+    const byMark = new Map(current.map(r => [r.assembly_mark, r]))
+
+    const renames = await this.renames(db, scope, 'ASSEMBLY')
+    const chain = renameChain(renames, 'ASSEMBLY', row.assembly_mark, row.dispatch_id)
+    if (chain.length > 1) {
+      for (let i = chain.length - 1; i > 0; i--) {
+        const hit = byMark.get(chain[i].mark)
+        if (hit) return { kind: 'replaced', row: hit, renamedFrom: row.assembly_mark, renameIds: chain[i].renameIds }
+      }
+      return { kind: 'gone' }
+    }
+    const same = byMark.get(row.assembly_mark)
+    return same ? { kind: 'replaced', row: same, renameIds: [] } : { kind: 'gone' }
+  }
+
+  /** Ruling 1: is a current row's mark new in its version? null = no earlier
+   *  BOM version holds rows of its slot; else true when the mark (or the name
+   *  it was renamed from in this version) is absent from the version just before. */
+  async isNewInVersion(db: Db, row: CurrentRow): Promise<boolean | null> {
+    const own = await db.bom_dispatch.findUnique({ where: { id: row.dispatch_id }, select: { project_id: true, zone_id: true, sub_zone_id: true } })
+    if (!own) return null
+    const earlier = await db.bom_dispatch.findMany({
+      where: { project_id: own.project_id, zone_id: own.zone_id, sub_zone_id: own.sub_zone_id, status: { not: 'error' }, id: { lt: row.dispatch_id },
+        assemblies: { some: { slot: row.slot } } },
+      select: { id: true, source: true, revision: true },
+      orderBy: { id: 'desc' },
+    })
+    const prev = earlier.find(isBomVersion)
+    if (!prev) return null
+    const into = await db.bom_mark_rename.findMany({
+      where: { dispatch_id: row.dispatch_id, kind: 'ASSEMBLY', to_mark: row.assembly_mark },
+      select: { from_mark: true },
+    })
+    const names = [row.assembly_mark, ...into.map(r => r.from_mark)]
+    const hits = await db.bom_assembly.findMany({
+      where: { dispatch_id: prev.id, slot: row.slot, assembly_mark: { in: names } },
+      select: { id: true },
+    })
+    return hits.length === 0
+  }
+
+  /** Old row vs new row, with confirmed part renames between their versions
+   *  (furthest hop present in the new row, as in WO accept). */
+  async diffRows(db: Db, oldAssemblyId: number, newAssemblyId: number): Promise<AssemblyDiff> {
+    const oldRow = await loadAsmSnapshot(db, oldAssemblyId)
+    const newRow = await loadAsmSnapshot(db, newAssemblyId)
+    const own = await db.bom_dispatch.findUnique({ where: { id: oldRow.dispatch_id }, select: { project_id: true, zone_id: true, sub_zone_id: true } })
+    const renames = own
+      ? (await this.renames(db, { projectId: own.project_id, zoneId: own.zone_id, subZoneId: own.sub_zone_id }, 'PART')).filter(r => r.dispatch_id <= newRow.dispatch_id)
+      : []
+    const newMarks = new Set(newRow.parts.map(p => p.part_mark))
+    const map = new Map<string, string>()
+    for (const p of oldRow.parts) {
+      const chain = partRenameChain(renames, p.part_mark, oldRow.dispatch_id)
+      for (let i = chain.length - 1; i > 0; i--) if (newMarks.has(chain[i].mark)) { map.set(p.part_mark, chain[i].mark); break }
+    }
+    return diffAssemblies(oldRow, newRow, map)
+  }
+
+  /** Confirmed pairs of the scope recorded on BOM versions (MO pre-shop pairings left out). */
+  private async renames(db: Db, scope: Scope, kind: 'ASSEMBLY' | 'PART'): Promise<RenameRow[]> {
+    const rows = await db.bom_mark_rename.findMany({
+      where: { project_id: scope.projectId, zone_id: scope.zoneId, sub_zone_id: scope.subZoneId, kind },
+      select: { id: true, kind: true, from_mark: true, to_mark: true, dispatch_id: true, dispatch: { select: { source: true, revision: true } } },
+      orderBy: [{ dispatch_id: 'asc' }, { id: 'asc' }],
+    })
+    return rows.filter(r => isBomVersion(r.dispatch)).map(({ dispatch: _d, ...r }) => r)
+  }
+}
