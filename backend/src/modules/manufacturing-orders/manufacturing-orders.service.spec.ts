@@ -1815,3 +1815,31 @@ describe('ManufacturingOrderService — removed lines', () => {
     expect(prisma.manufacturing_order.findUnique.mock.calls.at(-1)[0].include.assembly_lines.where).toEqual({ removed_at: null })
   })
 })
+
+// Final review T3: the sync's identical switch never moves marks of DONE /
+// CANCELLED WOs (no EDIT event on a closed WO); linkBom keeps moving all.
+describe('ManufacturingOrderService.switchToBomVersion — openWosOnly', () => {
+  function make() {
+    const tx: any = {
+      bom_assembly_part: { findMany: jest.fn().mockResolvedValue([]) },
+      work_order_mark: { findMany: jest.fn().mockResolvedValue([]), updateMany: jest.fn() },
+      work_order_part: { findMany: jest.fn().mockResolvedValue([]) },
+      mo_assembly_line: { update: jest.fn() },
+    }
+    const svc = new ManufacturingOrderService({} as any, {} as any, {} as any, {} as any, {} as any, {} as any)
+    return { svc, tx }
+  }
+  const line = { id: 1, qty: 2, bom_assembly_id: 10, bom_assembly: { assembly_mark: 'RF10' } }
+
+  it('openWosOnly → only marks of open WOs are moved', async () => {
+    const { svc, tx } = make()
+    await svc.switchToBomVersion(tx, 7, line, { qty: 2, parts: [] }, { assembly_id: 11, parts: [] }, 2, 20, 'eng', undefined, undefined, undefined, undefined, { openWosOnly: true })
+    expect(tx.work_order_mark.findMany.mock.calls[0][0].where).toEqual({ bom_assembly_id: 10, removed_at: null, work_order: { mo_id: 7, status: { notIn: ['DONE', 'CANCELLED'] } } })
+  })
+
+  it('default (linkBom) → every WO of the MO, as before', async () => {
+    const { svc, tx } = make()
+    await svc.switchToBomVersion(tx, 7, line, { qty: 2, parts: [] }, { assembly_id: 11, parts: [] }, 2, 20, 'eng')
+    expect(tx.work_order_mark.findMany.mock.calls[0][0].where).toEqual({ bom_assembly_id: 10, removed_at: null, work_order: { mo_id: 7 } })
+  })
+})

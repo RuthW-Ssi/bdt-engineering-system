@@ -729,6 +729,7 @@ export class ManufacturingOrderService {
     partMap?: { from: string; to: string | null }[], // old part mark → new (renamed parts, 2026-10-09); default: same name
     partAlias?: (m: string) => { mark: string; renameIds: number[] }[], // the full forward PART rename chain, nearest hop first (2026-10-21, fix round 2: furthest-present-wins)
     used?: number[], // bom_mark_rename ids used by this switch (2026-10-21) — caller marks them used_at
+    opts?: { openWosOnly?: boolean }, // the BOM sync (final review T3): marks of DONE / CANCELLED WOs stay where they are
   ): Promise<string[]> {
     const oldMark = line.bom_assembly.assembly_mark
     const mark = now.assembly_mark ?? oldMark
@@ -749,7 +750,10 @@ export class ManufacturingOrderService {
     }
     const target = (m: string) => partTarget(m).mark
 
-    const woMarks = await tx.work_order_mark.findMany({ where: { bom_assembly_id: line.bom_assembly_id, removed_at: null, work_order: { mo_id: moId } }, select: { id: true, work_order_id: true } })
+    const woMarks = await tx.work_order_mark.findMany({
+      where: { bom_assembly_id: line.bom_assembly_id, removed_at: null, work_order: { mo_id: moId, ...(opts?.openWosOnly ? { status: { notIn: ['DONE', 'CANCELLED'] } } : {}) } },
+      select: { id: true, work_order_id: true },
+    })
     const woIds = [...new Set(woMarks.map(w => w.work_order_id))]
     const woParts = woIds.length
       ? await tx.work_order_part.findMany({ where: { work_order_id: { in: woIds }, bom_assembly_part_id: { in: [...oldParts, ...newParts].map(p => p.id) } }, select: { id: true, work_order_id: true, bom_assembly_part_id: true, updated_by: true, work_order: { select: { wo_code: true } } } })
