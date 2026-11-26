@@ -4,7 +4,7 @@
 // backend writes (manufacturing-orders.service.ts: newMarkLog, partText,
 // applyAssemblyState, applyParts); anything unrecognised stays a plain line.
 
-export type HistoryKind = 'status' | 'create' | 'upload' | 'bom' | 'edit' | 'parts' | 'wo' | 'other'
+export type HistoryKind = 'status' | 'create' | 'upload' | 'bom' | 'bomupdate' | 'edit' | 'parts' | 'wo' | 'other'
 
 export interface PartRow { part_mark: string; profile: string; grade: string; length_mm: string; per_set: string; kg: string }
 export interface PartChange { action: 'add' | 'remove' | 'change'; part_mark: string; part?: PartRow; changes: { field: string; from: string; to: string }[]; note?: string }
@@ -28,8 +28,9 @@ const ARROW = /^(.+?) (\S+|—) → (\S+|—)(?: \((มีผลกับ .+)\))
 const NEW_MARK = /^เพิ่ม (\S+) \((ชุด [^)]*)\)$/
 const OLD_NEW_MARK = /^เพิ่ม (\S+) \((\d+(?:\.\d+)?)\)$/ // before 2026-10-08 detail
 const BOM_NEW_MARK = /^เพิ่ม (\S+) \(ชุด ([^)]+)\) จาก BOM$/
-const PART_FIELD: Record<string, string> = { profile: 'Profile', grade: 'Grade', L: 'L', kg: 'kg/ชิ้น', 'ต่อชุด': 'ต่อชุด' }
-const ASM_FIELD = new Set(['ชุด', 'Name', 'L', 'W', 'H', 'kg/ชุด', 'area/ชุด', 'จำนวน', 'ชื่อ mark'])
+export const PART_FIELD: Record<string, string> = { profile: 'Profile', grade: 'Grade', L: 'L', kg: 'kg/ชิ้น', 'ต่อชุด': 'ต่อชุด' }
+// rev: the BOM sync's per-mark rev line ("BUH1 rev 0 → 1", 2026-11-26)
+const ASM_FIELD = new Set(['ชุด', 'Name', 'L', 'W', 'H', 'kg/ชุด', 'area/ชุด', 'จำนวน', 'ชื่อ mark', 'rev'])
 // "<field> <old> → <new>" where a value may hold spaces (a name: "BUILT-UP H")
 const ASM_ARROW = /^(ชื่อ mark|Name|ชุด|จำนวน|L|W|H|kg\/ชุด|area\/ชุด) (.+?) → (.+)$/
 
@@ -40,6 +41,8 @@ function parsePart(text: string): PartRow | null {
 
 function kindOf(from: string, to: string, title: string): HistoryKind {
   if (from !== to) return 'status'
+  // MO follows the BOM (2026-11-26): sync rows and the Acknowledge row
+  if (title.startsWith('อัปเดตตาม BOM') || title.startsWith('รับทราบ BOM update')) return 'bomupdate'
   if (title.startsWith('สร้าง MO')) return 'create'
   if (title.startsWith('เพิ่มข้อมูลจาก')) return 'upload'
   if (title.startsWith('เทียบกับ BOM จริง')) return 'bom'

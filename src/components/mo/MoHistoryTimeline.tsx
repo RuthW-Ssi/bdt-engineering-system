@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react'
-import { AlertTriangle, GitCompare, ChevronDown, ChevronRight, FilePlus2, Flag, Hammer, Layers, Pencil, Search, Sparkles } from 'lucide-react'
+import { AlertTriangle, GitCompare, RefreshCw, ChevronDown, ChevronRight, FilePlus2, Flag, Hammer, Layers, Pencil, Search, Sparkles } from 'lucide-react'
 import type { MoHistoryEntry } from '../../api/mo'
 import { historySearchText, historyView, type HistoryKind, type HistoryView, type MarkGroup, type PartChange } from '../../lib/moHistory'
 
@@ -14,13 +14,14 @@ const KIND: Record<HistoryKind, { label: string; bg: string; fg: string; icon: t
   create: { label: 'สร้าง', bg: '#EAF3DE', fg: '#27500A', icon: Sparkles },
   upload: { label: 'อัปโหลดไฟล์', bg: '#E6F1FB', fg: '#0C447C', icon: FilePlus2 },
   bom: { label: 'เทียบ BOM จริง', bg: '#E6F1FB', fg: '#0C447C', icon: GitCompare },
+  bomupdate: { label: 'BOM update', bg: '#FFF3E0', fg: '#8A4B0D', icon: RefreshCw },
   edit: { label: 'แก้ไข MO', bg: '#FAEEDA', fg: '#854F0B', icon: Pencil },
   parts: { label: 'แก้ part', bg: '#FAEEDA', fg: '#854F0B', icon: Layers },
   wo: { label: 'Work Order', bg: '#F0F0F0', fg: '#3A3A3A', icon: Hammer },
   other: { label: 'อื่น ๆ', bg: '#F0F0F0', fg: '#555', icon: Pencil },
 }
 const FILTERS: { key: 'all' | HistoryKind; label: string }[] = [
-  { key: 'all', label: 'ทั้งหมด' }, { key: 'upload', label: 'อัปโหลดไฟล์' }, { key: 'bom', label: 'เทียบ BOM จริง' }, { key: 'parts', label: 'แก้ part' },
+  { key: 'all', label: 'ทั้งหมด' }, { key: 'upload', label: 'อัปโหลดไฟล์' }, { key: 'bom', label: 'เทียบ BOM จริง' }, { key: 'bomupdate', label: 'BOM update' }, { key: 'parts', label: 'แก้ part' },
   { key: 'edit', label: 'แก้ไข MO' }, { key: 'status', label: 'สถานะ' }, { key: 'wo', label: 'Work Order' },
 ]
 
@@ -28,7 +29,7 @@ function fmtWhen(d: string) {
   return new Date(d).toLocaleString('en-GB', { day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' })
 }
 
-function Change({ from, to }: { from?: string; to: string }) {
+export function Change({ from, to }: { from?: string; to: string }) {
   return (
     <span style={{ whiteSpace: 'nowrap' }}>
       {from !== undefined && <><span style={{ color: '#C8202A', textDecoration: 'line-through' }}>{from}</span><span style={{ color: '#999', margin: '0 4px' }}>→</span></>}
@@ -43,7 +44,7 @@ const ACTION = {
   change: { text: 'แก้', bg: '#FAEEDA', fg: '#854F0B' },
 }
 
-function PartsTable({ parts }: { parts: PartChange[] }) {
+export function PartsTable({ parts }: { parts: PartChange[] }) {
   const td: React.CSSProperties = { padding: '5px 8px', borderTop: '1px solid #F0F0F0', fontSize: 12.5, verticalAlign: 'top' }
   return (
     <table style={{ width: '100%', borderCollapse: 'collapse', marginTop: 6 }}>
@@ -178,6 +179,12 @@ export function HistoryList<K extends string>({ items, kinds, filters }: {
       {shown.map(x => <HistoryCard key={x.key} badge={kinds[x.kind]} title={x.title} who={x.who} when={x.when} v={x.v} />)}
     </div>
   )
+}
+
+/** One MO History row as its card — the BOM update modal's information list (2026-11-26). */
+export function MoHistoryCard({ reason, who, when }: { reason: string; who: string; when: string }) {
+  const v = historyView({ from_status: '', to_status: '', reason })
+  return <HistoryCard badge={KIND[v.kind]} title={v.title} who={who} when={when} v={v} />
 }
 
 export function MoHistoryTimeline({ rows }: { rows: MoHistoryEntry[] }) {

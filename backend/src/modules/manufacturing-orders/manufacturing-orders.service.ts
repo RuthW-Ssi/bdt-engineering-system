@@ -905,7 +905,7 @@ export class ManufacturingOrderService {
     return this.prisma.mo_assembly_line.findMany({
       where: { mo_id: id, removed_at: null }, orderBy: { line_seq: 'asc' },
       include: { bom_assembly: { select: {
-        id: true, assembly_mark: true, dispatch_id: true, rev: true, ...ASM_SELECT, attributes: true, dispatch: { select: { source: true } },
+        id: true, assembly_mark: true, dispatch_id: true, rev: true, ...ASM_SELECT, attributes: true, dispatch: { select: { source: true, revision: true } },
         assembly_parts: { orderBy: { sequence: 'asc' }, select: { id: true, qty: true, part_id: true, _count: { select: { work_order_parts: { where: { updated_by: { not: null } } } } }, part: { select: { part_mark: true, profile: true, length_mm: true, grade: true, weight_kg: true } } } },
       } } },
     })
@@ -926,7 +926,7 @@ export class ManufacturingOrderService {
 
   async bomCompare(id: number) {
     const mo = await this.requireMo(id)
-    const empty = { bom: null, rows: [], bom_only: [], pool: [], pending: 0 }
+    const empty = { bom: null, rows: [], bom_only: [], pool: [], pending: 0, rev0_lines: 0 }
     if (!mo.zone_id || mo.kind !== 'ASSEMBLY') return empty
     const scope = { project_id: mo.project_id!, zone_id: mo.zone_id, sub_zone_id: mo.sub_zone_id ?? null }
     const dispatch = await this.prisma.bom_dispatch.findFirst({ where: { ...scope, source: 'BOM_UPLOAD' }, orderBy: { id: 'desc' }, select: { id: true, revision: true, uploaded_at: true } })
@@ -1016,7 +1016,9 @@ export class ManufacturingOrderService {
         part_pairs: pairPartsWithRenames(r.existing.parts, c.parts, r.kind === 'bom' ? partAliasFrom(dispatchIdByLineId.get(r.line_id)!, c.dispatch_id) : (m: string) => m) }))
       return { ...r, candidates: scored.filter(c => c.score >= 30).sort((x, y) => y.score - x.score).slice(0, 3) }
     })
-    return { bom: { dispatch_id: dispatch.id, revision: dispatch.revision, upload_no: (await uploadNumbersOf(this.prisma, [dispatch.id])).get(dispatch.id) ?? null, uploaded_at: dispatch.uploaded_at }, rows: withCandidates, bom_only, pool, pending: rows.filter(r => !r.reviewed).length }
+    return { bom: { dispatch_id: dispatch.id, revision: dispatch.revision, upload_no: (await uploadNumbersOf(this.prisma, [dispatch.id])).get(dispatch.id) ?? null, uploaded_at: dispatch.uploaded_at }, rows: withCandidates, bom_only, pool, pending: rows.filter(r => !r.reviewed).length,
+      // MO page shows "เทียบกับ BOM" only for these legacy lines (2026-11-26) — same rule as Complete
+      rev0_lines: lines.filter(l => l.bom_assembly.dispatch.source === 'PRE_SHOP' && l.bom_assembly.dispatch.revision === 0).length }
   }
 
   async linkBom(id: number, dto: LinkBomDto, userId: number, userName: string) {

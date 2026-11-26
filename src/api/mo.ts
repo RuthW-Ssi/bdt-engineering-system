@@ -105,6 +105,7 @@ export interface MoListItem {
   zone?: { id: number; code: string; label: string } | null
   operation_count: number
   create_date: string
+  bom_update_badge?: number // open WO decisions + unacknowledged BOM updates (2026-11-26)
 }
 
 interface RoutingOpActivity {
@@ -747,6 +748,7 @@ export interface BomCompare {
   bom_only: (BomValues & { assembly_id: number; assembly_mark: string })[]
   pool: (BomValues & { assembly_id: number; assembly_mark: string })[] // every BOM mark the MO doesn't have (renamed marks are among these)
   pending: number
+  rev0_lines?: number // live lines on MO-page pre-shop rows (rev 0) — only those MOs still use "เทียบกับ BOM" (2026-11-26)
 }
 /** One part of an MO mark and its counterpart in the BOM (2026-10-09): same name, renamed (confirmed pair), same spec, or none. */
 export interface PartPair { from: string; to: string | null; how: 'name' | 'rename' | 'spec' | 'none' }
@@ -755,6 +757,32 @@ export interface QcShortfall { assembly_mark: string; operation: string; passed:
 export async function getQcCheck(id: number): Promise<QcShortfall[]> {
   return (await apiClient.get(`/mo/${id}/qc-check`)).data
 }
+// ── BOM update (MO follows the BOM, 2026-11-26) ─────────────────────────────
+// Shapes of backend mo-bom-updates.ts. target_assembly_id null = removed from the BOM.
+export interface BomFieldChange { field: string; from: string; to: string }
+export interface BomPartChange {
+  action: 'add' | 'remove' | 'change'
+  part_mark: string
+  changes: BomFieldChange[]
+  part?: { part_mark: string; profile: string; grade: string; length_mm: number; qty: number; unit_weight_kg: number }
+}
+export interface BomDecision {
+  work_order_id: number; wo_code: string; wo_status: string; work_order_mark_id: number
+  bom_assembly_id: number; target_assembly_id: number | null
+  old_mark: string; new_mark: string | null; fields: BomFieldChange[]; parts: BomPartChange[]
+  qty_planned: number; qty_done: number; new_qty: number | null; is_last_mark: boolean
+}
+export interface BomUpdateInfo { at: string; by: string; text: string }
+export interface BomUpdates { decisions: BomDecision[]; done_wo_info: BomDecision[]; info: BomUpdateInfo[]; badge: number }
+
+export const bomUpdatesKey = (moId: number) => ['mo', moId, 'bom-updates'] as const
+export async function getBomUpdates(id: number): Promise<BomUpdates> {
+  return (await apiClient.get(`/mo/${id}/bom-updates`)).data
+}
+export async function ackBomUpdates(id: number): Promise<BomUpdates> {
+  return (await apiClient.post(`/mo/${id}/bom-updates/ack`)).data
+}
+
 export async function getBomCompare(id: number): Promise<BomCompare> {
   return (await apiClient.get(`/mo/${id}/bom-compare`)).data
 }

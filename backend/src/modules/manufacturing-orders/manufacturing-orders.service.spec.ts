@@ -1458,6 +1458,13 @@ describe('ManufacturingOrderService — Full shop MO vs a new BOM version', () =
     expect(r.pending).toBe(2)
   })
 
+  // MO follows the BOM (2026-11-26): the MO page shows "เทียบกับ BOM" only for MO-page pre-shop lines (rev 0)
+  it('rev0_lines counts live lines on PRE_SHOP revision 0 rows only', async () => {
+    const pre = (l: any, revision: number) => ({ ...l, bom_assembly: { ...l.bom_assembly, dispatch: { source: 'PRE_SHOP', revision } } })
+    const { svc } = make([pre(LINE(1, 500, 'A', 2, [P('a1')]), 0), pre(LINE(2, 501, 'B', 1, [P('b1')]), 1), LINE(3, 502, 'C', 1, [P('c1')])], [BOM(600, 'A', 2, [P('a1')])], ['A'])
+    expect((await svc.bomCompare(50)).rev0_lines).toBe(1)
+  })
+
   // bug 2026-10-09 (manual test): a mark already taken from THIS version made
   // the version count as "old", hiding every mark the version added
   it('a mark already on the version being compared does not hide that version\'s other marks', async () => {

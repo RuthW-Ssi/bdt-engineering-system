@@ -3,7 +3,7 @@ import { Link, useNavigate, useParams } from 'react-router-dom'
 import { ProgressChips, ProgressTable } from '../components/mo/MarkProgress'
 import { DrawingRevBadge } from '../components/mo/DrawingRevBadge'
 import { DrawingRevNotice } from '../components/mo/DrawingRevNotice'
-import { ArrowLeft, Loader2, Info, Pencil, Cpu, FlaskConical, Users, Wrench, Printer, AlertTriangle, ChevronDown, ChevronRight, CheckCircle2 } from 'lucide-react'
+import { ArrowLeft, Loader2, Info, Pencil, Cpu, FlaskConical, Users, Wrench, Printer, AlertTriangle, ChevronDown, ChevronRight, CheckCircle2, RefreshCw } from 'lucide-react'
 import { toast } from 'sonner'
 import { useMo, useMoAssemblies, useMoHistory, useMoParts, useMoConsumeSummary, useChangeMoStatus, useUpdateMoActualDates, useCreateWorkOrder, usePreviewWorkOrder } from '../hooks/useMo'
 import { MoPartDetail } from '../components/mo/MoPartDetail'
@@ -12,11 +12,12 @@ import { partErrors } from '../lib/preshop'
 import { PreshopPartsEditor } from '../components/mo/PreshopPartsEditor'
 import { MoHistoryTimeline } from '../components/mo/MoHistoryTimeline'
 import { BomCompareModal } from '../components/mo/BomCompareModal'
+import { BomUpdateModal } from '../components/mo/BomUpdateModal'
 import { useWos } from '../hooks/useWo'
 import { useTeams, useLaborSkills } from '../hooks/useLaborSkills'
 import { MoStatusPill } from '../components/mo/MoStatusPill'
 import { WoStatusPill } from '../components/wo/WoStatusPill'
-import { fetchMoPrintPacketBlob, SHOP_TYPE_LABEL, type PrintLang, type MoStatus, type RoutingOp, type MoAssemblyRow, updatePreshopParts, type PreshopPart, getBomCompare, getQcCheck } from '../api/mo'
+import { fetchMoPrintPacketBlob, SHOP_TYPE_LABEL, type PrintLang, type MoStatus, type RoutingOp, type MoAssemblyRow, updatePreshopParts, type PreshopPart, getBomCompare, getQcCheck, getBomUpdates, bomUpdatesKey } from '../api/mo'
 import { usePermission } from '../hooks/usePermission'
 import { ASM_FIELDS, norm, showValue } from '../lib/asmFields'
 import { getErrorMessage } from '../lib/getErrorMessage'
@@ -59,6 +60,7 @@ export function MoDetail() {
   const [datesModal, setDatesModal] = useState<'complete' | 'edit' | null>(null)
   const [datesError, setDatesError] = useState<string | null>(null)
   const [bomOpen, setBomOpen] = useState(false)
+  const [bomUpdateOpen, setBomUpdateOpen] = useState(false)
 
   const qc = useQueryClient()
   const { data: mo, isLoading } = useMo(moId)
@@ -67,6 +69,12 @@ export function MoDetail() {
     queryKey: ['mo', moId, 'bom-compare'],
     queryFn: () => getBomCompare(moId),
     enabled: !!mo && mo.kind === 'ASSEMBLY',
+  })
+  // MO follows the BOM (2026-11-26): open WO decisions + unacknowledged updates
+  const { data: bomUpd } = useQuery({
+    queryKey: bomUpdatesKey(moId),
+    queryFn: () => getBomUpdates(moId),
+    enabled: !!mo && mo.kind === 'ASSEMBLY' && mo.status !== 'CANCELLED',
   })
   // Complete waits until every mark passed QC in full on every operation (2026-10-09)
   const { data: qcShort } = useQuery({
@@ -91,6 +99,12 @@ export function MoDetail() {
     : mo.assembly_lines.length === 0 ? 'No assemblies yet — waiting for Engineering to upload the BOM'
     : mo.routing_template_id == null ? 'ยังไม่ได้เลือก routing — กด Edit แล้วเลือก routing ก่อน'
     : null
+
+  // "เทียบกับ BOM" stays only for legacy MOs still holding MO-page pre-shop lines
+  // (rev 0) — every other line follows the BOM by itself (2026-11-26), same rule as Complete
+  const legacyCompare = (bomCmp?.rev0_lines ?? 0) > 0
+  const openDecisions = bomUpd?.decisions.length ?? 0
+  const bomBadge = bomUpd?.badge ?? 0
 
   async function applyStatus() {
     if (!reasonModal || !reason.trim()) return
@@ -175,6 +189,17 @@ export function MoDetail() {
             {printing ? <Loader2 size={14} className="animate-spin" /> : <Printer size={14} />} Print
           </button>
           <DrawingRevBadge moId={moId} />
+          {mo.status !== 'CANCELLED' && (
+            <button
+              type="button"
+              onClick={() => setBomUpdateOpen(true)}
+              className="flex items-center gap-1.5"
+              style={{ height: 34, padding: '0 14px', fontSize: 13, fontWeight: 600, borderRadius: 6, cursor: 'pointer', border: `1px solid ${bomBadge > 0 ? '#E0B070' : '#C2C2C2'}`, background: bomBadge > 0 ? '#FFF3E0' : '#fff', color: bomBadge > 0 ? '#8A4B0D' : '#333' }}
+            >
+              <RefreshCw size={14} /> BOM update
+              {bomBadge > 0 && <span aria-label={`${bomBadge} BOM updates`} style={{ minWidth: 18, height: 18, padding: '0 5px', borderRadius: 999, background: '#C8202A', color: '#fff', fontSize: 11, fontWeight: 700, display: 'inline-flex', alignItems: 'center', justifyContent: 'center' }}>{bomBadge}</span>}
+            </button>
+          )}
           {canWrite && mo.status === 'DRAFT' && (
             <button
               onClick={() => navigate(`/mo/${moId}/edit`)}
@@ -186,16 +211,18 @@ export function MoDetail() {
           )}
           {canWrite && ACTIONS[mo.status].map(a => {
             // Complete waits for the BOM compare to be finished (2026-10-09)
-            const bomPending = a.to === 'DONE' && (bomCmp?.pending ?? 0) > 0
+            const bomPending = a.to === 'DONE' && legacyCompare && (bomCmp?.pending ?? 0) > 0
+            // …and for every WO decision of the BOM update (decision 10, 2026-11-26)
+            const decisionsOpen = a.to === 'DONE' && openDecisions > 0
             // …and for QC on every operation — greyed out with what is still short
             const qcPending = a.to === 'DONE' && (qcShort?.length ?? 0) > 0
             const qcHint = qcPending ? `ยัง QC ผ่านไม่ครบ ${qcShort!.length} รายการ:\n${qcShort!.slice(0, 8).map(x => `• ${x.assembly_mark} · ${x.operation}: QC ผ่าน ${x.passed}/${x.need}`).join('\n')}${qcShort!.length > 8 ? `\nและอีก ${qcShort!.length - 8} รายการ` : ''}` : null
-            const blocked = (!!preshopBlock && (a.to === 'CONFIRMED' || a.to === 'IN_PROGRESS')) || bomPending || qcPending
+            const blocked = (!!preshopBlock && (a.to === 'CONFIRMED' || a.to === 'IN_PROGRESS')) || bomPending || decisionsOpen || qcPending
             return (
             <button
               key={a.to}
               disabled={blocked}
-              title={bomPending ? `ยังเทียบกับ BOM ไม่ครบ ${bomCmp!.pending} mark — กด "เทียบกับ BOM" ให้เสร็จก่อนปิดงาน` : qcHint ?? (blocked ? preshopBlock! : undefined)}
+              title={decisionsOpen ? `ยังมี ${openDecisions} mark บน WO ที่ต้องตัดสินใจตาม BOM update — กด "BOM update" ให้เสร็จก่อนปิดงาน` : bomPending ? `ยังเทียบกับ BOM ไม่ครบ ${bomCmp!.pending} mark — กด "เทียบกับ BOM" ให้เสร็จก่อนปิดงาน` : qcHint ?? (blocked ? preshopBlock! : undefined)}
               onClick={() => {
                 // Complete collects the actual dates too (2026-10-01) — its own modal.
                 if (a.to === 'DONE') { openDatesModal('complete'); return }
@@ -222,7 +249,18 @@ export function MoDetail() {
         </div>
       )}
 
-      {bomCmp?.bom && mo.status !== 'DONE' && mo.status !== 'CANCELLED' && (
+      {bomBadge > 0 && (
+        <div className="flex items-center gap-2 border-b" style={{ fontSize: 13, fontWeight: 600, padding: '8px 24px', flexShrink: 0, background: '#FFF3E0', color: '#8A4B0D', borderColor: '#F3D9B1' }}>
+          <RefreshCw size={15} />
+          <span>{openDecisions > 0 ? `BOM changed — ${openDecisions} mark${openDecisions === 1 ? '' : 's'} on work orders need a decision` : 'BOM changed — see what is new'}</span>
+          <button type="button" onClick={() => setBomUpdateOpen(true)}
+            style={{ marginLeft: 'auto', height: 28, padding: '0 12px', fontSize: 12.5, fontWeight: 700, borderRadius: 6, border: 'none', background: '#8A4B0D', color: '#fff', cursor: 'pointer' }}>
+            Open BOM update
+          </button>
+        </div>
+      )}
+
+      {bomCmp?.bom && legacyCompare && mo.status !== 'DONE' && mo.status !== 'CANCELLED' && (
         bomCmp.pending > 0
           ? (
             <div className="flex items-center gap-2 border-b border-steel-100 bg-steel-50 text-steel-800" style={{ fontSize: 13, fontWeight: 600, padding: '8px 24px', flexShrink: 0 }}>
@@ -316,6 +354,7 @@ export function MoDetail() {
       )}
 
       {bomOpen && bomCmp?.bom && <BomCompareModal mo={mo} data={bomCmp} onClose={() => setBomOpen(false)} />}
+      {bomUpdateOpen && <BomUpdateModal moId={moId} canWrite={canWrite} operations={mo.routing_template?.operations ?? []} onClose={() => setBomUpdateOpen(false)} />}
 
       {datesModal && (
         <ActualDatesModal
