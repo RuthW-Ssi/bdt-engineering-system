@@ -254,13 +254,14 @@ describe('BomLineageService.diffRows', () => {
 describe('BomLineageService — cutoff + cache', () => {
   const t = (d: number) => new Date(Date.UTC(2026, 10, d))
 
-  it('a successor row carries its dispatch upload time; supersededAt = the next BOM version of the slot', async () => {
+  it('supersededAt = the next BOM version of the slot; the cutoff compares the row\'s own supersession', async () => {
     const db = fakeDb({
-      dispatches: [D(1, 'BOM_UPLOAD', 1, { uploaded_at: t(10) }), D(2, 'PRE_SHOP', 0, { uploaded_at: t(12) }), D(3, 'BOM_UPLOAD', 2, { uploaded_at: t(15) })],
-      assemblies: [A(10, 1, 'RF10', 'INACTIVE'), A(11, 1, 'RF7', 'INACTIVE'), A(12, 2, 'X', 'ACTIVE'), A(30, 3, 'RF10')],
+      dispatches: [D(1, 'BOM_UPLOAD', 1, { uploaded_at: t(10) }), D(2, 'PRE_SHOP', 0, { uploaded_at: t(12) }), D(3, 'BOM_UPLOAD', 2, { uploaded_at: t(15) }), D(4, 'BOM_UPLOAD', 3, { uploaded_at: t(20) })],
+      assemblies: [A(10, 1, 'RF10', 'INACTIVE'), A(11, 1, 'RF7', 'INACTIVE'), A(12, 2, 'X', 'ACTIVE'), A(30, 3, 'RF10', 'INACTIVE'), A(40, 4, 'RF10')],
     })
     const s = await svc.successorOf(db as any, 10)
-    expect(s).toMatchObject({ kind: 'replaced', row: { id: 30, uploaded_at: t(15) } })
+    expect(s).toMatchObject({ kind: 'replaced', row: { id: 40 } }) // R3, uploaded t(20)
+    // the cutoff compares R's own first supersession (dispatch 3, t15), not R3's t20
     // RF7 dropped: the MO pre-shop rev 0 (dispatch 2) is no BOM version → dispatch 3
     await expect(svc.supersededAt(db as any, 11)).resolves.toEqual(t(15))
     await expect(changedAfterCutoff(svc, db as any, 10, s, t(14))).resolves.toBe(true)

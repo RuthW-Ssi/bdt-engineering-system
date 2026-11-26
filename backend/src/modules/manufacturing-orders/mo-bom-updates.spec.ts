@@ -96,6 +96,16 @@ describe('bomUpdates', () => {
     expect(db.mo_status_history.findMany.mock.calls[1][0].where.changed_at).toEqual({ gt: t(3) })
     expect(BOM_ACK_REASON).toBe('รับทราบ BOM update')
   })
+
+  // Final re-review D: once a row id is acked, info is "id > it" — no
+  // timestamp round trip through a JS Date
+  it('info = rows with id above bom_ack_history_id when set', async () => {
+    const { db, lineage } = make([], [])
+    await bomUpdates(db as any, lineage as any, { id: 7, bom_ack_at: new Date('2026-11-26T03:00:00Z'), bom_ack_history_id: 42 })
+    const where = db.mo_status_history.findMany.mock.calls[0][0].where
+    expect(where.id).toEqual({ gt: 42 })
+    expect(where.changed_at).toBeUndefined()
+  })
 })
 
 describe('openDecisionCount', () => {
@@ -119,30 +129,39 @@ describe('bomUpdates — cheap', () => {
   })
 })
 
-// Ruling 16 (I3): only supersessions by a dispatch uploaded after the MO's cutoff
+// Rulings 16 + 24: legacy MOs only count a row whose OWN first supersession
+// came after the cutoff; an MO created from the BOM has no cutoff
 describe('bomUpdates — cutoff', () => {
   const CUT = new Date('2026-11-27T00:00:00Z')
-  function withTimes(at: Date | undefined, goneAt: Date | null = null) {
+  function withTime(at: Date | null) {
     const m = make([mark(1, 10, 100, 'RF10'), mark(2, 10, 101, 'RF7')])
     m.lineage.successorOf.mockImplementation((_db: unknown, id: number) => Promise.resolve(
-      id === 100 ? { kind: 'replaced', row: { ...row(200, 'RF10', 4), ...(at ? { uploaded_at: at } : {}) }, renameIds: [] } : { kind: 'gone' },
+      id === 100 ? { kind: 'replaced', row: row(200, 'RF10', 4), renameIds: [] } : { kind: 'gone' },
     ))
-    ;(m.lineage as any).supersededAt = jest.fn().mockResolvedValue(goneAt)
+    ;(m.lineage as any).supersededAt = jest.fn().mockResolvedValue(at)
     return m
   }
 
-  it('legacy MO whose WO is on a row superseded before the cutoff → no decision', async () => {
-    const { db, lineage } = withTimes(new Date('2026-11-20T00:00:00Z'), new Date('2026-11-20T00:00:00Z'))
-    const r = await bomUpdates(db as any, lineage as any, { id: 7, bom_ack_at: null, bom_cutoff_at: CUT })
+  it('legacy MO: row first superseded before the cutoff (even if the successor came later) → no decision', async () => {
+    const { db, lineage } = withTime(new Date('2026-11-20T00:00:00Z'))
+    const r = await bomUpdates(db as any, lineage as any, { id: 7, bom_ack_at: null, follows_bom: false, bom_cutoff_at: CUT })
     expect(r.decisions).toEqual([])
     await expect(openDecisionCount(db as any, lineage as any, 7, CUT)).resolves.toBe(0)
+    expect((lineage as any).supersededAt).toHaveBeenCalledWith(db, 100) // the replaced row's own supersession
   })
 
-  it('superseded after the cutoff → decision', async () => {
-    const { db, lineage } = withTimes(new Date('2026-11-28T00:00:00Z'), new Date('2026-11-28T00:00:00Z'))
-    const r = await bomUpdates(db as any, lineage as any, { id: 7, bom_ack_at: null, bom_cutoff_at: CUT })
+  it('legacy MO: first superseded after the cutoff → decision', async () => {
+    const { db, lineage } = withTime(new Date('2026-11-28T00:00:00Z'))
+    const r = await bomUpdates(db as any, lineage as any, { id: 7, bom_ack_at: null, follows_bom: false, bom_cutoff_at: CUT })
     expect(r.decisions.map(d => d.bom_assembly_id)).toEqual([100, 101])
     await expect(openDecisionCount(db as any, lineage as any, 7, CUT)).resolves.toBe(2)
+  })
+
+  it('follows_bom MO: the cutoff never applies → decisions although superseded before it', async () => {
+    const { db, lineage } = withTime(new Date('2026-11-20T00:00:00Z'))
+    const r = await bomUpdates(db as any, lineage as any, { id: 7, bom_ack_at: null, follows_bom: true, bom_cutoff_at: CUT })
+    expect(r.decisions.map(d => d.bom_assembly_id)).toEqual([100, 101])
+    expect((lineage as any).supersededAt).not.toHaveBeenCalled()
   })
 })
 

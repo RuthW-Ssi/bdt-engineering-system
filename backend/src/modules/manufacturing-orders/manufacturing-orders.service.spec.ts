@@ -578,7 +578,7 @@ describe('ManufacturingOrderService.create — from the zone\'s BOM', () => {
   const ROW = (id: number, mark: string, qty: number, source: 'PRE_SHOP' | 'BOM_UPLOAD' = 'BOM_UPLOAD') => ({ id, assembly_mark: mark, slot: null, dispatch_id: 30, source, qty })
   function make(bom: { rows: ReturnType<typeof ROW>[]; allFullShop: boolean; empty: boolean }, existing: { id: number; mo_code: string } | null = null) {
     const tx: any = {
-      manufacturing_order: { create: jest.fn().mockResolvedValue({ id: 50, mo_code: 'MO-F50' }), findFirst: jest.fn().mockResolvedValue(existing) },
+      manufacturing_order: { create: jest.fn().mockResolvedValue({ id: 50, mo_code: 'MO-F50' }), findFirst: jest.fn().mockResolvedValue(existing), update: jest.fn() },
       mo_assembly_line: { createMany: jest.fn() },
       mo_status_history: { create: jest.fn() },
       bom_dispatch: { findMany: jest.fn().mockResolvedValue([{ id: 30, source: bom.allFullShop ? 'BOM_UPLOAD' : 'PRE_SHOP', revision: bom.allFullShop ? 0 : 2 }]) },
@@ -620,12 +620,14 @@ describe('ManufacturingOrderService.create — from the zone\'s BOM', () => {
     expect(data.bom_cutoff_at.getTime()).toBeGreaterThanOrEqual(before)
   })
 
-  it('a new MO starts acknowledged: bom_ack_at = the create row\'s changed_at (ruling 19)', async () => {
+  it('a new MO starts acknowledged: bom_ack_at = the create row\'s changed_at, bom_ack_history_id = its id (ruling 19)', async () => {
     const { svc, tx } = make(FULL)
+    tx.mo_status_history.create.mockResolvedValueOnce({ id: 501 })
     await svc.create(DTO as any, 1, 'tao')
     const ack = tx.manufacturing_order.create.mock.calls[0][0].data.bom_ack_at
     expect(ack).toBeInstanceOf(Date)
     expect(tx.mo_status_history.create.mock.calls[0][0].data.changed_at).toBe(ack)
+    expect(tx.manufacturing_order.update).toHaveBeenCalledWith({ where: { id: 50 }, data: { bom_ack_history_id: 501 } })
   })
 
   it('zone with no current BOM → 400 "Zone นี้ยังไม่มี BOM — รอทีม Engineer อัปโหลดก่อน"', async () => {
@@ -701,12 +703,14 @@ describe('ManufacturingOrderService.mergePreshop', () => {
 describe('ManufacturingOrderService — BOM updates', () => {
   function make(mo: Record<string, unknown>) {
     const ackAt = { value: (mo.bom_ack_at as Date | null) ?? null }
-    const history = [{ from_status: 'IN_PROGRESS', to_status: 'IN_PROGRESS', reason: 'อัปเดตตาม BOM Full shop upload 2: ลบ RF7', changed_by: 'eng', changed_at: new Date(Date.now() - 60_000) }]
-    const tx = { manufacturing_order: { update: jest.fn().mockImplementation(({ data }: any) => { ackAt.value = data.bom_ack_at; return Promise.resolve({}) }) }, mo_status_history: { create: jest.fn() }, $executeRaw: jest.fn() }
+    const ackId = { value: (mo.bom_ack_history_id as number | null) ?? null }
+    const history = [{ id: 40, from_status: 'IN_PROGRESS', to_status: 'IN_PROGRESS', reason: 'อัปเดตตาม BOM Full shop upload 2: ลบ RF7', changed_by: 'eng', changed_at: new Date(Date.now() - 60_000) }]
+    // the raw ack UPDATE moves the acked row id up to the MO's newest row (here 40)
+    const tx = { manufacturing_order: { update: jest.fn() }, mo_status_history: { create: jest.fn() }, $executeRaw: jest.fn().mockImplementation(() => { ackId.value = 40; return Promise.resolve(1) }) }
     const prisma = {
-      manufacturing_order: { findUnique: jest.fn().mockImplementation(() => Promise.resolve({ ...mo, bom_ack_at: ackAt.value })) },
+      manufacturing_order: { findUnique: jest.fn().mockImplementation(() => Promise.resolve({ ...mo, bom_ack_at: ackAt.value, bom_ack_history_id: ackId.value })) },
       work_order_mark: { findMany: jest.fn().mockResolvedValue([{ id: 1, work_order_id: 10, bom_assembly_id: 100, qty_planned: '2', qty_done: null, bom_assembly: { assembly_mark: 'RF7', status: 'INACTIVE', dispatch: { source: 'BOM_UPLOAD', revision: 0 } }, work_order: { wo_code: 'WO-10', status: 'IN_PROGRESS' } }]) },
-      mo_status_history: { findMany: jest.fn().mockImplementation(({ where }: any) => Promise.resolve(history.filter(h => !where.changed_at || h.changed_at > where.changed_at.gt))) },
+      mo_status_history: { findMany: jest.fn().mockImplementation(({ where }: any) => Promise.resolve(history.filter(h => (!where.changed_at || h.changed_at > where.changed_at.gt) && (!where.id || h.id > where.id.gt)))) },
       $transaction: jest.fn((cb: (t: unknown) => unknown) => cb(tx)),
     }
     Object.assign(prisma.manufacturing_order, { findMany: jest.fn().mockResolvedValue([
@@ -720,11 +724,15 @@ describe('ManufacturingOrderService — BOM updates', () => {
   }
   const MO = { id: 7, mo_code: 'MO-F7', status: 'IN_PROGRESS', kind: 'ASSEMBLY', bom_ack_at: null }
 
-  it('ack sets bom_ack_at and badge drops to decisions only', async () => {
+  it('ack without a row id acks every row so far, never moving back; badge drops to decisions only', async () => {
     const { svc, tx } = make(MO)
     expect((await svc.getBomUpdates(7)).badge).toBe(2) // 1 decision + 1 info
     const r = await svc.ackBomUpdates(7, 'tao')
-    expect(tx.manufacturing_order.update).toHaveBeenCalledWith({ where: { id: 7 }, data: { bom_ack_at: expect.any(Date) } })
+    const [sql, ...vals] = tx.$executeRaw.mock.calls[0]
+    expect(sql.join('?')).toContain('bom_ack_history_id = GREATEST(bom_ack_history_id, (SELECT max(id) FROM mo_status_history WHERE mo_id = ?))')
+    expect(sql.join('?')).toContain('bom_ack_at = GREATEST(bom_ack_at, now())')
+    expect(vals).toEqual([7, 7])
+    expect(tx.manufacturing_order.update).not.toHaveBeenCalled()
     expect(tx.mo_status_history.create).toHaveBeenCalledWith({ data: { mo_id: 7, from_status: 'IN_PROGRESS', to_status: 'IN_PROGRESS', changed_by: 'tao', reason: 'รับทราบ BOM update' } })
     expect(r.info).toEqual([])
     expect(r.decisions).toHaveLength(1)
@@ -733,14 +741,17 @@ describe('ManufacturingOrderService — BOM updates', () => {
 
   // Ruling 19 (C2): ack by history row id — bom_ack_at = that row's changed_at,
   // copied in SQL so the microseconds survive (a JS Date would truncate them)
-  it('ack with seen_history_id copies that row\'s changed_at in SQL; the row must belong to the MO', async () => {
+  // Final re-review C/D: the acked row id is stored (info filters on id > it);
+  // neither column ever moves backwards
+  it('ack with seen_history_id stores that id and its changed_at, both via GREATEST; the row must belong to the MO', async () => {
     const { svc, tx, prisma } = make(MO)
     ;(prisma.mo_status_history as any).findFirst = jest.fn().mockResolvedValue({ id: 91 })
     await svc.ackBomUpdates(7, 'tao', 91)
     expect((prisma.mo_status_history as any).findFirst).toHaveBeenCalledWith({ where: { id: 91, mo_id: 7 }, select: { id: true } })
     const [sql, ...vals] = tx.$executeRaw.mock.calls[0]
-    expect(sql.join('?')).toContain('SET bom_ack_at = (SELECT changed_at FROM mo_status_history WHERE id = ? AND mo_id = ?)')
-    expect(vals).toEqual([91, 7, 7])
+    expect(sql.join('?')).toContain('SET bom_ack_history_id = GREATEST(bom_ack_history_id, ?)')
+    expect(sql.join('?')).toContain('bom_ack_at = GREATEST(bom_ack_at, (SELECT changed_at FROM mo_status_history WHERE id = ? AND mo_id = ?))')
+    expect(vals).toEqual([91, 91, 7, 7])
     expect(tx.manufacturing_order.update).not.toHaveBeenCalled()
 
     ;(prisma.mo_status_history as any).findFirst.mockResolvedValue(null)

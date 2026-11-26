@@ -29,7 +29,7 @@ import { planPartRepoint } from '../mark-rename/part-repoint'
 import { uploadNumbersOf } from '../bom-upload/upload-number'
 // MO follows the BOM (2026-11-26, wiki features/mo-bom-sync-plan.md)
 import { BomLineageService, newLineageCache } from '../mark-rename/bom-lineage.service'
-import { bomBadge, bomUpdates, openDecisionCount, BOM_ACK_REASON, type BomUpdates } from './mo-bom-updates'
+import { bomBadge, bomUpdates, cutoffOf, openDecisionCount, BOM_ACK_REASON, type BomUpdates } from './mo-bom-updates'
 import { bomVersionLabel } from './bom-version-label'
 
 // pg_advisory_xact_lock(class, zone_id) class for "one MO per zone" — the
@@ -1312,10 +1312,12 @@ export class ManufacturingOrderService {
 
       // History starts at creation (2026-10-08: every change is in History).
       const { kind, label } = await bomVersionLabel(tx, scope)
-      await tx.mo_status_history.create({
+      const createRow = await tx.mo_status_history.create({
         data: { mo_id: created.id, from_status: 'DRAFT', to_status: 'DRAFT', changed_by: userName, changed_at: now,
           reason: `สร้าง MO จาก BOM ${kind} ${label}: ${bom.rows.map(r => `เพิ่ม ${r.assembly_mark} (ชุด ${r.qty})`).join(' · ')}` },
       })
+      // a new MO has seen its own create row (ruling 19)
+      if (createRow) await tx.manufacturing_order.update({ where: { id: created.id }, data: { bom_ack_history_id: createRow.id } })
       if (confirm) {
         await tx.mo_status_history.create({
           data: {
@@ -1351,8 +1353,9 @@ export class ManufacturingOrderService {
 
   /** Acknowledge: clears the information items from the badge; decisions stay.
    *  `seenHistoryId` (newest History row the user saw, ruling 19) keeps later
-   *  updates unseen: bom_ack_at = that row's changed_at, copied in SQL so its
-   *  microseconds survive (a JS Date keeps ms only); none given → now. */
+   *  updates unseen: bom_ack_history_id = that id (info = rows above it),
+   *  bom_ack_at = its changed_at for display; none given → every row so far,
+   *  now. Both in SQL, both GREATEST — an ack never moves back. */
   async ackBomUpdates(id: number, userName: string, seenHistoryId?: number): Promise<BomUpdates> {
     const mo = await this.requireMo(id)
     if (mo.kind !== 'ASSEMBLY' || mo.status === 'CANCELLED') throw new BadRequestException(`MO ${mo.mo_code} has no BOM updates to acknowledge`)
@@ -1361,9 +1364,11 @@ export class ManufacturingOrderService {
     }
     await this.prisma.$transaction(async (tx) => {
       if (seenHistoryId != null) {
-        await tx.$executeRaw`UPDATE manufacturing_order SET bom_ack_at = (SELECT changed_at FROM mo_status_history WHERE id = ${seenHistoryId} AND mo_id = ${id}) WHERE id = ${id}`
+        await tx.$executeRaw`UPDATE manufacturing_order SET bom_ack_history_id = GREATEST(bom_ack_history_id, ${seenHistoryId}),
+          bom_ack_at = GREATEST(bom_ack_at, (SELECT changed_at FROM mo_status_history WHERE id = ${seenHistoryId} AND mo_id = ${id})) WHERE id = ${id}`
       } else {
-        await tx.manufacturing_order.update({ where: { id }, data: { bom_ack_at: new Date() } })
+        await tx.$executeRaw`UPDATE manufacturing_order SET bom_ack_history_id = GREATEST(bom_ack_history_id, (SELECT max(id) FROM mo_status_history WHERE mo_id = ${id})),
+          bom_ack_at = GREATEST(bom_ack_at, now()) WHERE id = ${id}`
       }
       await tx.mo_status_history.create({ data: { mo_id: id, from_status: mo.status, to_status: mo.status, changed_by: userName, reason: BOM_ACK_REASON } })
     })
@@ -1478,7 +1483,7 @@ export class ManufacturingOrderService {
     }
     if (mo.kind === 'ASSEMBLY' && dto.to_status === 'DONE') {
       // Complete waits for every open WO decision of the BOM update (decision 10, 2026-11-26)
-      const open = await this.openDecisionCount(id, mo.bom_cutoff_at)
+      const open = await this.openDecisionCount(id, cutoffOf(mo))
       if (open > 0) throw new ConflictException(`ยังมี ${open} mark บน WO ที่ต้องตัดสินใจตาม BOM update — กด "BOM update" ให้เสร็จก่อนปิดงาน`)
       // a legacy MO still holding MO-page pre-shop lines (rev 0) also waits for
       // "เทียบกับ BOM" (2026-10-09, user); the BOM page's versions don't need it

@@ -77,8 +77,9 @@ export class MoBomSyncService {
       if (!succMemo.has(id)) succMemo.set(id, this.lineage.successorOf(tx, id))
       return succMemo.get(id)!
     }
-    // ruling 16: a supersession older than the MO's cutoff is left alone
-    const counts = (id: number, s: Successor) => changedAfterCutoff(this.lineage, tx, id, s, mo.bom_cutoff_at)
+    // rulings 16 + 24: on a legacy MO a supersession older than its cutoff is
+    // left alone; an MO created from the BOM has no cutoff
+    const counts = (id: number, s: Successor) => changedAfterCutoff(this.lineage, tx, id, s, mo.follows_bom ? null : mo.bom_cutoff_at)
 
     /** Move one line onto the row that replaced its row (steps 2 and 3). */
     const repoint = async (line: LineRow, to: CurrentRow, unRemove: boolean) => {

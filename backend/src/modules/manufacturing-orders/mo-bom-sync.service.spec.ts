@@ -348,8 +348,7 @@ describe('MoBomSyncService.syncZone', () => {
       mo: FOLLOWS,
       lines: [{ id: 1, bom_assembly_id: 10, qty: 2, line_seq: 0, removed_at: null, mark: 'RF10', rowQty: 2 }],
       current: [row(11, 'RF10', 20)],
-      // superseded before the cutoff → not repointed, but still covers row 11
-      successors: { 10: { kind: 'replaced', row: { ...row(11, 'RF10', 20), uploaded_at: new Date('2026-11-20T00:00:00Z') }, renameIds: [] } },
+      successors: { 10: { kind: 'replaced', row: row(11, 'RF10', 20), renameIds: [] } },
     })
     await svc.syncZone(SCOPE, 'eng1')
     expect(tx.mo_assembly_line.create).not.toHaveBeenCalled()
@@ -370,28 +369,46 @@ describe('MoBomSyncService.syncZone', () => {
   const BEFORE = new Date('2026-11-20T00:00:00Z')
   const AFTER = new Date('2026-11-28T00:00:00Z')
 
-  it('legacy MO: line on a row superseded before the cutoff → no repoint, sync is a no-op', async () => {
-    const { svc, writes } = setup({
+  // ruling 24: the time the line's OWN row was first superseded, not the current successor's upload
+  it('legacy MO: R superseded by R2 before the cutoff, R3 uploaded after → no repoint, sync is a no-op', async () => {
+    const { svc, writes, lineage } = setup({
       mo: LEGACY,
       lines: [{ id: 1, bom_assembly_id: 10, qty: 2, line_seq: 0, removed_at: null, mark: 'RF10', rowQty: 2 }],
-      current: [row(11, 'RF10', 20)],
-      successors: { 10: { kind: 'replaced', row: { ...row(11, 'RF10', 20), uploaded_at: BEFORE }, renameIds: [] } },
-      diffs: { '10>11': { identical: false, renamed: false, fields: [{ field: 'L', from: '6000', to: '6100' }], parts: [] } },
+      current: [row(30, 'RF10', 22)], // R3
+      successors: { 10: { kind: 'replaced', row: row(30, 'RF10', 22), renameIds: [] } },
+      supersededAt: { 10: BEFORE }, // R2's upload
+      diffs: { '10>30': { identical: false, renamed: false, fields: [{ field: 'L', from: '6000', to: '6100' }], parts: [] } },
     })
     expect(await svc.syncZone(SCOPE, 'eng1')).toEqual({ moId: 7, changed: false })
     expect(writes()).toEqual([])
+    expect(lineage.supersededAt).toHaveBeenCalledWith(expect.anything(), 10)
   })
 
-  it('legacy MO: superseded after the cutoff → repointed', async () => {
+  it('legacy MO: R superseded for the first time after the cutoff → repointed', async () => {
     const { svc, tx } = setup({
       mo: LEGACY,
       lines: [{ id: 1, bom_assembly_id: 10, qty: 2, line_seq: 0, removed_at: null, mark: 'RF10', rowQty: 2 }],
       current: [row(11, 'RF10', 20)],
-      successors: { 10: { kind: 'replaced', row: { ...row(11, 'RF10', 20), uploaded_at: AFTER }, renameIds: [] } },
+      successors: { 10: { kind: 'replaced', row: row(11, 'RF10', 20), renameIds: [] } },
+      supersededAt: { 10: AFTER },
       diffs: { '10>11': { identical: false, renamed: false, fields: [{ field: 'L', from: '6000', to: '6100' }], parts: [] } },
     })
     await svc.syncZone(SCOPE, 'eng1')
     expect(tx.mo_assembly_line.update).toHaveBeenCalledWith({ where: { id: 1 }, data: expect.objectContaining({ bom_assembly_id: 11 }) })
+  })
+
+  it('follows_bom MO: no cutoff at all — superseded "before" its cutoff (upload tx open at create) → still repointed', async () => {
+    const { svc, tx, lineage } = setup({
+      mo: FOLLOWS,
+      lines: [{ id: 1, bom_assembly_id: 10, qty: 2, line_seq: 0, removed_at: null, mark: 'RF10', rowQty: 2 }],
+      current: [row(11, 'RF10', 20)],
+      successors: { 10: { kind: 'replaced', row: row(11, 'RF10', 20), renameIds: [] } },
+      supersededAt: { 10: BEFORE },
+      diffs: { '10>11': { identical: false, renamed: false, fields: [{ field: 'L', from: '6000', to: '6100' }], parts: [] } },
+    })
+    await svc.syncZone(SCOPE, 'eng1')
+    expect(tx.mo_assembly_line.update).toHaveBeenCalledWith({ where: { id: 1 }, data: expect.objectContaining({ bom_assembly_id: 11 }) })
+    expect(lineage.supersededAt).not.toHaveBeenCalled()
   })
 
   it('legacy MO: a row dropped before the cutoff stays on its line; dropped after → removed', async () => {

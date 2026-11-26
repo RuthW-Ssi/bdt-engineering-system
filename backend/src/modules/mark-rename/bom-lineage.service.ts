@@ -10,7 +10,7 @@ import { partRenameChain, renameChain, type RenameRow } from './mark-alias'
 
 export type Scope = { projectId: number; zoneId: number; subZoneId: number | null }
 export type Slot = 'MAIN' | 'ACC' | null
-export type CurrentRow = { id: number; assembly_mark: string; slot: Slot; dispatch_id: number; source: 'PRE_SHOP' | 'BOM_UPLOAD'; qty: number; uploaded_at?: Date }
+export type CurrentRow = { id: number; assembly_mark: string; slot: Slot; dispatch_id: number; source: 'PRE_SHOP' | 'BOM_UPLOAD'; qty: number }
 export type Successor =
   | { kind: 'mo_owned' } // row is PRE_SHOP revision 0 (MO page)
   | { kind: 'current' } // row still ACTIVE
@@ -30,16 +30,17 @@ const key = (s: Scope, k = '') => `${s.projectId}:${s.zoneId}:${s.subZoneId ?? '
 export const isBomVersion = (d: DispatchKind) => d.source === 'BOM_UPLOAD' || (d.source === 'PRE_SHOP' && d.revision >= 1)
 const slotOf = (s: string | null): Slot => (s === 'MAIN' || s === 'ACC' ? s : null)
 
-/** Ruling 16: does a supersession count for an MO with this cutoff? Only when
- *  the dispatch that superseded the row was uploaded after the cutoff — the
- *  successor row's own dispatch, or for a dropped row the next BOM version.
- *  No cutoff, or a time not known → it counts. */
+/** Rulings 16 + 24: does a supersession count for a legacy MO with this
+ *  cutoff? Only when the row's OWN first supersession — the next BOM version
+ *  of its slot after its dispatch (supersededAt) — was uploaded after the
+ *  cutoff; a later successor's upload time doesn't matter. Callers pass no
+ *  cutoff for an MO created from the BOM. No cutoff, or no time → it counts. */
 export async function changedAfterCutoff(
   lineage: Pick<BomLineageService, 'supersededAt'>, db: Db, assemblyId: number, s: Successor, cutoff: Date | null | undefined,
 ): Promise<boolean> {
   if (s.kind !== 'replaced' && s.kind !== 'gone') return false
   if (!cutoff) return true
-  const at = s.kind === 'replaced' ? s.row.uploaded_at : await lineage.supersededAt(db, assemblyId)
+  const at = await lineage.supersededAt(db, assemblyId)
   return !at || at.getTime() > cutoff.getTime()
 }
 
@@ -56,14 +57,13 @@ export class BomLineageService {
     }
     const found = await db.bom_assembly.findMany({
       where: { status: 'ACTIVE', dispatch: { project_id: scope.projectId, zone_id: scope.zoneId, sub_zone_id: scope.subZoneId, status: { not: 'error' } } },
-      select: { id: true, assembly_mark: true, slot: true, dispatch_id: true, qty: true, dispatch: { select: { source: true, revision: true, upload_mode: true, uploaded_at: true } } },
+      select: { id: true, assembly_mark: true, slot: true, dispatch_id: true, qty: true, dispatch: { select: { source: true, revision: true, upload_mode: true } } },
       orderBy: { id: 'asc' },
     })
     const bom = found.filter(r => isBomVersion(r.dispatch))
     const rows: CurrentRow[] = bom.map(r => ({
       id: r.id, assembly_mark: r.assembly_mark, slot: slotOf(r.slot), dispatch_id: r.dispatch_id,
       source: r.dispatch.source as CurrentRow['source'], qty: r.qty == null ? 0 : Number(r.qty),
-      ...(r.dispatch.uploaded_at ? { uploaded_at: r.dispatch.uploaded_at } : {}),
     }))
     const separate = bom.some(r => r.slot != null || r.dispatch.upload_mode === 'separate')
     const fullIn = (slot: Slot) => rows.some(r => r.slot === slot && r.source === 'BOM_UPLOAD')

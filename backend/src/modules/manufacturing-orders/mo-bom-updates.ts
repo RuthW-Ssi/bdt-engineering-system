@@ -96,12 +96,14 @@ async function woMarkItems(db: Db, lineage: Lineage, moId: number, cutoff: Date 
   return { open, done }
 }
 
-/** The MO's BOM updates: decisions, DONE-WO information, unacknowledged
- *  History rows of kind BOM update (after bom_ack_at; all when never acked). */
-type MoRef = { id: number; bom_ack_at: Date | null; bom_cutoff_at?: Date | null }
+type MoRef = { id: number; bom_ack_at: Date | null; bom_ack_history_id?: number | null; follows_bom?: boolean; bom_cutoff_at?: Date | null }
+/** Rulings 16 + 24: the cutoff applies to legacy MOs only. */
+export const cutoffOf = (mo: { follows_bom?: boolean; bom_cutoff_at?: Date | null }) => (mo.follows_bom ? null : mo.bom_cutoff_at ?? null)
 
+/** The MO's BOM updates: decisions, DONE-WO information, unacknowledged
+ *  History rows of kind BOM update (see infoItems). */
 export async function bomUpdates(db: Db, lineage: Lineage, mo: MoRef): Promise<BomUpdates> {
-  const { open, done } = await woMarkItems(db, lineage, mo.id, mo.bom_cutoff_at, false)
+  const { open, done } = await woMarkItems(db, lineage, mo.id, cutoffOf(mo), false)
   const info = await infoItems(db, mo)
   return { decisions: open, done_wo_info: done, info, badge: open.length + info.length }
 }
@@ -109,17 +111,18 @@ export async function bomUpdates(db: Db, lineage: Lineage, mo: MoRef): Promise<B
 /** The MO list badge (ruling 22): open decisions + information — DONE WOs are
  *  never looked up. `cache`: one zone BOM / rename read shared by the list. */
 export async function bomBadge(db: Db, lineage: Lineage, mo: MoRef, cache?: LineageCache): Promise<number> {
-  const { open } = await woMarkItems(db, lineage, mo.id, mo.bom_cutoff_at, true, cache)
+  const { open } = await woMarkItems(db, lineage, mo.id, cutoffOf(mo), true, cache)
   return open.length + (await infoItems(db, mo)).length
 }
 
-/** Unacknowledged History rows of kind BOM update (after bom_ack_at; all when never acked). */
+/** Unacknowledged History rows of kind BOM update: id above the acked row
+ *  (bom_ack_at only for an ack without one); all when never acked. */
 async function infoItems(db: Db, mo: MoRef): Promise<InfoItem[]> {
   const rows = await db.mo_status_history.findMany({
     where: {
       mo_id: mo.id,
       OR: [{ reason: { startsWith: BOM_UPDATE_PREFIX } }, { reason: { startsWith: BOM_CREATE_PREFIX } }],
-      ...(mo.bom_ack_at ? { changed_at: { gt: mo.bom_ack_at } } : {}),
+      ...(mo.bom_ack_history_id != null ? { id: { gt: mo.bom_ack_history_id } } : mo.bom_ack_at ? { changed_at: { gt: mo.bom_ack_at } } : {}),
     },
     select: { id: true, from_status: true, to_status: true, reason: true, changed_by: true, changed_at: true },
     orderBy: [{ changed_at: 'asc' }, { id: 'asc' }],
@@ -128,7 +131,7 @@ async function infoItems(db: Db, mo: MoRef): Promise<InfoItem[]> {
   return rows.filter(r => r.from_status === r.to_status).map(r => ({ id: r.id, at: r.changed_at.toISOString(), by: r.changed_by, text: r.reason }))
 }
 
-/** Open WO decisions — MO Complete waits for 0 (decision 10). */
+/** Open WO decisions — MO Complete waits for 0 (decision 10). `cutoff`: cutoffOf(mo). */
 export async function openDecisionCount(db: Db, lineage: Lineage, moId: number, cutoff?: Date | null): Promise<number> {
   return (await woMarkItems(db, lineage, moId, cutoff, true)).open.length
 }
