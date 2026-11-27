@@ -123,7 +123,7 @@ export function BomUpdateModal({ moId, canWrite, operations = [], onClose }: {
     if (!removing) return
     setRemovePending(true)
     try {
-      await removeWoMark(removing.work_order_id, { bom_assembly_id: removing.bom_assembly_id, ...body })
+      await removeWoMark(removing.work_order_id, { bom_assembly_id: removing.bom_assembly_id, ...body, cascade: false })
       toast.success(`${removing.old_mark} removed from ${removing.wo_code}`)
       setRemoving(null)
       refresh()

@@ -1999,6 +1999,24 @@ describe('WorkOrdersService.removeMark', () => {
     expect(autoCreate.recomputeDuration).toHaveBeenCalledWith(prisma, 2)
   })
 
+  // QA 2026-11-27: the MO page's BOM update removes the mark from ONE WO only (decision 9)
+  it('cascade: false removes the mark from this WO only', async () => {
+    const wo = makeWo()
+    const siblingWos = [{ id: 2, marks: [
+      { id: 20, qty_done: null, bom_assembly: { assembly_mark: 'A', dispatch: { project_id: 1, zone_id: 1, sub_zone_id: null } } },
+      { id: 21, qty_done: null, bom_assembly: { assembly_mark: 'B', dispatch: { project_id: 1, zone_id: 1, sub_zone_id: null } } },
+    ] }]
+    const prisma = makePrisma(wo, siblingWos)
+    const svc = new WorkOrdersService(prisma, makeAutoCreate() as any, {} as any)
+    jest.spyOn(svc, 'findOne').mockResolvedValue({ id: 1 } as any)
+
+    await svc.removeMark(1, { bom_assembly_id: 100, reason: 'x', cascade: false } as any, 'tester')
+
+    expect(prisma.work_order_mark.update).toHaveBeenCalledTimes(1)
+    expect(prisma.work_order_mark.update).toHaveBeenCalledWith({ where: { id: 1 }, data: expect.objectContaining({ removed_by: 'tester' }) })
+    expect(prisma.work_order_event.create).not.toHaveBeenCalledWith({ data: expect.objectContaining({ work_order_id: 2 }) })
+  })
+
   it("does NOT cascade into a sibling's own last mark (would violate the last-mark invariant)", async () => {
     const wo = makeWo()
     const siblingWos = [

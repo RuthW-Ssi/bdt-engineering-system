@@ -3,7 +3,7 @@ import { fireEvent, render, screen, waitFor, within } from '@testing-library/rea
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { BomUpdateModal } from './BomUpdateModal'
 import { ackBomUpdates, getBomUpdates, type BomUpdates, type BomDecision } from '../../api/mo'
-import { acceptNewVersion, getWos } from '../../api/wo'
+import { acceptNewVersion, getWos, removeWoMark } from '../../api/wo'
 import { toast } from 'sonner'
 
 // MO follows the BOM (2026-11-26, wiki features/mo-bom-sync-plan.md §4): the
@@ -63,6 +63,15 @@ describe('BomUpdateModal', () => {
     expect(screen.getByText(/Removed from the BOM/)).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Accept BOM change for BUH1' })).toBeNull()
     expect(screen.getByRole('button', { name: 'Remove from WO' })).toBeEnabled()
+  })
+
+  it('Remove from WO removes the mark from that WO only (cascade: false)', async () => {
+    renderModal(updates({ decisions: [decision({ target_assembly_id: null, new_mark: null, new_qty: null, fields: [], parts: [], qty_done: 0 })], badge: 1 }))
+    fireEvent.click(await screen.findByRole('button', { name: 'Remove from WO' }))
+    fireEvent.change(await screen.findByPlaceholderText('Reason…'), { target: { value: 'dropped from BOM' } })
+    vi.mocked(removeWoMark).mockResolvedValue({} as Awaited<ReturnType<typeof removeWoMark>>)
+    fireEvent.click(screen.getByRole('button', { name: 'Remove' }))
+    await waitFor(() => expect(removeWoMark).toHaveBeenCalledWith(1, expect.objectContaining({ bom_assembly_id: 100, reason: 'dropped from BOM', cascade: false })))
   })
 
   it('last mark disables Remove', async () => {

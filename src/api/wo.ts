@@ -438,6 +438,7 @@ export async function woCancel(
 export interface RemoveMarkInput extends MarkQcBreakdownInput {
   bom_assembly_id: number
   reason: string
+  cascade?: boolean // false = this WO only (BOM update modal)
 }
 
 export async function removeWoMark(id: number, body: RemoveMarkInput): Promise<WoDetail> {

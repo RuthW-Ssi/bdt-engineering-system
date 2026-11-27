@@ -1102,7 +1102,8 @@ export class WorkOrdersService {
       await this.woAutoCreate.recomputeConsume(tx, id, userName)
       await this.woAutoCreate.recomputeParts(tx, wo.mo_id, id, userName)
 
-      const { siblings } = await this.loadRemoveMarkCascadeCandidates(tx, wo.mo_id, target.bom_assembly_id, id)
+      // cascade: false → this WO only (BOM update on the MO page, decision 9 — QA 2026-11-27)
+      const { siblings } = dto.cascade === false ? { siblings: [] as { woId: number; markId: number }[] } : await this.loadRemoveMarkCascadeCandidates(tx, wo.mo_id, target.bom_assembly_id, id)
       for (const sib of siblings) {
         await tx.work_order_mark.update({
           where: { id: sib.markId },

@@ -103,7 +103,8 @@ export function MoDetail() {
   // "เทียบกับ BOM" stays only for legacy MOs still holding MO-page pre-shop lines
   // (rev 0) — every other line follows the BOM by itself (2026-11-26), same rule as Complete
   const legacyCompare = (bomCmp?.rev0_lines ?? 0) > 0
-  const openDecisions = bomUpd?.decisions.length ?? 0
+  // marks (not WO rows) — the same count as the modal's "Needs a decision" cards (QA 2026-11-27)
+  const openDecisions = new Set((bomUpd?.decisions ?? []).map(d => d.bom_assembly_id)).size
   const bomBadge = bomUpd?.badge ?? 0
 
   async function applyStatus() {
