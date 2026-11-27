@@ -72,6 +72,24 @@ describe('BomUpdateModal', () => {
     expect(screen.getByText('Last mark — cancel the WO instead')).toBeInTheDocument()
   })
 
+  it('a quantity of 0 blocks Save and points to Remove from WO', async () => {
+    renderModal(updates({
+      decisions: [
+        decision({ qty_planned: 1, new_qty: 1 }),
+        decision({ work_order_id: 2, wo_code: 'WO-002', work_order_mark_id: 12, qty_planned: 1, new_qty: 1 }),
+      ],
+      badge: 2,
+    }))
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Accept BOM change for BUH1' })).toBeEnabled())
+    fireEvent.click(screen.getByRole('button', { name: 'Accept BOM change for BUH1' }))
+    const dialog = await screen.findByRole('dialog', { name: /Accept BOM change/ })
+    const b = within(dialog).getByLabelText('WO-002 quantity') as HTMLInputElement
+    fireEvent.change(b, { target: { value: '0' } })
+    expect(within(dialog).getByRole('button', { name: 'Save' })).toBeDisabled()
+    expect(within(dialog).getByText(/use Remove from WO/)).toBeInTheDocument()
+    expect(b.min).toBe('1')
+  })
+
   it('qty inputs block total above new qty', async () => {
     renderModal(updates({
       decisions: [

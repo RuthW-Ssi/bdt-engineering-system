@@ -644,7 +644,7 @@ export class WorkOrdersService {
   async done(id: number, dto: WoDoneDto, userName: string) {
     const wo = await this.prisma.work_order.findUnique({
       where: { id },
-      include: { marks: { where: { removed_at: null } } },
+      include: { marks: { where: { removed_at: null }, include: { bom_assembly: { select: { assembly_mark: true } } } } },
     })
     if (!wo) throw new NotFoundException(`WO ${id} not found`)
 
@@ -667,7 +667,9 @@ export class WorkOrdersService {
         planned: Number(m.qty_planned),
         v: Object.fromEntries(EDITABLE_PROGRESS_FIELDS.map((f) => [f, toNum(m[f]) ?? 0])) as Record<EditableProgressField, number>,
       }))
-      const ids = (rows: typeof saved) => rows.map((r) => r.m.bom_assembly_id).join(', ')
+      // messages name the mark (users don't know row ids); fall back to the id if not loaded
+      const markName = (m: { bom_assembly_id: number; bom_assembly?: { assembly_mark: string } | null }) => m.bom_assembly?.assembly_mark ?? String(m.bom_assembly_id)
+      const ids = (rows: typeof saved) => rows.map((r) => markName(r.m)).join(', ')
       const overField = saved.filter(({ v, planned }) => EDITABLE_PROGRESS_FIELDS.some((f) => v[f] > planned))
       if (overField.length > 0) {
         throw new BadRequestException(`Values cannot exceed Quantity for mark(s): ${ids(overField)}`)
@@ -682,12 +684,12 @@ export class WorkOrdersService {
       }
       const notPassed = wo.marks.filter((m) => toNum(m.qty_qc_passed) !== Number(m.qty_planned))
       if (notPassed.length > 0) {
-        throw new BadRequestException(`Every mark needs QC Passed = Quantity before completing: ${notPassed.map((m) => m.bom_assembly_id).join(', ')}`)
+        throw new BadRequestException(`Every mark needs QC Passed = Quantity before completing: ${notPassed.map(markName).join(', ')}`)
       }
       // Finish date per mark (2026-10-14, QA F-2) — required once QC is full.
       const noFinish = wo.marks.filter((m) => m.actual_finish == null)
       if (noFinish.length > 0) {
-        throw new BadRequestException(`Every mark needs a Finish Date before completing: ${noFinish.map((m) => m.bom_assembly_id).join(', ')}`)
+        throw new BadRequestException(`Every mark needs a Finish Date before completing: ${noFinish.map(markName).join(', ')}`)
       }
       const actuals = this.resolveActuals(dto, wo.plan_finish)
       await this.prisma.$transaction(async (tx) => {
@@ -1558,6 +1560,8 @@ export class WorkOrdersService {
     // Decision 14 (MO follows the BOM, 2026-11-26): every WO keeps its own qty
     // unless qty_by_wo gives a new one — the BOM qty is never copied onto a WO.
     const qtyByWo = new Map((dto.qty_by_wo ?? []).map(e => [e.work_order_id, Number(e.qty)]))
+    // a WO that no longer makes this mark is Remove from WO, never a 0-qty mark (QA dry run 2026-11-27)
+    if ([...qtyByWo.values()].some(q => !(q > 0))) throw new BadRequestException('จำนวนต้องมากกว่า 0 — ถ้าไม่ทำ mark นี้ใน WO นั้นแล้ว ให้กด Remove from WO')
     const inAccept = new Set([id, ...others.map(o => o.work_order_id)])
     // Ruling 21: a WO of the same MO + operation whose mark is already on the
     // target row shares the new BOM qty — qty_by_wo may set it too

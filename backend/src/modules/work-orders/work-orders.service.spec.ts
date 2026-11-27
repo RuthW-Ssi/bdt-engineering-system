@@ -595,6 +595,17 @@ describe('WorkOrdersService.acceptNewVersion (per-mark)', () => {
     expect(prisma.work_order_event.create.mock.calls[0][0].data.changes).toBeUndefined()
   })
 
+  // QA dry run 2026-11-27: qty 0 left a 0-qty mark on the WO that could never complete — use Remove from WO instead
+  it('qty_by_wo 0 → 400 telling the user to use Remove from WO, nothing written', async () => {
+    const mark = makeMark()
+    const latestAsm = { ...mark.bom_assembly, id: 200, dispatch_id: 20, qty: 8 }
+    const prisma = makePrisma(mark, latestAsm)
+    const svc = new WorkOrdersService(prisma, makeAutoCreate() as any, {} as any)
+    await expect(svc.acceptNewVersion(1, 'tester', { bom_assembly_id: 100, qty_by_wo: [{ work_order_id: 1, qty: 0 }] } as any))
+      .rejects.toThrow(new BadRequestException('จำนวนต้องมากกว่า 0 — ถ้าไม่ทำ mark นี้ใน WO นั้นแล้ว ให้กด Remove from WO'))
+    expect(prisma.work_order_mark.update).not.toHaveBeenCalled()
+  })
+
   it('re-points bom_assembly_id/bom_dispatch_id_snapshot/qty_planned (from qty_by_wo) on the target mark and recomputes duration', async () => {
     const mark = makeMark()
     const latestAsm = { ...mark.bom_assembly, id: 200, dispatch_id: 20, qty: 8 }
@@ -1332,6 +1343,14 @@ describe('WorkOrdersService.done (per-mark array)', () => {
     await svc.done(1, { ...ACTUALS } as any, 'tester')
     expect(prisma.work_order_mark.update).not.toHaveBeenCalled()
     expect(prisma.work_order.update).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ status: 'DONE' }) }))
+  })
+
+  it('without marks: the QC-gate message names the mark, not its row id', async () => {
+    const wo = makeWoWithMarks('IN_PROGRESS', [{ id: 1, bom_assembly_id: 100, bom_assembly: { assembly_mark: 'ESB-RF1' }, qty_planned: 5, qty_not_started: 0, qty_in_progress: 0, qty_done: 5, qty_qc_passed: 3, qty_rework: 0, qty_renew: 0, actual_finish: null } as any])
+    const svc = new WorkOrdersService(makePrisma(wo), makeAutoCreate() as any, {} as any)
+    await expect(svc.done(1, { ...ACTUALS } as any, 'tester')).rejects.toThrow(
+      new BadRequestException('Every mark needs QC Passed = Quantity before completing: ESB-RF1'),
+    )
   })
 
   // QA F-2 (2026-10-14): every mark needs its finish date before the WO completes.

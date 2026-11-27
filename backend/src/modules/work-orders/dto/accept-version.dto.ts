@@ -9,7 +9,7 @@ export class AcceptQtyByWoDto {
   work_order_id: number
 
   @IsNumber()
-  @Min(0)
+  @Min(0) // 0 reaches the service, which answers with the Remove-from-WO hint
   qty: number
 }
 

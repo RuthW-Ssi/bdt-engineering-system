@@ -280,8 +280,10 @@ function AcceptDialog({ group, seqOf, opName, onClose, onDone }: {
   // ask per-WO qty only when keeping every WO's qty would exceed the new BOM qty
   const askQty = newQty != null && ops.some(op => opTotal(op) > newQty)
   const over = newQty != null && ops.some(op => sumOp(op, entered) + hidden(op) > newQty)
-  const badInput = rows.some(w => qty[w.work_order_id] === '' || !Number.isInteger(entered(w)) || entered(w) < 0)
-  const maxFor = (w: QtyRow) => newQty == null ? undefined : Math.max(0, newQty - hidden(w.op) - (sumOp(w.op, entered) - entered(w)))
+  const badInput = rows.some(w => qty[w.work_order_id] === '' || !Number.isInteger(entered(w)) || entered(w) < 1)
+  // 0 is not a quantity: a WO that no longer makes this mark uses Remove from WO (QA dry run 2026-11-27)
+  const zeroQty = rows.some(w => qty[w.work_order_id] !== '' && entered(w) === 0)
+  const maxFor = (w: QtyRow) => newQty == null ? undefined : Math.max(1, newQty - hidden(w.op) - (sumOp(w.op, entered) - entered(w)))
   // the server asks one QC breakdown, for the WO the accept is sent from; a WO
   // already on the target row can't go below its Done here (final review T6)
   const belowDone = group.wos.filter(w => w.qty_done > Number(qty[w.work_order_id] || 0))
@@ -335,13 +337,14 @@ function AcceptDialog({ group, seqOf, opName, onClose, onDone }: {
                 <label key={w.work_order_id} className="flex items-center" style={{ gap: 10, fontSize: 12.5, marginBottom: 6 }}>
                   <span style={{ fontFamily: 'var(--font-mono)', fontWeight: 700, width: 130 }}>{w.wo_code}</span>
                   <span style={{ color: 'var(--color-chrome-400)', flex: 1 }}>{w.onTarget ? 'already on the new BOM row' : opName(w.work_order_id)} · now {w.qty_planned} · done {w.qty_done}</span>
-                  <input type="number" min={0} step={1} max={max} aria-label={`${w.wo_code} quantity`} value={qty[w.work_order_id]}
+                  <input type="number" min={1} step={1} max={max} aria-label={`${w.wo_code} quantity`} value={qty[w.work_order_id]}
                     onChange={e => setQty(q => ({ ...q, [w.work_order_id]: e.target.value }))}
                     style={{ width: 80, padding: '5px 8px', fontSize: 13, borderRadius: 4, border: `1px solid ${tooMuch ? 'var(--color-ssi-600)' : 'var(--color-chrome-200)'}` }} />
                 </label>
               )
             })}
             {over && <div style={{ fontSize: 11.5, color: 'var(--color-ssi-600)' }}>Total must not be above {newQty}</div>}
+            {zeroQty && <div style={{ fontSize: 11.5, color: 'var(--color-ssi-600)' }}>Quantity must be at least 1 — to take this mark off a WO, close this and use Remove from WO</div>}
           </div>
         )}
         {targetBelowDone.map(w => <div key={w.work_order_id} style={{ fontSize: 11.5, color: 'var(--color-ssi-600)', marginBottom: 6 }}>{w.wo_code} is below its Done ({w.qty_done}) — change it on that WO first</div>)}
