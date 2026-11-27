@@ -500,7 +500,7 @@ describe('MoBomSyncService.renameUndone', () => {
     expect(prisma.mo_status_history.create).toHaveBeenCalledTimes(1)
     const data = prisma.mo_status_history.create.mock.calls[0][0].data
     expect(data).toMatchObject({ mo_id: 95, from_status: 'IN_PROGRESS', to_status: 'IN_PROGRESS', changed_by: 'eng1' })
-    expect(data.reason).toMatch(/^อัปเดตตาม BOM Full shop .+: ยกเลิกจับคู่ชื่อ mark TC-OLD7 → TC-CO3 · ลบ TC-OLD7$/)
+    expect(data.reason).toMatch(/^อัปเดตตาม BOM Full shop .+: ยกเลิกจับคู่ชื่อ mark TC-OLD7 กับ TC-CO3 · ลบ TC-OLD7$/)
   })
 
   it('no MO → nothing written', async () => {

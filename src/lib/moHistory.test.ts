@@ -90,4 +90,11 @@ describe('historyView', () => {
       parts: [{ action: 'remove', part_mark: 'p9', changes: [] }, { action: 'change', part_mark: 'p1', changes: [{ field: 'Profile', from: 'H300', to: 'H350' }] }] }])
     expect(v.lines).toEqual(['ลบ BUH7', 'ประเภท MO: Full shop (เดิม Pre-shop)', 'Rev.1 → Rev.2'])
   })
+
+  it('a rename undo shows as plain lines, not a phantom mark card', () => {
+    const v = historyView(row('อัปเดตตาม BOM Full shop upload 1: ยกเลิกจับคู่ชื่อ mark TC-OLD7 กับ TC-CO3 · ลบ TC-OLD7'))
+    expect(v.kind).toBe('bomupdate')
+    expect(v.groups).toEqual([])
+    expect(v.lines).toEqual(['ยกเลิกจับคู่ชื่อ mark TC-OLD7 กับ TC-CO3', 'ลบ TC-OLD7'])
+  })
 })

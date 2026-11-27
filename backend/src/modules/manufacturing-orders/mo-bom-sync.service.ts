@@ -225,7 +225,7 @@ export class MoBomSyncService {
     if (!line) return false
     const { kind, label } = await bomVersionLabel(this.prisma, scope)
     await this.prisma.mo_status_history.create({ data: { mo_id: mo.id, from_status: mo.status, to_status: mo.status, changed_by: actor,
-      reason: `อัปเดตตาม BOM ${kind} ${label}: ยกเลิกจับคู่ชื่อ mark ${pair.from} → ${pair.to} · ลบ ${pair.from}` } })
+      reason: `อัปเดตตาม BOM ${kind} ${label}: ยกเลิกจับคู่ชื่อ mark ${pair.from} กับ ${pair.to} · ลบ ${pair.from}` } })
     return true
   }
 
