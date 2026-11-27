@@ -210,6 +210,25 @@ export class MoBomSyncService {
     return { moId, changed: wrote }
   }
 
+  /** Engineering undid the assembly rename `from` → `to` (live test bug 2,
+   *  2026-11-27). The sync already left the line on `to` and `from` with no
+   *  line; this records the undo on the MO (a "BOM update" History row, shown
+   *  in the info list) when its MO has a live line on `to`. Returns whether a row was written. */
+  async renameUndone(scope: Scope, pair: { from: string; to: string }, actor: string): Promise<boolean> {
+    const mo = await this.prisma.manufacturing_order.findFirst({
+      where: { kind: 'ASSEMBLY', status: { not: 'CANCELLED' }, project_id: scope.projectId, zone_id: scope.zoneId, sub_zone_id: scope.subZoneId },
+      select: { id: true, status: true },
+      orderBy: { id: 'desc' },
+    })
+    if (!mo) return false
+    const line = await this.prisma.mo_assembly_line.findFirst({ where: { mo_id: mo.id, removed_at: null, bom_assembly: { assembly_mark: pair.to } }, select: { id: true } })
+    if (!line) return false
+    const { kind, label } = await bomVersionLabel(this.prisma, scope)
+    await this.prisma.mo_status_history.create({ data: { mo_id: mo.id, from_status: mo.status, to_status: mo.status, changed_by: actor,
+      reason: `อัปเดตตาม BOM ${kind} ${label}: ยกเลิกจับคู่ชื่อ mark ${pair.from} → ${pair.to} · ลบ ${pair.from}` } })
+    return true
+  }
+
   /** `เพิ่ม <mark> (ชุด n, <values>)` + one part line each — the NEW_MARK format. */
   private async newMarkLines(tx: Tx, assemblyId: number, qty: number): Promise<string[]> {
     const a = await loadAsmSnapshot(tx, assemblyId)

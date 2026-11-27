@@ -264,7 +264,8 @@ export class MarkRenameService {
         changes: [{ field: r.kind === 'ASSEMBLY' ? 'ชื่อ mark' : 'ชื่อ part', old: r.to_mark, new: r.from_mark }, ...changes] as unknown as Prisma.InputJsonValue,
       } })
     })
-    await afterBomChange(this.moSync, { projectId: r.project_id, zoneId: r.zone_id, subZoneId: r.sub_zone_id }, userName, this.logger)
+    await afterBomChange(this.moSync, { projectId: r.project_id, zoneId: r.zone_id, subZoneId: r.sub_zone_id }, userName, this.logger,
+      r.kind === 'ASSEMBLY' ? { from: r.from_mark, to: r.to_mark } : undefined)
     return this.list(dispatchId)
   }
 

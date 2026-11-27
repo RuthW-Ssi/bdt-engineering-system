@@ -476,3 +476,42 @@ describe('MoBomSyncService.syncZone', () => {
     expect(reasons()[0]).toContain('ลบ RF10 (รวมกับ RF18)')
   })
 })
+
+// Live test bug 2 (2026-11-27): Engineering's rename undo leaves a trace on the MO.
+describe('MoBomSyncService.renameUndone', () => {
+  function make(mo: { id: number; status: string } | null, line: { id: number } | null) {
+    const prisma = {
+      manufacturing_order: { findFirst: jest.fn().mockResolvedValue(mo) },
+      mo_assembly_line: { findFirst: jest.fn().mockResolvedValue(line) },
+      mo_status_history: { create: jest.fn().mockResolvedValue({}) },
+      bom_dispatch: { findMany: jest.fn().mockResolvedValue([{ id: 145, source: 'BOM_UPLOAD', revision: 0 }]) },
+      bom_assembly: { findMany: jest.fn().mockResolvedValue([]) },
+    }
+    const svc = new MoBomSyncService(prisma as never, {} as never, {} as never)
+    return { svc, prisma }
+  }
+  const PAIR = { from: 'TC-OLD7', to: 'TC-CO3' }
+
+  it('undo → one history row with that text', async () => {
+    const { svc, prisma } = make({ id: 95, status: 'IN_PROGRESS' }, { id: 400 })
+    await svc.renameUndone(SCOPE, PAIR, 'eng1')
+    expect(prisma.manufacturing_order.findFirst.mock.calls[0][0].where).toEqual({ kind: 'ASSEMBLY', status: { not: 'CANCELLED' }, project_id: 1, zone_id: 2, sub_zone_id: null })
+    expect(prisma.mo_assembly_line.findFirst.mock.calls[0][0].where).toEqual({ mo_id: 95, removed_at: null, bom_assembly: { assembly_mark: 'TC-CO3' } })
+    expect(prisma.mo_status_history.create).toHaveBeenCalledTimes(1)
+    const data = prisma.mo_status_history.create.mock.calls[0][0].data
+    expect(data).toMatchObject({ mo_id: 95, from_status: 'IN_PROGRESS', to_status: 'IN_PROGRESS', changed_by: 'eng1' })
+    expect(data.reason).toMatch(/^อัปเดตตาม BOM Full shop .+: ยกเลิกจับคู่ชื่อ mark TC-OLD7 → TC-CO3 · ลบ TC-OLD7$/)
+  })
+
+  it('no MO → nothing written', async () => {
+    const { svc, prisma } = make(null, { id: 400 })
+    await svc.renameUndone(SCOPE, PAIR, 'eng1')
+    expect(prisma.mo_status_history.create).not.toHaveBeenCalled()
+  })
+
+  it('no live line on the new mark → nothing written', async () => {
+    const { svc, prisma } = make({ id: 95, status: 'IN_PROGRESS' }, null)
+    await svc.renameUndone(SCOPE, PAIR, 'eng1')
+    expect(prisma.mo_status_history.create).not.toHaveBeenCalled()
+  })
+})
