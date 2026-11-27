@@ -110,7 +110,7 @@ describe('MoBomSyncService.syncZone', () => {
     expect(line).toMatchObject({ id: 1, bom_assembly_id: 10, bom_assembly: { assembly_mark: 'RF10' } })
     expect(now).toMatchObject({ assembly_id: 11 })
     expect([qty, dispatchId, actor]).toEqual([2, 20, 'eng1'])
-    expect(moService.switchToBomVersion.mock.calls[0][12]).toEqual({ openWosOnly: true }) // T3: closed WOs stay put
+    expect(moService.switchToBomVersion.mock.calls[0][12]).toEqual({ bomSync: true }) // DONE WOs repoint silently, CANCELLED stay put (live test bug 1)
     expect(tx.mo_status_history.create).not.toHaveBeenCalled()
     expect(moService.bumpRevision).not.toHaveBeenCalled()
     expect(tx.$queryRaw).toHaveBeenCalled() // MO row locked

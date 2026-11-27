@@ -1844,30 +1844,108 @@ describe('ManufacturingOrderService — removed lines', () => {
   })
 })
 
-// Final review T3: the sync's identical switch never moves marks of DONE /
-// CANCELLED WOs (no EDIT event on a closed WO); linkBom keeps moving all.
-describe('ManufacturingOrderService.switchToBomVersion — openWosOnly', () => {
-  function make() {
+// Live test bug 1 (2026-11-27): the sync's identical switch (bomSync) moves the
+// marks of DONE WOs too — same piece, only the row id changed — but never
+// recomputes or writes an EDIT event on them; CANCELLED WOs stay put; linkBom
+// keeps moving every WO as before.
+describe('ManufacturingOrderService.switchToBomVersion — bomSync', () => {
+  function make(marks: unknown[] = [], woParts: unknown[] = []) {
+    const parts = [{ id: 501, part: { part_mark: 'p1' } }]
+    const newParts = [{ id: 601, part: { part_mark: 'p1' } }]
     const tx: any = {
-      bom_assembly_part: { findMany: jest.fn().mockResolvedValue([]) },
-      work_order_mark: { findMany: jest.fn().mockResolvedValue([]), updateMany: jest.fn() },
-      work_order_part: { findMany: jest.fn().mockResolvedValue([]) },
+      bom_assembly_part: { findMany: jest.fn().mockImplementation(({ where }: any) => Promise.resolve(where.assembly_id === 10 ? parts : newParts)) },
+      work_order_mark: { findMany: jest.fn().mockResolvedValue(marks), updateMany: jest.fn() },
+      work_order_part: { findMany: jest.fn().mockResolvedValue(woParts), update: jest.fn(), delete: jest.fn() },
+      work_order_event: { create: jest.fn() },
       mo_assembly_line: { update: jest.fn() },
     }
-    const svc = new ManufacturingOrderService({} as any, {} as any, {} as any, {} as any, {} as any, {} as any)
-    return { svc, tx }
+    const woAuto = { recomputeParts: jest.fn(), recomputeDuration: jest.fn() }
+    const svc = new ManufacturingOrderService({} as any, {} as any, {} as any, {} as any, woAuto as any, {} as any)
+    return { svc, tx, woAuto }
   }
   const line = { id: 1, qty: 2, bom_assembly_id: 10, bom_assembly: { assembly_mark: 'RF10' } }
+  const sync = (svc: ManufacturingOrderService, tx: unknown) =>
+    svc.switchToBomVersion(tx as any, 7, line, { qty: 2, parts: [] }, { assembly_id: 11, parts: [] }, 2, 20, 'eng', undefined, undefined, undefined, undefined, { bomSync: true })
 
-  it('openWosOnly → only marks of open WOs are moved', async () => {
-    const { svc, tx } = make()
-    await svc.switchToBomVersion(tx, 7, line, { qty: 2, parts: [] }, { assembly_id: 11, parts: [] }, 2, 20, 'eng', undefined, undefined, undefined, undefined, { openWosOnly: true })
-    expect(tx.work_order_mark.findMany.mock.calls[0][0].where).toEqual({ bom_assembly_id: 10, removed_at: null, work_order: { mo_id: 7, status: { notIn: ['DONE', 'CANCELLED'] } } })
+  it('sync identical moves DONE WO mark, no event/recompute on it', async () => {
+    const marks = [{ id: 81, work_order_id: 1, work_order: { status: 'DONE' } }, { id: 82, work_order_id: 2, work_order: { status: 'IN_PROGRESS' } }]
+    const woParts = [{ id: 91, work_order_id: 1, bom_assembly_part_id: 501, updated_by: 'x', work_order: { wo_code: 'WO-1' } }, { id: 92, work_order_id: 2, bom_assembly_part_id: 501, updated_by: null, work_order: { wo_code: 'WO-2' } }]
+    const { svc, tx, woAuto } = make(marks, woParts)
+    await sync(svc, tx)
+    expect(tx.work_order_mark.findMany.mock.calls[0][0].where).toEqual({ bom_assembly_id: 10, removed_at: null, work_order: { mo_id: 7, status: { not: 'CANCELLED' } } })
+    expect(tx.work_order_mark.updateMany).toHaveBeenCalledWith({ where: { id: { in: [81, 82] } }, data: { bom_assembly_id: 11, bom_dispatch_id_snapshot: 20 } })
+    expect(tx.work_order_part.update).toHaveBeenCalledWith({ where: { id: 91 }, data: { bom_assembly_part_id: 601 } }) // the DONE WO's part row follows
+    expect(tx.work_order_part.update).toHaveBeenCalledWith({ where: { id: 92 }, data: { bom_assembly_part_id: 601 } })
+    expect(woAuto.recomputeParts.mock.calls.map(c => c[2])).toEqual([2])
+    expect(woAuto.recomputeDuration.mock.calls.map(c => c[1])).toEqual([2])
+    expect(tx.work_order_event.create.mock.calls.map(c => c[0].data.work_order_id)).toEqual([2])
   })
 
   it('default (linkBom) → every WO of the MO, as before', async () => {
     const { svc, tx } = make()
     await svc.switchToBomVersion(tx, 7, line, { qty: 2, parts: [] }, { assembly_id: 11, parts: [] }, 2, 20, 'eng')
     expect(tx.work_order_mark.findMany.mock.calls[0][0].where).toEqual({ bom_assembly_id: 10, removed_at: null, work_order: { mo_id: 7 } })
+  })
+})
+
+// Live test bug 1 (2026-11-27): a mark left on a replaced row (a changed mark on
+// a DONE WO, information only — decision 15 — or a pending decision) still counts
+// for the MO line now on its successor: QC gate, progress chips, WO remaining.
+describe('ManufacturingOrderService — marks on a replaced row count for the line', () => {
+  const OPS = [{ id: 101, sequence: 10, op_code: 'OP-FITUP-01', name: 'Fit-Up' }]
+  const LINE = { id: 1, line_seq: 0, bom_assembly_id: 200, qty: '5', bom_assembly: { assembly_mark: 'RA2', name: null, qty: '5', dispatch: { project: { name: 'P' }, zone: { label: 'Z' }, sub_zone: null, source: 'PRE_SHOP', revision: 2 }, assembly_parts: [] } }
+  const WO = (id: number, status: string) => ({ id, wo_code: `WO-${id}`, status, sequence: 10, source_routing_op_id: 101 })
+  // DONE WO-143: RA2 6 on the old row 100 (rev 1), QC 6; row 100 → 200 (qty 6 → 5); row 300 gone
+  const DONE_OLD = { bom_assembly_id: 100, qty_planned: '6', qty_not_started: '0', qty_in_progress: '0', qty_done: '6', qty_qc_passed: '6', qty_rework: '0', qty_renew: '0', actual_finish: null, work_order: WO(143, 'DONE') }
+  const GONE = { ...DONE_OLD, bom_assembly_id: 300, work_order: WO(144, 'DONE') }
+  function make(marks: unknown[]) {
+    const prisma: any = {
+      manufacturing_order: { findUnique: jest.fn().mockResolvedValue({ id: 91, mo_code: 'MO-P2600068', status: 'IN_PROGRESS', kind: 'ASSEMBLY', shop_type: 'PRE_SHOP', has_preshop_op: false, routing_template_id: 17, follows_bom: true }) },
+      mrp_routing_workcenter: { findMany: jest.fn().mockResolvedValue(OPS) },
+      mo_assembly_line: { findMany: jest.fn().mockResolvedValue([LINE]), count: jest.fn().mockResolvedValue(0) },
+      work_order_mark: { findMany: jest.fn().mockImplementation(({ where }: any) => Promise.resolve(
+        (marks as any[]).filter(m => where.work_order.source_routing_op_id === undefined || m.work_order.source_routing_op_id === where.work_order.source_routing_op_id))) },
+      bom_mark_rename: { findMany: jest.fn().mockResolvedValue([]) },
+    }
+    const lineage = {
+      successorOf: jest.fn(async (_db: unknown, id: number) => (id === 100 ? { kind: 'replaced', row: { id: 200 }, renameIds: [] } : id === 300 ? { kind: 'gone' } : { kind: 'current' })),
+      currentZoneBom: jest.fn(), diffRows: jest.fn(), supersededAt: jest.fn(),
+    }
+    const svc = new ManufacturingOrderService(prisma, { log: jest.fn() } as any, {} as any, { allocationBreakdown: jest.fn().mockResolvedValue([]) } as any, {} as any, {} as any, undefined as any, undefined as any, lineage as any)
+    return { svc, prisma, lineage }
+  }
+
+  it('qcShortfalls counts QC of a DONE WO mark on a predecessor row', async () => {
+    expect(await make([DONE_OLD]).svc.qcShortfalls(91)).toEqual([])
+  })
+
+  it('a gone mark on a DONE WO counts for no line (its line is removed)', async () => {
+    expect(await make([GONE]).svc.qcShortfalls(91)).toEqual([{ assembly_mark: 'RA2', operation: '010 Fit-Up', passed: 0, need: 5 }])
+  })
+
+  it('getAssemblies progress + wo_remaining count predecessor-row marks', async () => {
+    const { svc } = make([DONE_OLD])
+    const [r] = await svc.getAssemblies(91, 101)
+    expect(r.progress[0]).toMatchObject({ sequence: 10, need: 5, qc_passed: 6 })
+    expect(r.progress[0].wos.map((w: any) => w.wo_code)).toEqual(['WO-143'])
+    expect(r.wo_remaining).toBe(0) // 6 already planned on the old row ≥ 5 — same as computeMarkBudget
+  })
+
+  it('wo_remaining: a pending mark on an open WO holds its qty, a mark of another operation does not', async () => {
+    const open = { ...DONE_OLD, qty_planned: '3', qty_qc_passed: '0', work_order: WO(150, 'IN_PROGRESS') }
+    const otherOp = { ...DONE_OLD, bom_assembly_id: 200, qty_planned: '4', work_order: { ...WO(151, 'IN_PROGRESS'), source_routing_op_id: 999, sequence: 30 } }
+    const { svc } = make([open, otherOp])
+    const [r] = await svc.getAssemblies(91, 101)
+    expect(r.wo_remaining).toBe(2)
+  })
+
+  it('MO Complete passes in the C7 scenario (open decisions 0, DONE WO on old row with full QC)', async () => {
+    const { svc, prisma } = make([DONE_OLD])
+    jest.spyOn(svc, 'openDecisionCount').mockResolvedValue(0)
+    const tx = { manufacturing_order: { update: jest.fn() }, mo_status_history: { create: jest.fn() } }
+    prisma.$transaction = jest.fn((cb: (t: unknown) => unknown) => cb(tx))
+    jest.spyOn(svc, 'findOne').mockResolvedValue({} as any)
+    await svc.changeStatus(91, { to_status: 'DONE', reason: 'done', actual_start: '2026-11-20T01:00:00Z', actual_finish: '2026-11-21T05:00:00Z' } as any, 1, 'tao')
+    expect(tx.manufacturing_order.update).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ status: 'DONE' }) }))
   })
 })

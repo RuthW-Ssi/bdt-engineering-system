@@ -106,10 +106,10 @@ export class MoBomSyncService {
       const qty = lineQty === num(line.bom_assembly.qty) ? to.qty : Math.min(lineQty, to.qty)
       const diff = await this.lineage.diffRows(tx, line.bom_assembly_id, to.id)
       if (diff.identical) {
-        // same data, new row id → line + WO marks + WO parts move silently
-        // (marks of DONE / CANCELLED WOs stay on their row — no EDIT on a closed WO, final review T3)
+        // same data, new row id → line + WO marks + WO parts move silently —
+        // DONE WOs too (same piece; no recompute / EDIT on them), CANCELLED stay (live test bug 1)
         await this.mo.switchToBomVersion(tx, moId, line, { qty: num(line.bom_assembly.qty), parts: [] }, { assembly_id: to.id, parts: [] }, qty, to.dispatch_id, actor,
-          undefined, undefined, undefined, undefined, { openWosOnly: true })
+          undefined, undefined, undefined, undefined, { bomSync: true })
         if (unRemove) {
           await tx.mo_assembly_line.update({ where: { id: line.id }, data: { removed_at: null, removed_reason: null } })
           items.push(...(await this.newMarkLines(tx, to.id, qty)))

@@ -2,7 +2,7 @@ import { BadRequestException, Injectable, NotFoundException } from '@nestjs/comm
 import { Prisma } from '@prisma/client'
 import { computeActivityDurationRaw } from './activity-duration.util'
 import { opBelongsToMo } from '../manufacturing-orders/preshop/preshop-op'
-import { BomLineageService } from '../mark-rename/bom-lineage.service'
+import { BomLineageService, lineRowResolver } from '../mark-rename/bom-lineage.service'
 import { evalFormulaExpr } from './consume-formula.util'
 
 /**
@@ -446,13 +446,8 @@ export class WorkOrderAutoCreateService {
       },
       select: { bom_assembly_id: true, qty_planned: true },
     })
-    const successorIs = new Map<number, Promise<boolean>>()
-    for (const m of pending) {
-      if (!successorIs.has(m.bom_assembly_id)) {
-        successorIs.set(m.bom_assembly_id, this.lineage.successorOf(client, m.bom_assembly_id).then(s => s.kind === 'replaced' && s.row.id === bomAssemblyId))
-      }
-      if (await successorIs.get(m.bom_assembly_id)) committed += Number(m.qty_planned)
-    }
+    const rowOf = await lineRowResolver(this.lineage, client, pending.map(m => m.bom_assembly_id), [bomAssemblyId])
+    for (const m of pending) if (rowOf(m.bom_assembly_id) === bomAssemblyId) committed += Number(m.qty_planned)
 
     return { total, committed, remaining: Math.max(0, total - committed) }
   }

@@ -44,6 +44,27 @@ export async function changedAfterCutoff(
   return !at || at.getTime() > cutoff.getTime()
 }
 
+/** Which MO line row each WO-mark row counts for (2026-11-27, live test bug
+ *  1). A mark left on a row the BOM replaced — a changed mark on a DONE WO
+ *  (information only, decision 15) or one still waiting for a decision —
+ *  belongs to the line now on that row's successor, so QC, progress and the
+ *  WO budget count it there. A row that is a line row, or whose successor is
+ *  no line row (gone, a legacy line still on its old row), maps to itself.
+ *  One successor lookup per distinct non-line row. */
+export async function lineRowResolver(
+  lineage: Pick<BomLineageService, 'successorOf'>, db: Db,
+  markRowIds: Iterable<number>, lineRowIds: Iterable<number>, cache?: LineageCache,
+): Promise<(markRowId: number) => number> {
+  const lineRows = new Set(lineRowIds)
+  const moved = new Map<number, number>()
+  for (const id of new Set(markRowIds)) {
+    if (lineRows.has(id)) continue
+    const s = await lineage.successorOf(db, id, cache)
+    if (s.kind === 'replaced' && lineRows.has(s.row.id)) moved.set(id, s.row.id)
+  }
+  return id => moved.get(id) ?? id
+}
+
 @Injectable()
 export class BomLineageService {
   /** ACTIVE rows of the scope's BOM versions (status ≠ error). allFullShop: no

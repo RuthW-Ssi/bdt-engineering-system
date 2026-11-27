@@ -28,7 +28,7 @@ import { followRenames, partRenameChain, scopeKey, type RenameRow } from '../mar
 import { planPartRepoint } from '../mark-rename/part-repoint'
 import { uploadNumbersOf } from '../bom-upload/upload-number'
 // MO follows the BOM (2026-11-26, wiki features/mo-bom-sync-plan.md)
-import { BomLineageService, newLineageCache } from '../mark-rename/bom-lineage.service'
+import { BomLineageService, lineRowResolver, newLineageCache } from '../mark-rename/bom-lineage.service'
 import { bomBadge, bomUpdates, cutoffOf, openDecisionCount, BOM_ACK_REASON, type BomUpdates } from './mo-bom-updates'
 import { bomVersionLabel } from './bom-version-label'
 
@@ -472,9 +472,9 @@ export class ManufacturingOrderService {
   // ── Assemblies tab: lines + total + remaining + allocation breakdown ────────
   // `operationId`, when given, adds `wo_remaining` per line — qty of this
   // mark still unplanned for THAT operation within THIS mo, after sibling
-  // work orders of the same operation. Mirrors WoAutoCreateService's private
-  // computeMarkBudget() (inlined here, not imported, to avoid a cross-module
-  // dependency for one read-only query) — kept in sync manually if that
+  // work orders of the same operation, marks still on a row the line's row
+  // replaced included. Mirrors WoAutoCreateService.computeMarkBudget() (both
+  // map rows through lineRowResolver) — kept in sync manually if that
   // logic changes. Distinct from the always-present `remaining` field above,
   // which is the mark's cross-MO allocation remainder, not operation-scoped.
   async getAssemblies(id: number, operationId?: number) {
@@ -505,10 +505,17 @@ export class ManufacturingOrderService {
       },
       orderBy: { work_order: { wo_code: 'asc' } },
     })
+    // the operation's marks for wo_remaining (CANCELLED WOs have no live mark — cancel removes them)
+    const opMarks = operationId === undefined ? [] : await this.prisma.work_order_mark.findMany({
+      where: { removed_at: null, work_order: { mo_id: id, source_routing_op_id: operationId, status: { not: 'CANCELLED' } } },
+      select: { bom_assembly_id: true, qty_planned: true },
+    })
+    // a mark left on a row the BOM replaced counts for the line on its successor (live test bug 1)
+    const rowOf = await lineRowResolver(this.lineage, this.prisma, [...woMarks, ...opMarks].map(m => m.bom_assembly_id), lines.map(l => l.bom_assembly_id), newLineageCache())
     const n = (v: unknown) => (v == null ? null : Number(v))
     const progressOf = (bomAssemblyId: number, need: number) => ops.map(op => {
       const wos = woMarks
-        .filter(m => m.bom_assembly_id === bomAssemblyId && m.work_order.sequence === op.sequence)
+        .filter(m => rowOf(m.bom_assembly_id) === bomAssemblyId && m.work_order.sequence === op.sequence)
         .map(m => ({
           wo_id: m.work_order.id, wo_code: m.work_order.wo_code, status: m.work_order.status, qty_planned: Number(m.qty_planned),
           qty_not_started: n(m.qty_not_started), qty_in_progress: n(m.qty_in_progress), qty_done: n(m.qty_done),
@@ -536,15 +543,9 @@ export class ManufacturingOrderService {
         const allocated = breakdown.reduce((s, b) => s + b.qty, 0)
         let wo_remaining: number | null = null
         if (operationId !== undefined) {
-          const committed = await this.prisma.work_order_mark.aggregate({
-            where: {
-              bom_assembly_id: line.bom_assembly_id,
-              removed_at: null,
-              work_order: { mo_id: id, source_routing_op_id: operationId },
-            },
-            _sum: { qty_planned: true },
-          })
-          wo_remaining = Math.max(0, Number(line.qty) - Number(committed._sum.qty_planned ?? 0))
+          // = computeMarkBudget: the line's own row + rows it replaced (pending / DONE-WO marks)
+          const committed = opMarks.filter(m => rowOf(m.bom_assembly_id) === line.bom_assembly_id).reduce((t, m) => t + Number(m.qty_planned), 0)
+          wo_remaining = Math.max(0, Number(line.qty) - committed)
         }
         return {
           id: line.id,
@@ -733,7 +734,10 @@ export class ManufacturingOrderService {
     partMap?: { from: string; to: string | null }[], // old part mark → new (renamed parts, 2026-10-09); default: same name
     partAlias?: (m: string) => { mark: string; renameIds: number[] }[], // the full forward PART rename chain, nearest hop first (2026-10-21, fix round 2: furthest-present-wins)
     used?: number[], // bom_mark_rename ids used by this switch (2026-10-21) — caller marks them used_at
-    opts?: { openWosOnly?: boolean }, // the BOM sync (final review T3): marks of DONE / CANCELLED WOs stay where they are
+    // the BOM sync's identical switch (live test bug 1, 2026-11-27): CANCELLED WOs
+    // stay put; a DONE WO's marks + part rows move too (same piece, new row id)
+    // but it gets no recompute and no EDIT event — nothing changed on a finished WO
+    opts?: { bomSync?: boolean },
   ): Promise<string[]> {
     const oldMark = line.bom_assembly.assembly_mark
     const mark = now.assembly_mark ?? oldMark
@@ -755,10 +759,11 @@ export class ManufacturingOrderService {
     const target = (m: string) => partTarget(m).mark
 
     const woMarks = await tx.work_order_mark.findMany({
-      where: { bom_assembly_id: line.bom_assembly_id, removed_at: null, work_order: { mo_id: moId, ...(opts?.openWosOnly ? { status: { notIn: ['DONE', 'CANCELLED'] } } : {}) } },
-      select: { id: true, work_order_id: true },
+      where: { bom_assembly_id: line.bom_assembly_id, removed_at: null, work_order: { mo_id: moId, ...(opts?.bomSync ? { status: { not: 'CANCELLED' } } : {}) } },
+      select: { id: true, work_order_id: true, work_order: { select: { status: true } } },
     })
     const woIds = [...new Set(woMarks.map(w => w.work_order_id))]
+    const quiet = new Set(opts?.bomSync ? woMarks.filter(w => w.work_order?.status === 'DONE').map(w => w.work_order_id) : [])
     const woParts = woIds.length
       ? await tx.work_order_part.findMany({ where: { work_order_id: { in: woIds }, bom_assembly_part_id: { in: [...oldParts, ...newParts].map(p => p.id) } }, select: { id: true, work_order_id: true, bom_assembly_part_id: true, updated_by: true, work_order: { select: { wo_code: true } } } })
       : []
@@ -777,7 +782,7 @@ export class ManufacturingOrderService {
     const partRenames = oldParts.map(p => [p.part_mark, target(p.part_mark)] as const).filter(([f, t]) => t && t !== f).map(([f, t]) => `${mark} ${f} ชื่อ ${f} → ${t}`)
     const wasRenamed = { ...was, parts: was.parts.map(p => ({ ...p, part_mark: target(p.part_mark) ?? p.part_mark })) }
     const diff = assemblyDiff(mark, wasRenamed, now)
-    for (const woId of woIds) {
+    for (const woId of woIds.filter(w => !quiet.has(w))) {
       await this.woAutoCreate.recomputeParts(tx, moId, woId, userName)
       await this.woAutoCreate.recomputeDuration(tx, woId)
       const what = [...(mark !== oldMark ? [`${mark} ชื่อ mark ${oldMark} → ${mark}`] : []), ...partRenames, ...diff]
@@ -929,12 +934,14 @@ export class ManufacturingOrderService {
   /** Sets already issued per assembly = the most any one operation's WOs planned. */
   private async issuedSets(moId: number, assemblyIds: number[]) {
     const planned = await this.prisma.work_order_mark.findMany({
-      where: { removed_at: null, bom_assembly_id: { in: assemblyIds }, work_order: { mo_id: moId, status: { not: 'CANCELLED' } } },
+      where: { removed_at: null, work_order: { mo_id: moId, status: { not: 'CANCELLED' } } },
       select: { bom_assembly_id: true, qty_planned: true, work_order: { select: { source_routing_op_id: true } } },
     })
+    // marks still on a row a line's row replaced count for that line (live test bug 1)
+    const rowOf = await lineRowResolver(this.lineage, this.prisma, planned.map(p => p.bom_assembly_id), assemblyIds, newLineageCache())
     return (asmId: number) => {
       const perOp = new Map<number | null, number>()
-      for (const p of planned) if (p.bom_assembly_id === asmId) perOp.set(p.work_order.source_routing_op_id, (perOp.get(p.work_order.source_routing_op_id) ?? 0) + Number(p.qty_planned))
+      for (const p of planned) if (rowOf(p.bom_assembly_id) === asmId) perOp.set(p.work_order.source_routing_op_id, (perOp.get(p.work_order.source_routing_op_id) ?? 0) + Number(p.qty_planned))
       return Math.max(0, ...perOp.values())
     }
   }
@@ -1461,10 +1468,12 @@ export class ManufacturingOrderService {
       where: { removed_at: null, work_order: { mo_id: id, status: { not: 'CANCELLED' } } },
       select: { bom_assembly_id: true, qty_qc_passed: true, work_order: { select: { sequence: true } } },
     })
+    // a mark left on a row the BOM replaced (DONE WO, decision 15) counts for the line on its successor (live test bug 1)
+    const rowOf = await lineRowResolver(this.lineage, this.prisma, marks.map(m => m.bom_assembly_id), lines.map(l => l.bom_assembly_id), newLineageCache())
     // matched by operation sequence, not op id — an op re-created in the routing gets a new id (QA review F-002)
     const passed = new Map<string, number>()
     for (const m of marks) {
-      const k = `${m.work_order.sequence}:${m.bom_assembly_id}`
+      const k = `${m.work_order.sequence}:${rowOf(m.bom_assembly_id)}`
       passed.set(k, (passed.get(k) ?? 0) + Number(m.qty_qc_passed ?? 0))
     }
     return ops.flatMap(op => lines.flatMap(l => {

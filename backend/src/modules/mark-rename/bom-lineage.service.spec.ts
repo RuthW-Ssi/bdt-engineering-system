@@ -1,4 +1,4 @@
-import { BomLineageService, changedAfterCutoff, newLineageCache, type CurrentRow } from './bom-lineage.service'
+import { BomLineageService, changedAfterCutoff, lineRowResolver, newLineageCache, type CurrentRow } from './bom-lineage.service'
 
 // In-memory fake: evaluates the `where` shapes the service sends (equality,
 // not/lt/gt/gte/lte/in, nested relation objects, `some`, OR).
@@ -281,5 +281,22 @@ describe('BomLineageService — cutoff + cache', () => {
     await svc.successorOf(db as any, 11, cache)
     expect(db.bom_assembly.findMany).toHaveBeenCalledTimes(1)
     expect(db.bom_mark_rename.findMany).toHaveBeenCalledTimes(1)
+  })
+})
+
+// Live test bug 1 (2026-11-27): a WO mark left on a replaced row counts for the
+// MO line now on its successor; anything else maps to itself.
+describe('lineRowResolver', () => {
+  it('maps a superseded row to the line row that replaced it; line rows, gone rows and non-line successors map to themselves', async () => {
+    const succ: Record<number, unknown> = {
+      100: { kind: 'replaced', row: { id: 200 } }, // → line row
+      101: { kind: 'gone' },
+      102: { kind: 'replaced', row: { id: 999 } }, // successor has no line
+    }
+    const lineage = { successorOf: jest.fn(async (_db: unknown, id: number) => succ[id] ?? { kind: 'current' }) }
+    const rowOf = await lineRowResolver(lineage as any, {} as any, [100, 100, 101, 102, 200], [200, 300])
+    expect([rowOf(100), rowOf(101), rowOf(102), rowOf(200), rowOf(300)]).toEqual([200, 101, 102, 200, 300])
+    // one lookup per distinct non-line row
+    expect(lineage.successorOf.mock.calls.map(c => c[1])).toEqual([100, 101, 102])
   })
 })
