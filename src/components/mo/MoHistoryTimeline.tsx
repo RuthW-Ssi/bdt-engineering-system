@@ -14,7 +14,7 @@ const KIND: Record<HistoryKind, { label: string; bg: string; fg: string; icon: t
   create: { label: 'สร้าง', bg: '#EAF3DE', fg: '#27500A', icon: Sparkles },
   upload: { label: 'อัปโหลดไฟล์', bg: '#E6F1FB', fg: '#0C447C', icon: FilePlus2 },
   bom: { label: 'เทียบ BOM จริง', bg: '#E6F1FB', fg: '#0C447C', icon: GitCompare },
-  bomupdate: { label: 'BOM update', bg: '#FFF3E0', fg: '#8A4B0D', icon: RefreshCw },
+  bomupdate: { label: 'BOM update', bg: '#FAEEDA', fg: '#854F0B', icon: RefreshCw },
   edit: { label: 'แก้ไข MO', bg: '#FAEEDA', fg: '#854F0B', icon: Pencil },
   parts: { label: 'แก้ part', bg: '#FAEEDA', fg: '#854F0B', icon: Layers },
   wo: { label: 'Work Order', bg: '#F0F0F0', fg: '#3A3A3A', icon: Hammer },

@@ -46,18 +46,18 @@ const toPartChange = (p: BomPartChange): PartChange => ({
 })
 
 function MarkTitle({ d }: { d: BomDecision }) {
-  const mono: React.CSSProperties = { fontFamily: 'monospace', fontWeight: 800, fontSize: 14 }
+  const mono: React.CSSProperties = { fontFamily: 'var(--font-mono)', fontWeight: 800, fontSize: 14 }
   if (d.target_assembly_id == null) {
     return (
       <span className="flex items-center" style={{ gap: 8 }}>
-        <span style={{ ...mono, color: '#999', textDecoration: 'line-through' }}>{d.old_mark}</span>
-        <span style={{ fontSize: 11.5, fontWeight: 700, padding: '1px 8px', borderRadius: 999, background: '#FCEBEB', color: '#C8202A' }}>Removed from the BOM</span>
+        <span style={{ ...mono, color: 'var(--color-chrome-400)', textDecoration: 'line-through' }}>{d.old_mark}</span>
+        <span style={{ fontSize: 11.5, fontWeight: 700, padding: '1px 8px', borderRadius: 999, background: 'var(--color-ssi-50)', color: 'var(--color-ssi-600)' }}>Removed from the BOM</span>
       </span>
     )
   }
   return d.new_mark && d.new_mark !== d.old_mark
     ? <span style={mono}><Change from={d.old_mark} to={d.new_mark} /></span>
-    : <span style={{ ...mono, color: '#1F1F1F' }}>{d.old_mark}</span>
+    : <span style={{ ...mono, color: 'var(--color-chrome-900)' }}>{d.old_mark}</span>
 }
 
 function Changes({ d }: { d: BomDecision }) {
@@ -68,8 +68,8 @@ function Changes({ d }: { d: BomDecision }) {
       {fields.length > 0 && (
         <div className="flex" style={{ gap: 6, flexWrap: 'wrap', marginTop: 6 }}>
           {fields.map((f, i) => (
-            <span key={i} style={{ fontSize: 12, padding: '2px 8px', borderRadius: 6, background: '#fff', border: '1px solid #E0E0E0' }}>
-              <span style={{ color: '#666' }}>{f.field} </span><Change from={f.from} to={f.to} />
+            <span key={i} style={{ fontSize: 12, padding: '2px 8px', borderRadius: 6, background: '#fff', border: '1px solid var(--color-chrome-100)' }}>
+              <span style={{ color: 'var(--color-chrome-600)' }}>{f.field} </span><Change from={f.from} to={f.to} />
             </span>
           ))}
         </div>
@@ -81,7 +81,7 @@ function Changes({ d }: { d: BomDecision }) {
 
 const btn = (bg: string, disabled = false): React.CSSProperties => ({
   height: 30, padding: '0 14px', fontSize: 12.5, fontWeight: 700, borderRadius: 6, border: 'none',
-  background: disabled ? '#C2C2C2' : bg, color: '#fff', cursor: disabled ? 'not-allowed' : 'pointer', whiteSpace: 'nowrap',
+  background: disabled ? 'var(--color-chrome-200)' : bg, color: '#fff', cursor: disabled ? 'not-allowed' : 'pointer', whiteSpace: 'nowrap',
 })
 
 export function BomUpdateModal({ moId, canWrite, operations = [], onClose }: {
@@ -114,9 +114,9 @@ export function BomUpdateModal({ moId, canWrite, operations = [], onClose }: {
       qc.setQueryData(bomUpdatesKey(moId), next)
       qc.invalidateQueries({ queryKey: ['mo', 'list'] })
       qc.invalidateQueries({ queryKey: ['mo', 'history', moId] })
-      toast.success('Acknowledged')
+      toast.success('Accepted')
     },
-    onError: (err) => toast.error(getErrorMessage(err, 'Acknowledge failed.')),
+    onError: (err) => toast.error(getErrorMessage(err, 'Accept failed.')),
   })
 
   async function submitRemove(body: { reason: string; qty_qc_passed?: number; qty_rework?: number; qty_renew?: number }) {
@@ -137,53 +137,54 @@ export function BomUpdateModal({ moId, canWrite, operations = [], onClose }: {
   const groups = groupDecisions(data?.decisions ?? [])
   const info = data?.info ?? []
   const doneInfo = data?.done_wo_info ?? []
-  const h3: React.CSSProperties = { fontSize: 13, fontWeight: 800, color: '#1F1F1F', margin: '4px 0 8px' }
-  const muted: React.CSSProperties = { fontSize: 12.5, color: '#8E8E8E', padding: '6px 0 10px' }
+  const h3: React.CSSProperties = { fontSize: 13, fontWeight: 800, color: 'var(--color-chrome-900)', margin: '4px 0 8px' }
+  const muted: React.CSSProperties = { fontSize: 12.5, color: 'var(--color-chrome-400)', padding: '6px 0 10px' }
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center" style={{ background: 'rgba(0,0,0,0.4)' }}>
-      <div role="dialog" aria-label="BOM update" style={{ background: '#F7F7F7', borderRadius: 10, width: 880, maxWidth: '95vw', maxHeight: '88vh', display: 'flex', flexDirection: 'column' }}>
-        <div className="flex items-center" style={{ padding: '14px 20px', background: '#fff', borderBottom: '1px solid #E8E8E8', borderRadius: '10px 10px 0 0' }}>
+      <div role="dialog" aria-label="BOM update" style={{ background: 'var(--color-chrome-50)', borderRadius: 10, width: 880, maxWidth: '95vw', maxHeight: '88vh', display: 'flex', flexDirection: 'column' }}>
+        <div className="flex items-center" style={{ padding: '14px 20px', background: '#fff', borderBottom: '1px solid var(--color-chrome-100)', borderRadius: '10px 10px 0 0' }}>
           <h2 style={{ fontSize: 16, fontWeight: 800, flex: 1 }}>BOM update</h2>
-          <button type="button" aria-label="Close" onClick={onClose} style={{ background: 'none', border: 'none', cursor: 'pointer', color: '#666', display: 'flex' }}><X size={18} /></button>
+          <button type="button" aria-label="Close" onClick={onClose} style={{ background: 'none', border: 'none', cursor: 'pointer', color: 'var(--color-chrome-600)', display: 'flex' }}><X size={18} /></button>
         </div>
 
         <div style={{ flex: 1, overflowY: 'auto', padding: '14px 20px' }}>
           {isLoading ? (
-            <div className="flex justify-center" style={{ padding: 30 }}><Loader2 size={20} className="animate-spin" style={{ color: '#C2C2C2' }} /></div>
+            <div className="flex justify-center" style={{ padding: 30 }}><Loader2 size={20} className="animate-spin" style={{ color: 'var(--color-chrome-200)' }} /></div>
           ) : isError || !data ? (
-            <div style={{ ...muted, color: '#C8202A' }}>Couldn't load the BOM updates — try again</div>
+            <div style={{ ...muted, color: 'var(--color-ssi-600)' }}>Couldn't load the BOM updates — try again</div>
           ) : (
             <>
-              <h3 style={h3}>Needs a decision <span style={{ color: '#999', fontWeight: 600 }}>({groups.length})</span></h3>
+              <h3 style={h3}>Needs a decision <span style={{ color: 'var(--color-chrome-400)', fontWeight: 600 }}>({groups.length})</span></h3>
               {groups.length === 0 && <div style={muted}>Nothing to decide</div>}
               <div style={{ display: 'flex', flexDirection: 'column', gap: 10, marginBottom: 16 }}>
                 {groups.map(g => (
-                  <div key={g.key} style={{ background: '#fff', border: '1px solid #E8E8E8', borderRadius: 10, padding: '10px 14px' }}>
+                  <div key={g.key} style={{ background: '#fff', border: '1px solid var(--color-chrome-100)', borderRadius: 10, padding: '10px 14px' }}>
                     <div className="flex items-center" style={{ gap: 10 }}>
                       <MarkTitle d={g.first} />
-                      {g.first.new_qty != null && <span style={{ fontSize: 12, color: '#666' }}>BOM qty {g.first.new_qty}</span>}
+                      {g.first.new_qty != null && <span style={{ fontSize: 12, color: 'var(--color-chrome-600)' }}>BOM qty {g.first.new_qty}</span>}
                       <div style={{ flex: 1 }} />
                       {canWrite && g.first.target_assembly_id != null && (
                         // waits for the WO list: the qty total is per operation
-                        <button type="button" disabled={!wos} onClick={() => setAccepting(g)} style={btn('#1E6B36', !wos)}>Accept</button>
+                        <button type="button" disabled={!wos} onClick={() => setAccepting(g)} aria-label={`Accept BOM change for ${g.first.new_mark ?? g.first.old_mark}`}
+                          style={btn('var(--color-green-800)', !wos)}>Accept</button>
                       )}
                     </div>
                     <Changes d={g.first} />
                     <table style={{ width: '100%', borderCollapse: 'collapse', marginTop: 8, fontSize: 12.5 }}>
                       <tbody>
                         {g.wos.map(d => (
-                          <tr key={d.work_order_mark_id} style={{ borderTop: '1px solid #F0F0F0' }}>
-                            <td style={{ padding: '6px 4px', fontFamily: 'monospace', fontWeight: 700 }}>{d.wo_code}</td>
-                            <td style={{ padding: '6px 4px', color: '#666' }}>{opName(d.work_order_id)}</td>
+                          <tr key={d.work_order_mark_id} style={{ borderTop: '1px solid var(--color-chrome-100)' }}>
+                            <td style={{ padding: '6px 4px', fontFamily: 'var(--font-mono)', fontWeight: 700 }}>{d.wo_code}</td>
+                            <td style={{ padding: '6px 4px', color: 'var(--color-chrome-600)' }}>{opName(d.work_order_id)}</td>
                             <td style={{ padding: '6px 4px' }}><WoStatusPill status={d.wo_status as WoStatus} /></td>
-                            <td style={{ padding: '6px 4px', color: '#444' }}>Done {d.qty_done} / {d.qty_planned}</td>
+                            <td style={{ padding: '6px 4px', color: 'var(--color-chrome-800)' }}>Done {d.qty_done} / {d.qty_planned}</td>
                             <td style={{ padding: '6px 4px', textAlign: 'right' }}>
                               {canWrite && (
                                 <span className="flex items-center justify-end" style={{ gap: 8 }}>
-                                  {d.is_last_mark && <span style={{ fontSize: 11.5, color: '#8A4B0D' }}>Last mark — cancel the WO instead</span>}
+                                  {d.is_last_mark && <span style={{ fontSize: 11.5, color: 'var(--color-molten-600)' }}>Last mark — cancel the WO instead</span>}
                                   <button type="button" disabled={d.is_last_mark} onClick={() => setRemoving(d)}
-                                    style={{ ...btn('#fff', false), border: `1px solid ${d.is_last_mark ? '#DDD' : '#E8A0A0'}`, color: d.is_last_mark ? '#BBB' : '#C8202A', cursor: d.is_last_mark ? 'not-allowed' : 'pointer' }}>
+                                    style={{ ...btn('#fff', false), border: `1px solid ${d.is_last_mark ? 'var(--color-chrome-100)' : 'var(--color-ssi-200)'}`, color: d.is_last_mark ? 'var(--color-chrome-200)' : 'var(--color-ssi-600)', cursor: d.is_last_mark ? 'not-allowed' : 'pointer' }}>
                                     Remove from WO
                                   </button>
                                 </span>
@@ -201,10 +202,10 @@ export function BomUpdateModal({ moId, canWrite, operations = [], onClose }: {
               {info.length === 0 && doneInfo.length === 0 && <div style={muted}>No new BOM updates</div>}
               <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
                 {doneInfo.map(d => (
-                  <div key={`done-${d.work_order_mark_id}`} style={{ background: '#fff', border: '1px solid #E8E8E8', borderRadius: 10, padding: '10px 14px' }}>
+                  <div key={`done-${d.work_order_mark_id}`} style={{ background: '#fff', border: '1px solid var(--color-chrome-100)', borderRadius: 10, padding: '10px 14px' }}>
                     <div className="flex items-center" style={{ gap: 10 }}>
                       <MarkTitle d={d} />
-                      <span style={{ fontSize: 12, color: '#666' }}>on <b style={{ fontFamily: 'monospace' }}>{d.wo_code}</b> (Done) — information only, rework is a new WO</span>
+                      <span style={{ fontSize: 12, color: 'var(--color-chrome-600)' }}>on <b style={{ fontFamily: 'var(--font-mono)' }}>{d.wo_code}</b> (Done) — information only, rework is a new WO</span>
                     </div>
                     <Changes d={d} />
                   </div>
@@ -215,13 +216,13 @@ export function BomUpdateModal({ moId, canWrite, operations = [], onClose }: {
           )}
         </div>
 
-        <div className="flex items-center justify-end" style={{ gap: 8, padding: '12px 20px', background: '#fff', borderTop: '1px solid #E8E8E8', borderRadius: '0 0 10px 10px' }}>
+        <div className="flex items-center justify-end" style={{ gap: 8, padding: '12px 20px', background: '#fff', borderTop: '1px solid var(--color-chrome-100)', borderRadius: '0 0 10px 10px' }}>
           {canWrite && info.length > 0 && (
-            <button type="button" onClick={() => ack.mutate(newestInfo(info)?.id)} disabled={ack.isPending} style={btn('#185FA5', ack.isPending)}>
-              {ack.isPending ? 'Saving…' : 'Acknowledge'}
+            <button type="button" onClick={() => ack.mutate(newestInfo(info)?.id)} disabled={ack.isPending} aria-label="Accept updates" style={btn('var(--color-green-800)', ack.isPending)}>
+              {ack.isPending ? 'Saving…' : 'Accept'}
             </button>
           )}
-          <button type="button" onClick={onClose} style={{ height: 30, padding: '0 14px', fontSize: 12.5, border: '1px solid #C2C2C2', borderRadius: 6, background: '#fff', cursor: 'pointer' }}>Close</button>
+          <button type="button" onClick={onClose} style={{ height: 30, padding: '0 14px', fontSize: 12.5, border: '1px solid var(--color-chrome-200)', borderRadius: 6, background: '#fff', cursor: 'pointer' }}>Close</button>
         </div>
       </div>
 
@@ -320,45 +321,45 @@ function AcceptDialog({ group, seqOf, opName, onClose, onDone }: {
     <div className="fixed inset-0 z-50 flex items-center justify-center" style={{ background: 'rgba(0,0,0,0.4)' }}>
       <div role="dialog" aria-label={title} style={{ background: '#fff', borderRadius: 8, padding: '22px 26px', width: 500 }}>
         <h2 style={{ fontSize: 16, fontWeight: 700, marginBottom: 6 }}>{title}</h2>
-        <p style={{ fontSize: 12, color: '#888', marginBottom: 12 }}>
+        <p style={{ fontSize: 12, color: 'var(--color-chrome-400)', marginBottom: 12 }}>
           {group.wos.length === 1 ? `${d0.wo_code} takes the new BOM data.` : `${group.wos.map(w => w.wo_code).join(', ')} take the new BOM data.`}
           {!askQty && ' Each WO keeps its quantity.'}
         </p>
         {askQty && (
           <div style={{ marginBottom: 10 }}>
-            <div style={{ fontSize: 12.5, color: '#8A4B0D', marginBottom: 6 }}>Total is above the new BOM qty ({newQty}) — enter the quantity for each WO.</div>
+            <div style={{ fontSize: 12.5, color: 'var(--color-molten-600)', marginBottom: 6 }}>Total is above the new BOM qty ({newQty}) — enter the quantity for each WO.</div>
             {rows.map(w => {
               const max = maxFor(w)
               const tooMuch = max != null && entered(w) > max
               return (
                 <label key={w.work_order_id} className="flex items-center" style={{ gap: 10, fontSize: 12.5, marginBottom: 6 }}>
-                  <span style={{ fontFamily: 'monospace', fontWeight: 700, width: 130 }}>{w.wo_code}</span>
-                  <span style={{ color: '#888', flex: 1 }}>{w.onTarget ? 'already on the new BOM row' : opName(w.work_order_id)} · now {w.qty_planned} · done {w.qty_done}</span>
+                  <span style={{ fontFamily: 'var(--font-mono)', fontWeight: 700, width: 130 }}>{w.wo_code}</span>
+                  <span style={{ color: 'var(--color-chrome-400)', flex: 1 }}>{w.onTarget ? 'already on the new BOM row' : opName(w.work_order_id)} · now {w.qty_planned} · done {w.qty_done}</span>
                   <input type="number" min={0} step={1} max={max} aria-label={`${w.wo_code} quantity`} value={qty[w.work_order_id]}
                     onChange={e => setQty(q => ({ ...q, [w.work_order_id]: e.target.value }))}
-                    style={{ width: 80, padding: '5px 8px', fontSize: 13, borderRadius: 4, border: `1px solid ${tooMuch ? '#C8202A' : '#C2C2C2'}` }} />
+                    style={{ width: 80, padding: '5px 8px', fontSize: 13, borderRadius: 4, border: `1px solid ${tooMuch ? 'var(--color-ssi-600)' : 'var(--color-chrome-200)'}` }} />
                 </label>
               )
             })}
-            {over && <div style={{ fontSize: 11.5, color: '#C8202A' }}>Total must not be above {newQty}</div>}
+            {over && <div style={{ fontSize: 11.5, color: 'var(--color-ssi-600)' }}>Total must not be above {newQty}</div>}
           </div>
         )}
-        {targetBelowDone.map(w => <div key={w.work_order_id} style={{ fontSize: 11.5, color: '#C8202A', marginBottom: 6 }}>{w.wo_code} is below its Done ({w.qty_done}) — change it on that WO first</div>)}
-        {belowDone.length > 1 && <div style={{ fontSize: 11.5, color: '#C8202A', marginBottom: 6 }}>Only one WO can go below its Done quantity per accept</div>}
+        {targetBelowDone.map(w => <div key={w.work_order_id} style={{ fontSize: 11.5, color: 'var(--color-ssi-600)', marginBottom: 6 }}>{w.wo_code} is below its Done ({w.qty_done}) — change it on that WO first</div>)}
+        {belowDone.length > 1 && <div style={{ fontSize: 11.5, color: 'var(--color-ssi-600)', marginBottom: 6 }}>Only one WO can go below its Done quantity per accept</div>}
         {needsBreakdown && belowDone.length === 1 && (
           <>
-            <div style={{ fontSize: 12, color: '#666', marginTop: 4 }}>{primary.wo_code}: Done {primary.qty_done} is above the new quantity</div>
+            <div style={{ fontSize: 12, color: 'var(--color-chrome-600)', marginTop: 4 }}>{primary.wo_code}: Done {primary.qty_done} is above the new quantity</div>
             <QcBreakdownFields value={breakdown} onChange={setBreakdown} max={primary.qty_done} />
           </>
         )}
-        <label style={{ fontSize: 12, color: '#666', display: 'block', margin: '10px 0 4px' }}>Note</label>
+        <label style={{ fontSize: 12, color: 'var(--color-chrome-600)', display: 'block', margin: '10px 0 4px' }}>Note</label>
         <textarea value={note} onChange={e => setNote(e.target.value)} rows={2} placeholder="Optional note…"
-          style={{ width: '100%', padding: '8px 10px', fontSize: 13, border: '1px solid #C2C2C2', borderRadius: 4, resize: 'vertical' }} />
-        {error && <div style={{ background: '#FCEBEB', color: '#C8202A', fontSize: 12.5, padding: '7px 10px', borderRadius: 6, marginTop: 10 }}>{error}</div>}
+          style={{ width: '100%', padding: '8px 10px', fontSize: 13, border: '1px solid var(--color-chrome-200)', borderRadius: 4, resize: 'vertical' }} />
+        {error && <div style={{ background: 'var(--color-ssi-50)', color: 'var(--color-ssi-600)', fontSize: 12.5, padding: '7px 10px', borderRadius: 6, marginTop: 10 }}>{error}</div>}
         <div className="flex justify-end gap-2" style={{ marginTop: 16 }}>
-          <button type="button" onClick={onClose} style={{ padding: '7px 16px', fontSize: 13, border: '1px solid #C2C2C2', borderRadius: 4, background: '#fff', cursor: 'pointer' }}>Close</button>
+          <button type="button" onClick={onClose} style={{ padding: '7px 16px', fontSize: 13, border: '1px solid var(--color-chrome-200)', borderRadius: 4, background: '#fff', cursor: 'pointer' }}>Close</button>
           <button type="button" onClick={save} disabled={pending || !canSave}
-            style={{ padding: '7px 16px', fontSize: 13, fontWeight: 600, borderRadius: 4, border: 'none', background: '#1E6B36', color: '#fff', cursor: 'pointer', opacity: pending || !canSave ? 0.6 : 1 }}>
+            style={{ padding: '7px 16px', fontSize: 13, fontWeight: 600, borderRadius: 4, border: 'none', background: 'var(--color-green-800)', color: '#fff', cursor: pending || !canSave ? 'not-allowed' : 'pointer', opacity: pending || !canSave ? 0.6 : 1 }}>
             {pending ? 'Saving…' : 'Save'}
           </button>
         </div>

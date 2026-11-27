@@ -194,7 +194,7 @@ export function MoDetail() {
               type="button"
               onClick={() => setBomUpdateOpen(true)}
               className="flex items-center gap-1.5"
-              style={{ height: 34, padding: '0 14px', fontSize: 13, fontWeight: 600, borderRadius: 6, cursor: 'pointer', border: `1px solid ${bomBadge > 0 ? '#E0B070' : '#C2C2C2'}`, background: bomBadge > 0 ? '#FFF3E0' : '#fff', color: bomBadge > 0 ? '#8A4B0D' : '#333' }}
+              style={{ height: 34, padding: '0 14px', fontSize: 13, fontWeight: 600, borderRadius: 6, cursor: 'pointer', border: `1px solid ${bomBadge > 0 ? '#FAC775' : '#C2C2C2'}`, background: bomBadge > 0 ? '#FAEEDA' : '#fff', color: bomBadge > 0 ? '#854F0B' : '#333' }}
             >
               <RefreshCw size={14} /> BOM update
               {bomBadge > 0 && <span aria-label={`${bomBadge} BOM updates`} style={{ minWidth: 18, height: 18, padding: '0 5px', borderRadius: 999, background: '#C8202A', color: '#fff', fontSize: 11, fontWeight: 700, display: 'inline-flex', alignItems: 'center', justifyContent: 'center' }}>{bomBadge}</span>}
@@ -250,11 +250,11 @@ export function MoDetail() {
       )}
 
       {bomBadge > 0 && (
-        <div className="flex items-center gap-2 border-b" style={{ fontSize: 13, fontWeight: 600, padding: '8px 24px', flexShrink: 0, background: '#FFF3E0', color: '#8A4B0D', borderColor: '#F3D9B1' }}>
+        <div className="flex items-center gap-2 border-b border-molten-100 bg-molten-50 text-molten-600" style={{ fontSize: 13, fontWeight: 600, padding: '8px 24px', flexShrink: 0 }}>
           <RefreshCw size={15} />
           <span>{openDecisions > 0 ? `BOM changed — ${openDecisions} mark${openDecisions === 1 ? '' : 's'} on work orders need a decision` : 'BOM changed — see what is new'}</span>
           <button type="button" onClick={() => setBomUpdateOpen(true)}
-            style={{ marginLeft: 'auto', height: 28, padding: '0 12px', fontSize: 12.5, fontWeight: 700, borderRadius: 6, border: 'none', background: '#8A4B0D', color: '#fff', cursor: 'pointer' }}>
+            style={{ marginLeft: 'auto', height: 28, padding: '0 12px', fontSize: 12.5, fontWeight: 700, borderRadius: 6, border: 'none', background: '#854F0B', color: '#fff', cursor: 'pointer' }}>
             Open BOM update
           </button>
         </div>
