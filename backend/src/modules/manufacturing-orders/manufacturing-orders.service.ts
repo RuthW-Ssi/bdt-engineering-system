@@ -32,6 +32,9 @@ import { BomLineageService, newLineageCache } from '../mark-rename/bom-lineage.s
 import { bomBadge, bomUpdates, cutoffOf, openDecisionCount, BOM_ACK_REASON, type BomUpdates } from './mo-bom-updates'
 import { bomVersionLabel } from './bom-version-label'
 
+/** Pre-shop uploaded on the MO page (revision 0) — the only BOM rows an MO may edit. */
+const isMoOwnedPreshop = (d: { source: string; revision?: number | null }) => d.source === 'PRE_SHOP' && (d.revision ?? 0) === 0
+
 // pg_advisory_xact_lock(class, zone_id) class for "one MO per zone" — the
 // two-int key space can't collide with the scheduler's single-bigint key.
 export const ZONE_MO_LOCK = 4201
@@ -560,7 +563,8 @@ export class ManufacturingOrderService {
           wo_remaining,
           allocation_breakdown: breakdown, // [{ mo_code, qty }] — cross-MO, still used by MO create
           progress: progressOf(line.bom_assembly_id, Number(line.qty)), // per operation, routing order (2026-10-14)
-          preshop: line.bom_assembly.dispatch.source === 'PRE_SHOP', // its parts are editable on the MO
+          preshop: line.bom_assembly.dispatch.source === 'PRE_SHOP',
+          parts_editable: isMoOwnedPreshop(line.bom_assembly.dispatch), // MO-page pre-shop (revision 0) only
           // where this mark's data comes from (2026-10-09): Pre-shop or the BOM revision
           source_label: line.bom_assembly.dispatch.source === 'PRE_SHOP' ? 'Pre-shop' : `BOM rev ${line.bom_assembly.dispatch.revision}`,
           // parts per set (2026-10-08: Assemblies tab shows what each assembly uses)
@@ -678,13 +682,13 @@ export class ManufacturingOrderService {
    *  sets. Returns the History lines, "<mark> <what> old → new". */
   private async applyAssemblyState(
     tx: Prisma.TransactionClient,
-    line: { id: number; qty: Prisma.Decimal | string | number; bom_assembly_id: number; bom_assembly: { assembly_mark: string; dispatch_id: number; dispatch: { source: string } } & Parameters<typeof asmValues>[0] },
+    line: { id: number; qty: Prisma.Decimal | string | number; bom_assembly_id: number; bom_assembly: { assembly_mark: string; dispatch_id: number; dispatch: { source: string; revision?: number | null } } & Parameters<typeof asmValues>[0] },
     a: Partial<AsmValues> & { qty: number; parts: PreshopPartDto[] },
     userId: number,
   ): Promise<string[]> {
     const mark = line.bom_assembly.assembly_mark
     const n = (v: unknown) => (v == null ? null : Number(v))
-    const preshop = line.bom_assembly.dispatch.source === 'PRE_SHOP'
+    const preshop = isMoOwnedPreshop(line.bom_assembly.dispatch) // never write to BOM-page pre-shop (revision ≥ 1)
     const log: string[] = []
     const oldSets = Number(line.qty)
     if (a.qty !== oldSets) {
@@ -976,7 +980,8 @@ export class ManufacturingOrderService {
 
     // pre-shop lines: compare with the BOM, user picks every value · BOM lines
     // (Full shop): on an older version → new version or keep (2026-10-09)
-    const rows = lines.filter(l => l.bom_assembly.dispatch.source === 'PRE_SHOP' || l.bom_assembly.dispatch.source === 'BOM_UPLOAD').map(l => {
+    // (a line on a BOM-page pre-shop row, revision ≥ 1, follows the BOM by itself — never part of this compare)
+    const rows = lines.filter(l => isMoOwnedPreshop(l.bom_assembly.dispatch) || l.bom_assembly.dispatch.source === 'BOM_UPLOAD').map(l => {
       const b = l.bom_assembly
       const kind = b.dispatch.source === 'PRE_SHOP' ? 'preshop' as const : 'bom' as const
       const existing = { qty: Number(l.qty), ...asmValues(b), parts: partsOf(b.assembly_parts),
@@ -1209,11 +1214,13 @@ export class ManufacturingOrderService {
     if (mo.status === 'DONE' || mo.status === 'CANCELLED') throw new ConflictException(`MO ${mo.mo_code} is ${mo.status} — parts can't change`)
     const line = await this.prisma.mo_assembly_line.findFirst({
       where: { id: lineId, mo_id: id, removed_at: null },
-      include: { bom_assembly: { select: { id: true, assembly_mark: true, dispatch_id: true, dispatch: { select: { source: true } } } } },
+      include: { bom_assembly: { select: { id: true, assembly_mark: true, dispatch_id: true, dispatch: { select: { source: true, revision: true } } } } },
     })
     if (!line) throw new NotFoundException(`Line ${lineId} is not on MO ${mo.mo_code}`)
     const mark = line.bom_assembly.assembly_mark
-    if (line.bom_assembly.dispatch.source !== 'PRE_SHOP') throw new BadRequestException(`${mark} มาจาก BOM — แก้ part ที่ BOM`)
+    // Only MO-page pre-shop (revision 0) belongs to the MO. BOM-page pre-shop (revision ≥ 1) and
+    // Full shop are Engineering's data — the MO never writes to them (mo-bom-sync-plan anti-goal).
+    if (!isMoOwnedPreshop(line.bom_assembly.dispatch)) throw new BadRequestException(`${mark} มาจาก BOM — แก้ part ที่ BOM`)
     if (!parts.length) throw new BadRequestException(`${mark}: ต้องมีอย่างน้อย 1 part`)
     const bad = partProblems(parts)
     if (bad.length) throw new BadRequestException(bad.join(' · '))

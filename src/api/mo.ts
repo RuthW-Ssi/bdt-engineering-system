@@ -155,7 +155,8 @@ export interface MoAssemblyRow {
   allocation_breakdown: { mo_code: string; qty: number }[]
   // Per operation in routing order: this mark in each live WO (2026-10-14)
   progress: MarkOpProgress[]
-  preshop: boolean // from a pre-shop upload — parts editable on the MO
+  preshop: boolean // pre-shop data (MO page or BOM page)
+  parts_editable: boolean // MO-page pre-shop (revision 0) only — BOM-page data is edited at the BOM
   source_label: string // 'Pre-shop' | 'BOM rev N' (2026-10-09)
   parts: { part_mark: string; profile: string | null; grade: string | null; length_mm: number | null; qty_per_set: number; weight_kg: number | null }[]
 }

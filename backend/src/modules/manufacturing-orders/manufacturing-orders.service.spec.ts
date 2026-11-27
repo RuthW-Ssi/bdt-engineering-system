@@ -1055,7 +1055,7 @@ describe('ManufacturingOrderService.updatePreshopParts', () => {
     part: { id: partId, part_mark: mark, profile, grade: 'SM520', length_mm: '10550', weight_kg: '828.17', qty: '10' },
   })
   const P = (part_mark: string, qty: number, profile = 'PL25x400') => ({ part_mark, profile, grade: 'SM520', length_mm: 10550, qty, unit_weight_kg: 828.17 })
-  function make(rows = [ROW(1, 900, 'C-f1', 2), ROW(2, 901, 'C-wx58', 1)], status = 'IN_PROGRESS', source = 'PRE_SHOP', sharedWith: unknown[] = [], woMarks: unknown[] = []) {
+  function make(rows = [ROW(1, 900, 'C-f1', 2), ROW(2, 901, 'C-wx58', 1)], status = 'IN_PROGRESS', source = 'PRE_SHOP', sharedWith: unknown[] = [], woMarks: unknown[] = [], revision = 0) {
     const tx = {
       bom_assembly_part: { update: jest.fn(), delete: jest.fn(), create: jest.fn(), count: jest.fn().mockResolvedValue(0), findMany: jest.fn().mockImplementation(({ where }: any) => Promise.resolve(where.part_id ? sharedWith : rows)) },
       bom_part: { update: jest.fn(), delete: jest.fn(), create: jest.fn().mockResolvedValue({ id: 950 }), findFirst: jest.fn().mockResolvedValue(null) },
@@ -1066,7 +1066,7 @@ describe('ManufacturingOrderService.updatePreshopParts', () => {
     }
     const prisma = {
       manufacturing_order: { findUnique: jest.fn().mockResolvedValue({ id: 36, mo_code: 'MO-36', status, kind: 'ASSEMBLY', shop_type: 'PRE_SHOP', has_preshop_op: true }) },
-      mo_assembly_line: { findFirst: jest.fn().mockResolvedValue({ id: 5, mo_id: 36, qty: '3', bom_assembly_id: 700, bom_assembly: { id: 700, assembly_mark: 'BUH1-3', dispatch_id: 14, dispatch: { source } } }) },
+      mo_assembly_line: { findFirst: jest.fn().mockResolvedValue({ id: 5, mo_id: 36, qty: '3', bom_assembly_id: 700, bom_assembly: { id: 700, assembly_mark: 'BUH1-3', dispatch_id: 14, dispatch: { source, revision } } }) },
       bom_assembly_part: { findMany: jest.fn().mockResolvedValue(rows) },
       $transaction: jest.fn((cb: (t: unknown) => unknown) => cb(tx)),
     }
@@ -1123,6 +1123,14 @@ describe('ManufacturingOrderService.updatePreshopParts', () => {
     const { svc } = make([ROW(1, 900, 'C-f1', 2), ROW(2, 901, 'C-wx58', 1, 'PL20x1150', 2)])
     // only a part whose withdrawal someone already entered on a WO is locked (2026-10-09)
     await expect(svc.updatePreshopParts(36, 5, [P('C-f1', 2)], 1, 'tao')).rejects.toThrow('C-wx58 กรอกยอดเบิกใน WO แล้ว — เอาออกไม่ได้')
+  })
+
+  // BOM-page pre-shop (revision ≥ 1) is Engineering's data — the MO never writes to it (mo-bom-sync-plan anti-goal)
+  it('refuses a BOM-page pre-shop row (revision ≥ 1) and writes nothing', async () => {
+    const { svc, tx } = make(undefined, 'IN_PROGRESS', 'PRE_SHOP', [], [], 2)
+    await expect(svc.updatePreshopParts(36, 5, [P('C-f1', 3)], 1, 'tao')).rejects.toThrow('BUH1-3 มาจาก BOM — แก้ part ที่ BOM')
+    expect(tx.bom_assembly_part.update).not.toHaveBeenCalled()
+    expect(tx.bom_part.update).not.toHaveBeenCalled()
   })
 
   it('rejects bad rows, a BOM-sourced assembly and a closed MO', async () => {
@@ -1524,6 +1532,15 @@ describe('ManufacturingOrderService — Full shop MO vs a new BOM version', () =
     const pre = (l: any, revision: number) => ({ ...l, bom_assembly: { ...l.bom_assembly, dispatch: { source: 'PRE_SHOP', revision } } })
     const { svc } = make([pre(LINE(1, 500, 'A', 2, [P('a1')]), 0), pre(LINE(2, 501, 'B', 1, [P('b1')]), 1), LINE(3, 502, 'C', 1, [P('c1')])], [BOM(600, 'A', 2, [P('a1')])], ['A'])
     expect((await svc.bomCompare(50)).rev0_lines).toBe(1)
+  })
+
+  // a line on a BOM-page pre-shop row (revision ≥ 1) follows the BOM by itself — it is not part of the
+  // legacy compare, so linkBom can never write to Engineering's row
+  it('leaves BOM-page pre-shop lines (revision ≥ 1) out of the legacy compare', async () => {
+    const pre = (l: any, revision: number) => ({ ...l, bom_assembly: { ...l.bom_assembly, dispatch: { source: 'PRE_SHOP', revision } } })
+    const { svc } = make([pre(LINE(1, 500, 'A', 2, [P('a1')]), 0), pre(LINE(2, 501, 'B', 1, [P('b1')]), 2)], [BOM(600, 'A', 2, [P('a1')]), BOM(601, 'B', 1, [P('b1')])], ['A', 'B'])
+    const r = await svc.bomCompare(50)
+    expect(r.rows.map((x: any) => x.assembly_mark)).toEqual(['A'])
   })
 
   // bug 2026-10-09 (manual test): a mark already taken from THIS version made

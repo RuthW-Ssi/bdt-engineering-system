@@ -726,7 +726,7 @@ function AssembliesTab({ moId, editable }: { moId: number; editable: boolean }) 
         <div key={r.id} style={{ borderTop: '1px solid #EEE' }}>
           <div style={{ display: 'grid', gridTemplateColumns: grid, fontSize: 13, alignItems: 'center' }}>
             <div style={{ paddingLeft: 10 }}>
-              {(r.parts.length > 0 || r.progress.length > 0 || (editable && r.preshop)) && (
+              {(r.parts.length > 0 || r.progress.length > 0 || (editable && r.parts_editable)) && (
                 <button type="button" onClick={() => toggle(r.id)} aria-label={`ดู part ของ ${r.assembly_mark}`} style={{ background: 'none', border: 'none', cursor: 'pointer', color: '#888', padding: 0, display: 'flex' }}>
                   {isOpen(r.id) ? <ChevronDown size={15} /> : <ChevronRight size={15} />}
                 </button>
@@ -737,7 +737,7 @@ function AssembliesTab({ moId, editable }: { moId: number; editable: boolean }) 
               <span style={{ fontFamily: 'monospace', fontWeight: 600 }}>{r.assembly_mark}</span>
               <span className={r.preshop ? 'bg-molten-50 text-molten-600' : 'bg-steel-50 text-steel-800'} style={{ marginLeft: 8, fontSize: 11, fontWeight: 700, padding: '1px 7px', borderRadius: 999 }}>{r.source_label}</span>
               <span style={{ marginLeft: 8, fontSize: 11, color: '#999' }}>{r.parts.length ? `${r.parts.length} part` : 'ยังไม่มี part'}</span>
-              {editable && r.preshop && editing?.lineId !== r.id && (
+              {editable && r.parts_editable && editing?.lineId !== r.id && (
                 <button type="button" onClick={() => { setEditing({ lineId: r.id, parts: r.parts.map(p => ({ part_mark: p.part_mark, profile: p.profile ?? '', grade: p.grade ?? '', length_mm: p.length_mm ?? 0, qty: p.qty_per_set, unit_weight_kg: p.weight_kg ?? 0 })) }); setToggled(s => new Set(s).add(r.id)) }}
                   className="inline-flex items-center gap-1" style={{ marginLeft: 10, height: 24, padding: '0 8px', fontSize: 11.5, fontWeight: 600, borderRadius: 5, border: '1px solid #C2C2C2', background: '#fff', color: '#333', cursor: 'pointer' }}>
                   <Pencil size={11} /> Edit parts
