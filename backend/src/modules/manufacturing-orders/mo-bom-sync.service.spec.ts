@@ -28,6 +28,10 @@ function setup(opts: {
   dispatches?: Dispatch[]
   woUse?: Record<number, number>
   supersededAt?: Record<number, Date | null>
+  woMarks?: { bom_assembly_id: number }[] // live marks on non-CANCELLED WOs (ruling 25)
+  lastReopen?: { id: number; from_status: string; to_status: string; reason: string; changed_at: Date } | null
+  historyAfter?: { from_status: string; to_status: string }[]
+  wosAfter?: number
 }) {
   const mo = opts.mo === undefined ? { id: 7, status: 'IN_PROGRESS', shop_type: 'PRE_SHOP', has_preshop_op: true, revision: 1 } : opts.mo
   const lines = opts.lines ?? []
@@ -49,8 +53,16 @@ function setup(opts: {
       delete: jest.fn().mockResolvedValue({}),
       create: jest.fn().mockResolvedValue({}),
     },
-    mo_status_history: { create: jest.fn().mockResolvedValue({}) },
-    work_order_mark: { count: jest.fn(async ({ where }: { where: { bom_assembly_id: number } }) => opts.woUse?.[where.bom_assembly_id] ?? 0) },
+    mo_status_history: {
+      create: jest.fn().mockResolvedValue({}),
+      findFirst: jest.fn().mockResolvedValue(opts.lastReopen ?? null),
+      findMany: jest.fn().mockResolvedValue(opts.historyAfter ?? []),
+    },
+    work_order_mark: {
+      count: jest.fn(async ({ where }: { where: { bom_assembly_id: number } }) => opts.woUse?.[where.bom_assembly_id] ?? 0),
+      findMany: jest.fn().mockResolvedValue(opts.woMarks ?? []),
+    },
+    work_order: { count: jest.fn().mockResolvedValue(opts.wosAfter ?? 0) },
     bom_mark_rename: { updateMany: jest.fn().mockResolvedValue({ count: 0 }) },
     bom_dispatch: {
       findMany: jest.fn(async ({ where }: { where: { source?: string; id?: { in: number[] } } }) => {
@@ -421,23 +433,114 @@ describe('MoBomSyncService.syncZone', () => {
     expect(fresh.tx.mo_assembly_line.update.mock.calls[0][0].data.removed_at).toBeInstanceOf(Date)
   })
 
-  // ── ruling 20 (I7): auto-reopen only for a pure add in a slot ──────────────
-  it('DONE Full shop MO: RF10 gone + RF18 added in the same slot → stays DONE, the add is still in History', async () => {
-    const { svc, tx, reasons } = setup({
-      mo: { id: 7, status: 'DONE', shop_type: 'FULL_SHOP', has_preshop_op: false, revision: 3 },
-      lines: [{ id: 1, bom_assembly_id: 10, qty: 1, line_seq: 0, removed_at: null, mark: 'RF10', rowQty: 1 }],
-      current: [row(18, 'RF18', 31, 1, 'BOM_UPLOAD')],
-      allFullShop: true,
-      successors: { 10: { kind: 'gone' } },
-      newInVersion: { 18: true },
-      asms: [{ id: 18, mark: 'RF18', qty: 1, dispatch_id: 31 }],
-      dispatches: [{ id: 30, source: 'BOM_UPLOAD', revision: 0 }, { id: 31, source: 'BOM_UPLOAD', revision: 0 }],
-    })
+  // ── ruling 25 (replaces 20): a DONE MO reopens whenever a line has no work ──
+  const FULL2 = [{ id: 30, source: 'BOM_UPLOAD' as const, revision: 0 }, { id: 31, source: 'BOM_UPLOAD' as const, revision: 0 }]
+  const DONE_MO = { id: 7, status: 'DONE', shop_type: 'FULL_SHOP', has_preshop_op: false, revision: 3 }
+  const REOPEN = { id: 50, from_status: 'DONE', to_status: 'IN_PROGRESS', reason: 'BOM upload 2 เพิ่ม mark: RF18', changed_at: new Date('2026-11-27T03:00:00Z') }
+  const goneAndAdded = () => setup({
+    mo: DONE_MO,
+    lines: [{ id: 1, bom_assembly_id: 10, qty: 1, line_seq: 0, removed_at: null, mark: 'RF10', rowQty: 1 }],
+    current: [row(18, 'RF18', 31, 1, 'BOM_UPLOAD')],
+    allFullShop: true,
+    successors: { 10: { kind: 'gone' } },
+    newInVersion: { 18: true },
+    asms: [{ id: 18, mark: 'RF18', qty: 1, dispatch_id: 31 }],
+    dispatches: FULL2,
+    woMarks: [{ bom_assembly_id: 10 }], // the DONE WO that made RF10
+  })
+  // the pairing sync right after: RF10 → RF18 confirmed; the RF18 line (no work) is dropped, RF10's line moves onto 18
+  const pairing = (o: { wosAfter?: number; historyAfter?: { from_status: string; to_status: string }[] } = {}) => setup({
+    mo: { ...DONE_MO, status: 'IN_PROGRESS' },
+    lines: [
+      { id: 1, bom_assembly_id: 10, qty: 1, line_seq: 0, removed_at: new Date('2026-11-27T03:00:00Z'), mark: 'RF10', rowQty: 1 },
+      { id: 2, bom_assembly_id: 18, qty: 1, line_seq: 1, removed_at: null, mark: 'RF18', rowQty: 1 },
+    ],
+    current: [row(18, 'RF18', 31, 1, 'BOM_UPLOAD')],
+    allFullShop: true,
+    successors: { 10: { kind: 'replaced', row: row(18, 'RF18', 31, 1, 'BOM_UPLOAD'), renamedFrom: 'RF10', renameIds: [55] }, 18: { kind: 'current' } },
+    asms: [{ id: 18, mark: 'RF18', qty: 1, dispatch_id: 31 }],
+    dispatches: FULL2,
+    woMarks: [{ bom_assembly_id: 10 }],
+    lastReopen: REOPEN, ...o,
+  })
+
+  it('DONE Full shop MO: RF10 gone + RF18 added in the same slot → reopens now (ruling 25)', async () => {
+    const { svc, tx, reasons } = goneAndAdded()
     await svc.syncZone(SCOPE, 'eng1')
-    expect(tx.manufacturing_order.update).not.toHaveBeenCalledWith(expect.objectContaining({ data: { status: 'IN_PROGRESS' } }))
-    expect(tx.mo_status_history.create.mock.calls.map(c => c[0].data)).toEqual([expect.objectContaining({ from_status: 'DONE', to_status: 'DONE' })])
-    expect(reasons()[0]).toContain('เพิ่ม RF18')
-    expect(reasons()[0]).toContain('ลบ RF10')
+    expect(tx.manufacturing_order.update).toHaveBeenCalledWith({ where: { id: 7 }, data: { status: 'IN_PROGRESS' } })
+    const rows = tx.mo_status_history.create.mock.calls.map(c => c[0].data)
+    expect(rows[0]).toMatchObject({ from_status: 'DONE', to_status: 'IN_PROGRESS', changed_by: 'eng1', reason: 'BOM upload 2 เพิ่ม mark: RF18' })
+    expect(rows[1]).toMatchObject({ from_status: 'IN_PROGRESS', to_status: 'IN_PROGRESS' })
+    expect(reasons()[1]).toContain('เพิ่ม RF18')
+    expect(reasons()[1]).toContain('ลบ RF10')
+  })
+
+  it('Full shop RF10 gone + RF18 added, then the rename pairing sync → reopened, then reverted to DONE (both status rows)', async () => {
+    const up = goneAndAdded()
+    await up.svc.syncZone(SCOPE, 'eng1')
+    const reopen = up.tx.mo_status_history.create.mock.calls[0][0].data
+    expect(reopen).toMatchObject({ from_status: 'DONE', to_status: 'IN_PROGRESS', reason: REOPEN.reason })
+
+    const p = pairing()
+    await p.svc.syncZone(SCOPE, 'eng2')
+    expect(p.tx.mo_assembly_line.delete).toHaveBeenCalledWith({ where: { id: 2 } })
+    expect(p.tx.manufacturing_order.update).toHaveBeenCalledWith({ where: { id: 7 }, data: { status: 'DONE' } })
+    const rows = p.tx.mo_status_history.create.mock.calls.map(c => c[0].data)
+    expect(rows[0]).toMatchObject({ mo_id: 7, from_status: 'IN_PROGRESS', to_status: 'DONE', changed_by: 'eng2', reason: 'BOM upload 2: จับคู่ชื่อ mark แล้ว ไม่มี mark เพิ่ม — กลับเป็น DONE' })
+    expect(p.tx.manufacturing_order.update.mock.calls.flatMap(c => Object.keys(c[0].data))).not.toContain('actual_finish')
+    expect(p.tx.work_order.count.mock.calls[0][0].where).toEqual({ mo_id: 7, created_at: { gt: REOPEN.changed_at } })
+  })
+
+  it('reopened MO where a WO was already created for the added mark → the pairing sync does NOT revert', async () => {
+    const p = pairing({ wosAfter: 1 })
+    await p.svc.syncZone(SCOPE, 'eng2')
+    expect(p.tx.manufacturing_order.update).not.toHaveBeenCalledWith(expect.objectContaining({ data: { status: 'DONE' } }))
+    expect(p.tx.mo_status_history.create.mock.calls.map(c => c[0].data.to_status)).not.toContain('DONE')
+  })
+
+  it('a later status change after the reopen → no revert', async () => {
+    const p = pairing({ historyAfter: [{ from_status: 'IN_PROGRESS', to_status: 'IN_PROGRESS' }, { from_status: 'DONE', to_status: 'IN_PROGRESS' }] })
+    await p.svc.syncZone(SCOPE, 'eng2')
+    expect(p.tx.manufacturing_order.update).not.toHaveBeenCalledWith(expect.objectContaining({ data: { status: 'DONE' } }))
+  })
+
+  const stuck = (status: string, lastReopen: typeof REOPEN | null = null) => setup({
+    mo: { ...DONE_MO, status },
+    lines: [
+      { id: 1, bom_assembly_id: 10, qty: 1, line_seq: 0, removed_at: null, mark: 'EA1', rowQty: 1 },
+      { id: 2, bom_assembly_id: 12, qty: 1, line_seq: 1, removed_at: null, mark: 'EA4', rowQty: 1 },
+    ],
+    current: [row(10, 'EA1', 31, 1, 'BOM_UPLOAD'), row(12, 'EA4', 31, 1, 'BOM_UPLOAD')],
+    allFullShop: true,
+    dispatches: FULL2,
+    woMarks: [{ bom_assembly_id: 10 }],
+    lastReopen,
+  })
+
+  it('DONE MO already stuck with an uncovered line + a sync with no BOM change → reopens; second run → no writes', async () => {
+    const first = stuck('DONE')
+    await first.svc.syncZone(SCOPE, 'eng1')
+    expect(first.tx.manufacturing_order.update).toHaveBeenCalledWith({ where: { id: 7 }, data: { status: 'IN_PROGRESS' } })
+    expect(first.tx.mo_status_history.create.mock.calls.map(c => c[0].data)).toEqual([
+      expect.objectContaining({ from_status: 'DONE', to_status: 'IN_PROGRESS', changed_by: 'eng1', reason: 'BOM upload 2 เพิ่ม mark: EA4' }),
+    ])
+    const second = stuck('IN_PROGRESS', { ...REOPEN, reason: 'BOM upload 2 เพิ่ม mark: EA4' })
+    const res = await second.svc.syncZone(SCOPE, 'eng1')
+    expect(second.writes()).toEqual([])
+    expect(res.changed).toBe(false)
+  })
+
+  it('DONE MO with every line covered, and CONFIRMED / DRAFT MOs with an uncovered line → nothing', async () => {
+    const covered = stuck('DONE')
+    covered.tx.work_order_mark.findMany.mockResolvedValue([{ bom_assembly_id: 10 }, { bom_assembly_id: 12 }])
+    await covered.svc.syncZone(SCOPE, 'eng1')
+    expect(covered.writes()).toEqual([])
+    for (const st of ['CONFIRMED', 'DRAFT']) {
+      const m = stuck(st, REOPEN)
+      await m.svc.syncZone(SCOPE, 'eng1')
+      expect(m.writes()).toEqual([])
+      expect(m.tx.work_order_mark.findMany).not.toHaveBeenCalled()
+    }
   })
 
   it('DONE Separate MO: a gone mark in MAIN does not stop an ACC add from reopening', async () => {

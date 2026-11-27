@@ -1,7 +1,7 @@
 import { Injectable } from '@nestjs/common'
 import { MoStatus, Prisma } from '@prisma/client'
 import { PrismaService } from '../../prisma/prisma.service'
-import { BomLineageService, changedAfterCutoff, type CurrentRow, type Scope, type Successor } from '../mark-rename/bom-lineage.service'
+import { BomLineageService, changedAfterCutoff, lineRowResolver, type CurrentRow, type Scope, type Successor } from '../mark-rename/bom-lineage.service'
 import { loadAsmSnapshot, partLineText, type AssemblyDiff } from '../mark-rename/assembly-diff'
 import { bomVersionLabel } from './bom-version-label'
 import { ASM_FIELDS, asmValues, valueText } from './preshop/asm-fields'
@@ -17,6 +17,7 @@ type Tx = Prisma.TransactionClient
 type LineRow = { id: number; bom_assembly_id: number; qty: Prisma.Decimal | number; line_seq: number; removed_at: Date | null; bom_assembly: { assembly_mark: string; qty: Prisma.Decimal | number | null; slot?: string | null } }
 
 const num = (v: unknown) => (v == null ? 0 : Number(v))
+const REOPEN_TAG = 'เพิ่ม mark:' // the system reopen row: `BOM <label> เพิ่ม mark: …` (ruling 25)
 
 /** History lines for one repointed mark, under its new name (formats src/lib/moHistory.ts parses). */
 function diffLines(mark: string, d: AssemblyDiff): string[] {
@@ -71,7 +72,6 @@ export class MoBomSyncService {
     const touched: number[] = [] // assembly ids whose open WOs may need a top-up
     const live = new Map(lines.filter(l => !l.removed_at).map(l => [l.bom_assembly_id, l])) // assembly id → non-removed line
     const deleted = new Set<number>()
-    const goneSlots = new Set<string | null>() // slots where this sync dropped a mark (ruling 20)
     const succMemo = new Map<number, Promise<Successor>>() // the BOM doesn't change during the sync
     const successorOf = (id: number) => {
       if (!succMemo.has(id)) succMemo.set(id, this.lineage.successorOf(tx, id))
@@ -121,7 +121,7 @@ export class MoBomSyncService {
         touched.push(to.id)
       }
       live.delete(line.bom_assembly_id)
-      live.set(to.id, line)
+      live.set(to.id, { ...line, bom_assembly: { ...line.bom_assembly, assembly_mark: to.assembly_mark } })
       wrote = true
     }
 
@@ -135,7 +135,6 @@ export class MoBomSyncService {
         const { label: l } = await label()
         await tx.mo_assembly_line.update({ where: { id: line.id }, data: { removed_at: new Date(), removed_reason: `ลบใน BOM ${l}` } })
         live.delete(line.bom_assembly_id)
-        goneSlots.add(line.bom_assembly.slot ?? null)
         items.push(`ลบ ${line.bom_assembly.assembly_mark}`)
         wrote = true
       }
@@ -161,7 +160,6 @@ export class MoBomSyncService {
         if (s.kind === 'replaced') covered.add(s.row.id)
       }
     }
-    const added: { mark: string; slot: string | null }[] = []
     let seq = Math.max(-1, ...lines.map(l => l.line_seq))
     for (const r of bom.rows) {
       if (mo.follows_bom ? covered.has(r.id) : onAnyLine().has(r.id)) continue
@@ -169,7 +167,6 @@ export class MoBomSyncService {
       await tx.mo_assembly_line.create({ data: { mo_id: moId, bom_assembly_id: r.id, qty: new Prisma.Decimal(r.qty), line_seq: ++seq } })
       live.set(r.id, { id: -1, bom_assembly_id: r.id, qty: r.qty, line_seq: seq, removed_at: null, bom_assembly: { assembly_mark: r.assembly_mark, qty: r.qty } })
       items.push(...(await this.newMarkLines(tx, r.id, r.qty)))
-      added.push({ mark: r.assembly_mark, slot: r.slot })
       touched.push(r.id)
       wrote = true
     }
@@ -189,17 +186,27 @@ export class MoBomSyncService {
     if (lineChanged || typeFlipped) await this.mo.bumpRevision(tx, mo, items)
     if (lineChanged) await this.mo.syncWos(tx, moId, touched, actor)
 
-    // 7. DONE MO got new marks → back to IN_PROGRESS (decision 17, automatic by
-    //    design) — only for marks added in a slot where this sync dropped none
-    //    (ruling 20: an unpaired rename looks like add + gone); otherwise the MO
-    //    stays DONE and the adds show in History and the BOM update badge
+    // 7. ruling 25 (replaces 20), state-based so a stuck MO heals on the next
+    //    save: a DONE MO with a live line no WO works on (its row or a row it
+    //    replaced) goes back to IN_PROGRESS (decision 17); a reopen the system
+    //    made that a rename pairing now explains (no line without work, no WO
+    //    created since) goes back to DONE. Actual dates are never touched.
     let status: MoStatus = mo.status
-    const reopenBy = added.filter(a => !goneSlots.has(a.slot)).map(a => a.mark)
-    if (status === 'DONE' && reopenBy.length) {
-      const { label: l } = await label()
-      await tx.manufacturing_order.update({ where: { id: moId }, data: { status: 'IN_PROGRESS' } })
-      await tx.mo_status_history.create({ data: { mo_id: moId, from_status: 'DONE', to_status: 'IN_PROGRESS', changed_by: actor, reason: `BOM ${l} เพิ่ม mark: ${reopenBy.join(', ')}` } })
-      status = 'IN_PROGRESS'
+    if (status === 'DONE' || status === 'IN_PROGRESS') {
+      const bare = await this.linesWithoutWork(tx, moId, live, successorOf)
+      if (status === 'DONE' && bare.length) {
+        const { label: l } = await label()
+        await tx.manufacturing_order.update({ where: { id: moId }, data: { status: 'IN_PROGRESS' } })
+        await tx.mo_status_history.create({ data: { mo_id: moId, from_status: 'DONE', to_status: 'IN_PROGRESS', changed_by: actor, reason: `BOM ${l} ${REOPEN_TAG} ${bare.join(', ')}` } })
+        status = 'IN_PROGRESS'
+        wrote = true
+      } else if (status === 'IN_PROGRESS' && !bare.length && (await this.revertableReopen(tx, moId))) {
+        const { label: l } = await label()
+        await tx.manufacturing_order.update({ where: { id: moId }, data: { status: 'DONE' } })
+        await tx.mo_status_history.create({ data: { mo_id: moId, from_status: 'IN_PROGRESS', to_status: 'DONE', changed_by: actor, reason: `BOM ${l}: จับคู่ชื่อ mark แล้ว ไม่มี mark เพิ่ม — กลับเป็น DONE` } })
+        status = 'DONE'
+        wrote = true
+      }
     }
 
     // 8. one History row for everything visible
@@ -208,6 +215,26 @@ export class MoBomSyncService {
       await tx.mo_status_history.create({ data: { mo_id: moId, from_status: status, to_status: status, changed_by: actor, reason: `อัปเดตตาม BOM ${kind} ${l}: ${items.join(' · ')}` } })
     }
     return { moId, changed: wrote }
+  }
+
+  /** Marks of live lines with no work at all: no live mark on a non-CANCELLED
+   *  WO on the line's row or a row it replaced (ruling 25). */
+  private async linesWithoutWork(tx: Tx, moId: number, live: Map<number, LineRow>, successorOf: (id: number) => Promise<Successor>): Promise<string[]> {
+    if (!live.size) return []
+    const marks = await tx.work_order_mark.findMany({ where: { removed_at: null, work_order: { mo_id: moId, status: { not: 'CANCELLED' } } }, select: { bom_assembly_id: true } })
+    const rowOf = await lineRowResolver({ successorOf: (_db, id) => successorOf(id) }, tx, marks.map(m => m.bom_assembly_id), live.keys())
+    const worked = new Set(marks.map(m => rowOf(m.bom_assembly_id)))
+    return [...live.entries()].filter(([row]) => !worked.has(row)).map(([, l]) => l.bom_assembly.assembly_mark)
+  }
+
+  /** Ruling 25.2: the MO's last status change is the system reopen (step 7)
+   *  and no WO of the MO was created after it. */
+  private async revertableReopen(tx: Tx, moId: number): Promise<boolean> {
+    const reopen = await tx.mo_status_history.findFirst({ where: { mo_id: moId, from_status: 'DONE', to_status: 'IN_PROGRESS' }, orderBy: { id: 'desc' }, select: { id: true, reason: true, changed_at: true } })
+    if (!reopen || !reopen.reason.startsWith('BOM ') || !reopen.reason.includes(REOPEN_TAG)) return false
+    const later = await tx.mo_status_history.findMany({ where: { mo_id: moId, id: { gt: reopen.id } }, select: { from_status: true, to_status: true } })
+    if (later.some(h => h.from_status !== h.to_status)) return false
+    return (await tx.work_order.count({ where: { mo_id: moId, created_at: { gt: reopen.changed_at } } })) === 0
   }
 
   /** Engineering undid the assembly rename `from` → `to` (live test bug 2,
