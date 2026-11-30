@@ -11,11 +11,12 @@ import { MoAllocationService } from './mo-allocation.service'
 import { MoPrintService } from './mo-print/mo-print.service'
 import { PreshopService } from './preshop/preshop.service'
 import { MoPartService } from './mo-part/mo-part.service'
+import { MoBomSyncService } from './mo-bom-sync.service'
 
 @Module({
   imports: [MailModule, WorkOrdersModule, DrawingsModule, FileStorageModule, MarkRenameModule],
   controllers: [ManufacturingOrderController],
-  providers: [ManufacturingOrderService, MoCodeGenerator, MoAllocationService, MoPrintService, MoPartService, PreshopService],
-  exports: [ManufacturingOrderService, MoAllocationService],
+  providers: [ManufacturingOrderService, MoCodeGenerator, MoAllocationService, MoPrintService, MoPartService, PreshopService, MoBomSyncService],
+  exports: [ManufacturingOrderService, MoAllocationService, MoBomSyncService],
 })
 export class ManufacturingOrdersModule {}

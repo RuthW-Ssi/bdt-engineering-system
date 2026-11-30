@@ -1589,6 +1589,21 @@ model manufacturing_order {
   // the BOM) before the full shop drawing exists; its operations start with
   // the system op 000 "Build-up(Pre-Shop)" (routing template SYS-PRESHOP).
   shop_type                MoShopType          @default(FULL_SHOP)
+  // Stored fact: op 000 "Build-up(Pre-Shop)" is listed / usable on this MO.
+  // Backfilled from shop_type = PRE_SHOP; no longer derived from shop_type.
+  has_preshop_op           Boolean             @default(false)
+  // When the user last acknowledged the BOM changes shown against this MO.
+  bom_ack_at               DateTime?           @db.Timestamptz
+  // The newest mo_status_history row acknowledged (2026-11-27): the BOM update
+  // information is rows with a higher id — no timestamp precision games.
+  // bom_ack_at stays for display. Never moves backwards.
+  bom_ack_history_id       Int?
+  // MO follows the BOM (2026-11-26, rulings 16-17): created from the zone's
+  // BOM → every current row not on a line is added by the sync; legacy MOs
+  // (false) only get marks new in a version. Sync + decisions only act on BOM
+  // changes whose dispatch was uploaded after bom_cutoff_at.
+  follows_bom              Boolean             @default(false)
+  bom_cutoff_at            DateTime?           @db.Timestamptz
   // MO version (2026-10-09): +1 each time the assembly / part data that goes on
   // the printed MO/WO changes after Confirm — uploads, part edits, BOM compare
   // results, mark renames. Plan-date edits and DRAFT changes don't count.
@@ -1653,6 +1668,9 @@ model mo_assembly_line {
   bom_assembly    bom_assembly        @relation(fields: [bom_assembly_id], references: [id])
   qty             Decimal             @db.Decimal(12, 3) // P13 · ≤ remaining at create time
   line_seq        Int                 @default(0)
+  // Soft-removed (BOM dropped the assembly); kept for WO / history references.
+  removed_at      DateTime?           @db.Timestamptz
+  removed_reason  String?             @db.Text
 
   @@unique([mo_id, bom_assembly_id]) // no duplicate assemblies within one MO
   @@index([bom_assembly_id])

@@ -1,6 +1,6 @@
 import { PreshopService } from './preshop/preshop.service'
 import { BadRequestException, ConflictException, NotFoundException } from '@nestjs/common'
-import { ManufacturingOrderService, orderPartRenames } from './manufacturing-orders.service'
+import { ManufacturingOrderService } from './manufacturing-orders.service'
 
 // Scoped to findOne()'s stale_assembly_warnings (WO BOM-Version Hold, Sprint 20 · Task 5).
 //
@@ -88,41 +88,6 @@ function makeService(mo: unknown, cmpResult: { is_outdated: boolean; delta_types
   )
   return { svc, prisma, workOrders }
 }
-
-// Fix round 1 (code review of 5370f60/716f4da, item 6): a part-rename chain
-// spanning several assemblies in one save must apply in dependency order.
-describe('orderPartRenames', () => {
-  it('a chain P1→P2 while P2→P3 (same dispatch) applies P2→P3 first, vacating P2', () => {
-    const a = { dispatchId: 1, from: 'P1', to: 'P2' }
-    const b = { dispatchId: 1, from: 'P2', to: 'P3' }
-    expect(orderPartRenames([a, b])).toEqual([b, a])
-  })
-
-  it('independent renames (no shared names) keep their given order', () => {
-    const a = { dispatchId: 1, from: 'X1', to: 'Y1' }
-    const b = { dispatchId: 1, from: 'X2', to: 'Y2' }
-    expect(orderPartRenames([a, b])).toEqual([a, b])
-  })
-
-  it('a chain in a DIFFERENT dispatch never blocks one in this dispatch', () => {
-    const a = { dispatchId: 1, from: 'P1', to: 'P2' }
-    const b = { dispatchId: 2, from: 'P2', to: 'P3' } // same names, different dispatch — unrelated
-    expect(orderPartRenames([a, b])).toEqual([a, b])
-  })
-
-  it('a genuine cycle (A→B, B→A) falls back to the given order instead of looping forever', () => {
-    const a = { dispatchId: 1, from: 'A', to: 'B' }
-    const b = { dispatchId: 1, from: 'B', to: 'A' }
-    expect(orderPartRenames([a, b])).toEqual([a, b])
-  })
-
-  it('a 3-link chain P1→P2→P3→P4 applies from the end backwards', () => {
-    const a = { dispatchId: 1, from: 'P1', to: 'P2' }
-    const b = { dispatchId: 1, from: 'P2', to: 'P3' }
-    const c = { dispatchId: 1, from: 'P3', to: 'P4' }
-    expect(orderPartRenames([a, b, c])).toEqual([c, b, a])
-  })
-})
 
 describe('ManufacturingOrderService.findOne — stale_assembly_warnings', () => {
   it('DRAFT MO with an assembly line whose mark was changed/removed in a later dispatch revision → 1 matching entry', async () => {
@@ -606,66 +571,251 @@ describe('ManufacturingOrderService.findAll — MO Part', () => {
   })
 })
 
-// MO type replaces the mark prefix (2026-10-07). PRE_SHOP: marks from a Dispatch
-// Note / pre-shop drawing become a PRE_SHOP BOM dispatch + MO lines; op 000
-// "Build-up(Pre-Shop)" leads its operations.
-describe('ManufacturingOrderService.create — MO type', () => {
-  const PRE = [{ assembly_mark: 'BUH1-3', qty: 2, weight_kg: 3561.15, surface_area_m2: null, length_mm: 10550, parts: [] }]
-  function make() {
-    const tx = {
-      manufacturing_order: { create: jest.fn().mockResolvedValue({ id: 41, mo_code: 'MO-26000041' }) },
+// MO follows the BOM (2026-11-26, wiki features/mo-bom-sync-plan.md §2): the
+// MO takes every current assembly of its zone at full qty — no picking, no
+// type choice. One live MO per zone stays, checked under a per-zone lock.
+describe('ManufacturingOrderService.create — from the zone\'s BOM', () => {
+  const ROW = (id: number, mark: string, qty: number, source: 'PRE_SHOP' | 'BOM_UPLOAD' = 'BOM_UPLOAD') => ({ id, assembly_mark: mark, slot: null, dispatch_id: 30, source, qty })
+  function make(bom: { rows: ReturnType<typeof ROW>[]; allFullShop: boolean; empty: boolean }, existing: { id: number; mo_code: string } | null = null) {
+    const tx: any = {
+      manufacturing_order: { create: jest.fn().mockResolvedValue({ id: 50, mo_code: 'MO-F50' }), findFirst: jest.fn().mockResolvedValue(existing), update: jest.fn() },
       mo_assembly_line: { createMany: jest.fn() },
       mo_status_history: { create: jest.fn() },
+      bom_dispatch: { findMany: jest.fn().mockResolvedValue([{ id: 30, source: bom.allFullShop ? 'BOM_UPLOAD' : 'PRE_SHOP', revision: bom.allFullShop ? 0 : 2 }]) },
+      $queryRaw: jest.fn(),
     }
     const prisma = {
       routing_template: { findUnique: jest.fn().mockResolvedValue({ id: 7 }) },
-      mark_prefix_master: { findUnique: jest.fn().mockResolvedValue({ code: 'CO' }) },
-      project_zone: { findFirst: jest.fn().mockResolvedValue({ id: 3 }) },
+      mark_prefix_master: { findUnique: jest.fn() },
+      project_zone: { findFirst: jest.fn().mockResolvedValue({ id: 33 }) },
       sub_zone: { findFirst: jest.fn().mockResolvedValue({ id: 8 }) },
-      manufacturing_order: { findFirst: jest.fn().mockResolvedValue(null) }, // zone has no MO yet
-      bom_assembly: { count: jest.fn().mockResolvedValue(0) }, // zone has no real BOM yet
+      manufacturing_order: { findFirst: tx.manufacturing_order.findFirst },
       $transaction: jest.fn((cb: (t: unknown) => unknown) => cb(tx)),
     }
-    // create checks one-MO-per-zone inside the transaction, under a zone lock (2026-11-04)
-    Object.assign(tx, { $queryRaw: jest.fn(), manufacturing_order: { ...tx.manufacturing_order, findFirst: prisma.manufacturing_order.findFirst } })
-    const preshop = { createDispatch: jest.fn().mockResolvedValue(new Map([['BUH1-3', 700]])) }
-    const svc = new ManufacturingOrderService(prisma as any, { log: jest.fn() } as any, { generate: jest.fn().mockResolvedValue('MO-26000041') } as any, {} as any, {} as any, {} as any, preshop as any)
-    jest.spyOn(svc, 'findOne').mockResolvedValue({ id: 41 } as any)
-    return { svc, tx, prisma, preshop }
+    const lineage = { currentZoneBom: jest.fn().mockResolvedValue(bom) }
+    const codeGen = { generate: jest.fn().mockResolvedValue('MO-F50') }
+    const svc = new ManufacturingOrderService(prisma as any, { log: jest.fn() } as any, codeGen as any, {} as any, {} as any, {} as any, {} as any, {} as any, lineage as any)
+    jest.spyOn(svc, 'findOne').mockResolvedValue({ id: 50 } as any)
+    return { svc, tx, prisma, lineage, codeGen }
   }
+  const FULL = { rows: [ROW(301, 'RF5', 2), ROW(302, 'RF10', 4)], allFullShop: true, empty: false }
+  const DTO = { routing_template_id: 7, project_id: 16, zone_id: 33 }
 
-  it('PRE_SHOP: stores the upload as a PRE_SHOP dispatch and links its assemblies as MO lines, no prefix', async () => {
-    const { svc, tx, prisma, preshop } = make()
-    await svc.create({ shop_type: 'PRE_SHOP', routing_template_id: 7, project_id: 5, zone_id: 3, assembly_lines: [], preshop_assemblies: PRE } as any, 1, 'tao')
-    expect(prisma.mark_prefix_master.findUnique).not.toHaveBeenCalled()
-    expect(tx.manufacturing_order.create.mock.calls[0][0].data).toMatchObject({ shop_type: 'PRE_SHOP', primary_mark_prefix_code: null, project_id: 5, zone_id: 3, sub_zone_id: null })
-    expect(preshop.createDispatch).toHaveBeenCalledWith(tx, { project_id: 5, zone_id: 3, sub_zone_id: null }, PRE, 1)
-    expect(tx.mo_assembly_line.createMany.mock.calls[0][0].data.map((l: any) => [l.mo_id, l.bom_assembly_id, Number(l.qty)])).toEqual([[41, 700, 2]])
+  it('create takes every current BOM row at full qty, ignores assembly_lines/shop_type', async () => {
+    const { svc, tx, lineage, codeGen } = make(FULL)
+    await svc.create({ ...DTO, shop_type: 'PRE_SHOP', assembly_lines: [{ bom_assembly_id: 999, qty: 1 }], preshop_assemblies: [{ assembly_mark: 'X', qty: 1, parts: [] }] } as any, 1, 'tao')
+    expect(lineage.currentZoneBom).toHaveBeenCalledWith(tx, { projectId: 16, zoneId: 33, subZoneId: null })
+    expect(tx.manufacturing_order.create.mock.calls[0][0].data).toMatchObject({ shop_type: 'FULL_SHOP', has_preshop_op: false, project_id: 16, zone_id: 33, sub_zone_id: null, routing_template_id: 7, status: 'DRAFT' })
+    expect(tx.mo_assembly_line.createMany.mock.calls[0][0].data.map((l: any) => [l.mo_id, l.bom_assembly_id, Number(l.qty), l.line_seq])).toEqual([[50, 301, 2, 0], [50, 302, 4, 1]])
+    expect(codeGen.generate).toHaveBeenCalledWith(tx, 'FULL_SHOP')
   })
 
-  // the real BOM is there → no pre-shop (2026-10-09, user: "ถ้ามี bom แล้ว pre-shop type จะไม่สามารถกดได้")
-  it('PRE_SHOP is refused in a zone that already has a real BOM', async () => {
-    const { svc, prisma } = make()
-    prisma.bom_assembly.count.mockResolvedValue(5)
-    await expect(svc.create({ shop_type: 'PRE_SHOP', routing_template_id: 7, project_id: 5, zone_id: 3, assembly_lines: [] } as any, 1, 'tao')).rejects.toThrow('Zone นี้มี BOM แล้ว')
+  it('a created MO follows the BOM from its create time (rulings 16-17)', async () => {
+    const { svc, tx } = make(FULL)
+    const before = Date.now()
+    await svc.create(DTO as any, 1, 'tao')
+    const data = tx.manufacturing_order.create.mock.calls[0][0].data
+    expect(data.follows_bom).toBe(true)
+    expect(data.bom_cutoff_at).toBeInstanceOf(Date)
+    expect(data.bom_cutoff_at.getTime()).toBeGreaterThanOrEqual(before)
   })
 
-  it('PRE_SHOP needs a project and zone for its upload', async () => {
-    const { svc } = make()
-    await expect(svc.create({ shop_type: 'PRE_SHOP', routing_template_id: 7, assembly_lines: [], preshop_assemblies: PRE } as any, 1, 'tao')).rejects.toThrow('project_id and zone_id')
+  it('a new MO starts acknowledged: bom_ack_at = the create row\'s changed_at, bom_ack_history_id = its id (ruling 19)', async () => {
+    const { svc, tx } = make(FULL)
+    tx.mo_status_history.create.mockResolvedValueOnce({ id: 501 })
+    await svc.create(DTO as any, 1, 'tao')
+    const ack = tx.manufacturing_order.create.mock.calls[0][0].data.bom_ack_at
+    expect(ack).toBeInstanceOf(Date)
+    expect(tx.mo_status_history.create.mock.calls[0][0].data.changed_at).toBe(ack)
+    expect(tx.manufacturing_order.update).toHaveBeenCalledWith({ where: { id: 50 }, data: { bom_ack_history_id: 501 } })
   })
 
-  it('needs at least one assembly, and FULL_SHOP takes no upload', async () => {
-    const { svc } = make()
-    await expect(svc.create({ routing_template_id: 7, assembly_lines: [] } as any, 1, 'tao')).rejects.toThrow('At least one assembly')
-    await expect(svc.create({ shop_type: 'FULL_SHOP', routing_template_id: 7, project_id: 5, zone_id: 3, assembly_lines: [], preshop_assemblies: PRE } as any, 1, 'tao')).rejects.toThrow('PRE_SHOP')
+  it('zone with no current BOM → 400 "Zone นี้ยังไม่มี BOM — รอทีม Engineer อัปโหลดก่อน"', async () => {
+    const { svc, tx } = make({ rows: [], allFullShop: false, empty: true })
+    await expect(svc.create(DTO as any, 1, 'tao')).rejects.toThrow(new BadRequestException('Zone นี้ยังไม่มี BOM — รอทีม Engineer อัปโหลดก่อน'))
+    expect(tx.manufacturing_order.create).not.toHaveBeenCalled()
+  })
+
+  it('only pre-shop rows → shop_type PRE_SHOP, has_preshop_op true', async () => {
+    const { svc, tx, codeGen } = make({ rows: [ROW(401, 'RF5', 2, 'PRE_SHOP')], allFullShop: false, empty: false })
+    await svc.create(DTO as any, 1, 'tao')
+    expect(tx.manufacturing_order.create.mock.calls[0][0].data).toMatchObject({ shop_type: 'PRE_SHOP', has_preshop_op: true })
+    expect(codeGen.generate).toHaveBeenCalledWith(tx, 'PRE_SHOP')
+  })
+
+  it('history row "สร้าง MO จาก BOM <label>: เพิ่ม …"', async () => {
+    const pre = make({ rows: [ROW(401, 'RF5', 2, 'PRE_SHOP'), ROW(402, 'RF10', 1, 'PRE_SHOP')], allFullShop: false, empty: false })
+    await pre.svc.create(DTO as any, 1, 'tao')
+    expect(pre.tx.mo_status_history.create).toHaveBeenCalledWith({ data: { mo_id: 50, from_status: 'DRAFT', to_status: 'DRAFT', changed_by: 'tao', changed_at: expect.any(Date),
+      reason: 'สร้าง MO จาก BOM Pre-shop rev 2: เพิ่ม RF5 (ชุด 2) · เพิ่ม RF10 (ชุด 1)' } })
+    // Full shop: the upload number (same helper as the BOM page)
+    const full = make(FULL)
+    full.tx.bom_dispatch.findMany.mockImplementation(({ where }: any) => Promise.resolve(where.id ? [{ id: 30, project_id: 16, zone_id: 33, sub_zone_id: null }] : [{ id: 29, source: 'BOM_UPLOAD', revision: 0, project_id: 16, zone_id: 33, sub_zone_id: null }, { id: 30, source: 'BOM_UPLOAD', revision: 0, project_id: 16, zone_id: 33, sub_zone_id: null }].sort((a, b) => where.source === 'BOM_UPLOAD' ? a.id - b.id : b.id - a.id)))
+    await full.svc.create(DTO as any, 1, 'tao')
+    expect(full.tx.mo_status_history.create.mock.calls[0][0].data.reason).toBe('สร้าง MO จาก BOM Full shop upload 2: เพิ่ม RF5 (ชุด 2) · เพิ่ม RF10 (ชุด 4)')
+  })
+
+  it('409s when the zone already has a live MO, checked under a per-zone advisory lock', async () => {
+    const { svc, tx, prisma } = make(FULL, { id: 36, mo_code: 'MO-26000013' })
+    await expect(svc.create(DTO as any, 1, 'tao')).rejects.toThrow('Zone นี้มี MO-26000013 อยู่แล้ว (1 zone ได้ 1 MO)')
+    expect(prisma.manufacturing_order.findFirst.mock.calls[0][0].where).toEqual({
+      kind: 'ASSEMBLY', status: { not: 'CANCELLED' },
+      OR: [{ zone_id: 33 }, { assembly_lines: { some: { bom_assembly: { dispatch: { zone_id: 33 } } } } }],
+    })
+    const lock = tx.$queryRaw.mock
+    expect(lock.calls[0][0].join('?')).toContain('pg_advisory_xact_lock')
+    expect(lock.calls[0].slice(1)).toEqual([4201, 33])
+    expect(lock.invocationCallOrder[0]).toBeLessThan(prisma.manufacturing_order.findFirst.mock.invocationCallOrder[0])
+  })
+
+  it('needs a routing, a project and a zone', async () => {
+    const { svc } = make(FULL)
+    await expect(svc.create({ project_id: 16, zone_id: 33 } as any, 1, 'tao')).rejects.toThrow('routing_template_id is required')
+    await expect(svc.create({ routing_template_id: 7 } as any, 1, 'tao')).rejects.toThrow('project_id and zone_id')
+  })
+
+  it('an MO cannot be confirmed or started without assemblies (removed lines do not count) and a routing', async () => {
+    const prisma = {
+      manufacturing_order: { findUnique: jest.fn().mockResolvedValue({ id: 60, mo_code: 'MO-60', status: 'DRAFT', kind: 'ASSEMBLY', shop_type: 'PRE_SHOP', has_preshop_op: true, routing_template_id: null }) },
+      mo_assembly_line: { count: jest.fn().mockResolvedValue(0) },
+    }
+    const svc = new ManufacturingOrderService(prisma as any, {} as any, {} as any, {} as any, {} as any, {} as any)
+    await expect(svc.changeStatus(60, { to_status: 'CONFIRMED', reason: 'x' } as any, 1, 'tao')).rejects.toThrow('ยังไม่มี assembly')
+    expect(prisma.mo_assembly_line.count).toHaveBeenCalledWith({ where: { mo_id: 60, removed_at: null } })
+    prisma.mo_assembly_line.count.mockResolvedValue(4)
+    await expect(svc.changeStatus(60, { to_status: 'CONFIRMED', reason: 'x' } as any, 1, 'tao')).rejects.toThrow('ยังไม่ได้เลือก routing')
+  })
+})
+
+// Decision 4 + spec §8 (updated): the MO-page pre-shop upload is closed for every MO.
+describe('ManufacturingOrderService.mergePreshop', () => {
+  it('mergePreshop → 400 "อัปโหลด pre-shop ที่หน้า BOM"', async () => {
+    const prisma = { manufacturing_order: { findUnique: jest.fn().mockResolvedValue({ id: 36, mo_code: 'MO-1', status: 'DRAFT', kind: 'ASSEMBLY', shop_type: 'PRE_SHOP' }) } }
+    const svc = new ManufacturingOrderService(prisma as any, {} as any, {} as any, {} as any, {} as any, {} as any)
+    for (const dto of [{ source: 'DISPATCH_NOTE', dry_run: true }, { source: 'PRESHOP_PDF', preshop_assemblies: [] }, { source: 'BOM', assembly_lines: [] }]) {
+      await expect(svc.mergePreshop(36, dto as any, 1, 'tao')).rejects.toThrow(new BadRequestException('อัปโหลด pre-shop ที่หน้า BOM'))
+    }
+  })
+})
+
+// MO page BOM update button (spec §4): the read model comes from
+// mo-bom-updates.ts; the service adds the MO lookup, the ack and the list badge.
+describe('ManufacturingOrderService — BOM updates', () => {
+  function make(mo: Record<string, unknown>) {
+    const ackAt = { value: (mo.bom_ack_at as Date | null) ?? null }
+    const ackId = { value: (mo.bom_ack_history_id as number | null) ?? null }
+    const history = [{ id: 40, from_status: 'IN_PROGRESS', to_status: 'IN_PROGRESS', reason: 'อัปเดตตาม BOM Full shop upload 2: ลบ RF7', changed_by: 'eng', changed_at: new Date(Date.now() - 60_000) }]
+    // the raw ack UPDATE moves the acked row id up to the MO's newest row (here 40)
+    const tx = { manufacturing_order: { update: jest.fn() }, mo_status_history: { create: jest.fn() }, $executeRaw: jest.fn().mockImplementation(() => { ackId.value = 40; return Promise.resolve(1) }) }
+    const prisma = {
+      manufacturing_order: { findUnique: jest.fn().mockImplementation(() => Promise.resolve({ ...mo, bom_ack_at: ackAt.value, bom_ack_history_id: ackId.value })) },
+      work_order_mark: { findMany: jest.fn().mockResolvedValue([{ id: 1, work_order_id: 10, bom_assembly_id: 100, qty_planned: '2', qty_done: null, bom_assembly: { assembly_mark: 'RF7', status: 'INACTIVE', dispatch: { source: 'BOM_UPLOAD', revision: 0 } }, work_order: { wo_code: 'WO-10', status: 'IN_PROGRESS' } }]) },
+      mo_status_history: { findMany: jest.fn().mockImplementation(({ where }: any) => Promise.resolve(history.filter(h => (!where.changed_at || h.changed_at > where.changed_at.gt) && (!where.id || h.id > where.id.gt)))) },
+      $transaction: jest.fn((cb: (t: unknown) => unknown) => cb(tx)),
+    }
+    Object.assign(prisma.manufacturing_order, { findMany: jest.fn().mockResolvedValue([
+      { ...mo, id: 7, status: 'IN_PROGRESS', kind: 'ASSEMBLY', _count: { assembly_lines: 1, part_lines: 0 } },
+      { ...mo, id: 8, status: 'CANCELLED', kind: 'ASSEMBLY', _count: { assembly_lines: 1, part_lines: 0 } },
+      { ...mo, id: 9, status: 'DRAFT', kind: 'PART', _count: { assembly_lines: 0, part_lines: 3 } },
+    ]) })
+    const lineage = { successorOf: jest.fn().mockResolvedValue({ kind: 'gone' }), diffRows: jest.fn(), currentZoneBom: jest.fn() }
+    const svc = new ManufacturingOrderService(prisma as any, {} as any, {} as any, {} as any, {} as any, {} as any, {} as any, {} as any, lineage as any)
+    return { svc, prisma, tx, lineage }
+  }
+  const MO = { id: 7, mo_code: 'MO-F7', status: 'IN_PROGRESS', kind: 'ASSEMBLY', bom_ack_at: null }
+
+  it('ack without a row id acks every row so far, never moving back; badge drops to decisions only', async () => {
+    const { svc, tx } = make(MO)
+    expect((await svc.getBomUpdates(7)).badge).toBe(2) // 1 decision + 1 info
+    const r = await svc.ackBomUpdates(7, 'tao')
+    const [sql, ...vals] = tx.$executeRaw.mock.calls[0]
+    expect(sql.join('?')).toContain('bom_ack_history_id = GREATEST(bom_ack_history_id, (SELECT max(id) FROM mo_status_history WHERE mo_id = ?))')
+    expect(sql.join('?')).toContain('bom_ack_at = GREATEST(bom_ack_at, now())')
+    expect(vals).toEqual([7, 7])
+    expect(tx.manufacturing_order.update).not.toHaveBeenCalled()
+    expect(tx.mo_status_history.create).toHaveBeenCalledWith({ data: { mo_id: 7, from_status: 'IN_PROGRESS', to_status: 'IN_PROGRESS', changed_by: 'tao', reason: 'รับทราบ BOM update' } })
+    expect(r.info).toEqual([])
+    expect(r.decisions).toHaveLength(1)
+    expect(r.badge).toBe(1)
+  })
+
+  // Ruling 19 (C2): ack by history row id — bom_ack_at = that row's changed_at,
+  // copied in SQL so the microseconds survive (a JS Date would truncate them)
+  // Final re-review C/D: the acked row id is stored (info filters on id > it);
+  // neither column ever moves backwards
+  it('ack with seen_history_id stores that id and its changed_at, both via GREATEST; the row must belong to the MO', async () => {
+    const { svc, tx, prisma } = make(MO)
+    ;(prisma.mo_status_history as any).findFirst = jest.fn().mockResolvedValue({ id: 91 })
+    await svc.ackBomUpdates(7, 'tao', 91)
+    expect((prisma.mo_status_history as any).findFirst).toHaveBeenCalledWith({ where: { id: 91, mo_id: 7 }, select: { id: true } })
+    const [sql, ...vals] = tx.$executeRaw.mock.calls[0]
+    expect(sql.join('?')).toContain('SET bom_ack_history_id = GREATEST(bom_ack_history_id, ?)')
+    expect(sql.join('?')).toContain('bom_ack_at = GREATEST(bom_ack_at, (SELECT changed_at FROM mo_status_history WHERE id = ? AND mo_id = ?))')
+    expect(vals).toEqual([91, 91, 7, 7])
+    expect(tx.manufacturing_order.update).not.toHaveBeenCalled()
+
+    ;(prisma.mo_status_history as any).findFirst.mockResolvedValue(null)
+    await expect(svc.ackBomUpdates(7, 'tao', 999)).rejects.toThrow(BadRequestException)
+  })
+
+  it('MO list rows gain bom_update_badge (non-CANCELLED ASSEMBLY MOs only); line count leaves removed lines out', async () => {
+    const { svc, prisma } = make(MO)
+    const rows = await svc.findAll({})
+    expect(rows.map(r => [r.id, r.bom_update_badge])).toEqual([[7, 2], [8, 0], [9, 0]])
+    expect((prisma.manufacturing_order as any).findMany.mock.calls[0][0].include._count).toEqual({ select: { assembly_lines: { where: { removed_at: null } }, part_lines: true } })
+    expect(prisma.work_order_mark.findMany).toHaveBeenCalledTimes(1)
+  })
+
+  // Ruling 22 (I4): the list badge = open decisions + info; DONE WOs are never
+  // resolved; the zone BOM / renames are read once per call (shared cache)
+  it('MO list badge skips DONE WOs and shares one lineage cache across MOs', async () => {
+    const { svc, prisma, lineage } = make(MO)
+    ;(prisma.manufacturing_order as any).findMany.mockResolvedValue([
+      { ...MO, id: 7, _count: { assembly_lines: 1, part_lines: 0 } },
+      { ...MO, id: 6, _count: { assembly_lines: 1, part_lines: 0 } },
+    ])
+    await svc.findAll({})
+    for (const c of prisma.work_order_mark.findMany.mock.calls) expect(c[0].where.work_order.status).toEqual({ notIn: ['CANCELLED', 'DONE'] })
+    const caches = lineage.successorOf.mock.calls.map(c => c[2])
+    expect(caches).toHaveLength(2)
+    expect(caches[0]).toBeDefined()
+    expect(caches[0]).toBe(caches[1])
+  })
+
+  it('ack is refused for an MO Part or a CANCELLED MO; a CANCELLED MO lists nothing', async () => {
+    for (const mo of [{ ...MO, kind: 'PART' }, { ...MO, status: 'CANCELLED' }]) {
+      const { svc, tx, prisma } = make(mo)
+      await expect(svc.ackBomUpdates(7, 'tao')).rejects.toThrow(BadRequestException)
+      expect(tx.manufacturing_order.update).not.toHaveBeenCalled()
+      if (mo.status === 'CANCELLED') {
+        await expect(svc.getBomUpdates(7)).resolves.toEqual({ decisions: [], done_wo_info: [], info: [], badge: 0 })
+        expect(prisma.work_order_mark.findMany).not.toHaveBeenCalled()
+      }
+    }
+  })
+
+  it('an MO Part has no BOM updates', async () => {
+    const { svc, prisma } = make({ ...MO, kind: 'PART' })
+    await expect(svc.getBomUpdates(7)).resolves.toEqual({ decisions: [], done_wo_info: [], info: [], badge: 0 })
+    expect(prisma.work_order_mark.findMany).not.toHaveBeenCalled()
+  })
+
+  it('zone-bom-summary: no BOM → shop_type null', async () => {
+    const { svc, lineage } = make(MO)
+    lineage.currentZoneBom.mockResolvedValue({ rows: [], allFullShop: false, empty: true })
+    await expect(svc.zoneBomSummary(16, 33)).resolves.toEqual({ assemblies: 0, shop_type: null })
+    expect(lineage.currentZoneBom.mock.calls[0][1]).toEqual({ projectId: 16, zoneId: 33, subZoneId: null })
+    lineage.currentZoneBom.mockResolvedValue({ rows: [{ id: 1 }, { id: 2 }], allFullShop: false, empty: false })
+    await expect(svc.zoneBomSummary(16, 33)).resolves.toEqual({ assemblies: 2, shop_type: 'PRE_SHOP' })
+    lineage.currentZoneBom.mockResolvedValue({ rows: [{ id: 1 }], allFullShop: true, empty: false })
+    await expect(svc.zoneBomSummary(16, 33)).resolves.toEqual({ assemblies: 1, shop_type: 'FULL_SHOP' })
   })
 })
 
 describe('ManufacturingOrderService.findOne — PRE_SHOP op 000', () => {
   it('puts op 000 from SYS-PRESHOP before the routing operations', async () => {
     const op000 = { id: 900, sequence: 0, op_code: 'OP-000', name: 'Build-up(Pre-Shop)', activities_snapshot: [] }
-    const mo = { ...makeMo('CONFIRMED', []), shop_type: 'PRE_SHOP', routing_template: { id: 7, code: 'RT', name: 'R', operations: [{ id: 1, sequence: 10, op_code: 'CUT', activities_snapshot: [] }] } }
+    const mo = { ...makeMo('CONFIRMED', []), shop_type: 'PRE_SHOP', has_preshop_op: true, routing_template: { id: 7, code: 'RT', name: 'R', operations: [{ id: 1, sequence: 10, op_code: 'CUT', activities_snapshot: [] }] } }
     const prisma = {
       manufacturing_order: { findUnique: jest.fn().mockResolvedValue(mo) },
       activity_consume: { findMany: jest.fn().mockResolvedValue([]) },
@@ -680,8 +830,7 @@ describe('ManufacturingOrderService.findOne — PRE_SHOP op 000', () => {
 
 // Every MO edit is logged — who, what (2026-10-07, user: "ทุกการแก้ไขทั้ง mo wo
 // ต้องบันทึกการแก้ไขไว้ด้วยว่าใครทำอะไรแก้อะไร"). Shown in the MO History tab.
-// Edit (2026-10-08, user): only MO type, routing and plan change here —
-// assemblies are added only through the MO page's Upload button.
+// Edit: routing and plan only — lines and type follow the BOM (2026-11-26).
 describe('ManufacturingOrderService.update — MO type, routing, plan + edit log', () => {
   function make(shopType = 'PRE_SHOP', lineSource = 'PRE_SHOP') {
     const before = { id: 41, mo_code: 'MO-41', status: 'DRAFT', kind: 'ASSEMBLY', shop_type: shopType, project_id: 5, zone_id: 3, sub_zone_id: null,
@@ -716,20 +865,19 @@ describe('ManufacturingOrderService.update — MO type, routing, plan + edit log
     })
   })
 
-  it('refuses a type change', async () => {
-    const { svc } = make('PRE_SHOP', 'NONE')
-    await expect(svc.update(41, { shop_type: 'FULL_SHOP' } as any, 1, 'tao')).rejects.toThrow('เปลี่ยน MO type ไม่ได้')
-    await expect(make('FULL_SHOP', 'BOM').svc.update(41, { shop_type: 'PRE_SHOP' } as any, 1, 'tao')).rejects.toThrow('เปลี่ยน MO type ไม่ได้')
+  // ruling 10 (2026-11-26): lines and type follow the BOM — the edit ignores them
+  it('update ignores assembly_lines and shop_type (lines and removed lines untouched, no 409)', async () => {
+    const { svc, tx, prisma } = make('PRE_SHOP', 'NONE')
+    await svc.update(41, { shop_type: 'FULL_SHOP', assembly_lines: [{ bom_assembly_id: 999, qty: 1 }], routing_template_id: 8 } as any, 1, 'tao')
+    expect(tx.manufacturing_order.update.mock.calls[0][0].data).toEqual({ routing_template_id: 8, write_uid: 1 })
+    expect(tx.mo_assembly_line.deleteMany).not.toHaveBeenCalled()
+    expect(tx.mo_assembly_line.createMany).not.toHaveBeenCalled()
+    expect(prisma.mo_assembly_line.findMany).not.toHaveBeenCalled()
+    expect(prisma.bom_assembly.findMany).not.toHaveBeenCalled()
+    expect(tx.mo_status_history.create.mock.calls[0][0].data.reason).toBe('แก้ไข MO: Routing RT-0007 → RT-0008')
   })
-
 })
 
-// Parts tab allocation counts other MOs by assembly mark + project/zone/sub-zone,
-// same as the Assemblies tab (2026-10-07, user chose "ก."): two pre-shop MOs of
-// one zone come from different uploads (different bom_assembly ids) but are the
-// same physical marks.
-// Parts Allocation = this MO's work orders (user feedback 2026-10-14, same as
-// the Assemblies tab): a WO holding N sets of a mark holds N × per-set of each part.
 describe('ManufacturingOrderService.getParts — WO allocation', () => {
   const part = (mark: string) => ({ part_mark: mark, description: null, profile: 'PL25x400', grade: 'SM520', length_mm: 10550, weight_kg: 828.17 })
   const asm = (id: number, mark: string, parts: [string, number][]) => ({
@@ -757,755 +905,6 @@ describe('ManufacturingOrderService.getParts — WO allocation', () => {
     expect(wx26).toMatchObject({ part_mark: 'C-wx26', wo_breakdown: [{ wo_id: 9, wo_code: 'WO-9', qty: 1 }] })
     expect(prisma.work_order_mark.findMany.mock.calls[0][0].where).toEqual({
       removed_at: null, work_order: { mo_id: 36, status: { not: 'CANCELLED' } },
-    })
-  })
-})
-
-// One MO per zone (2026-10-07, user: "block ให้ 1 zone มี ได้ 1 mo"). Cancelled
-// MOs don't count; older MOs without zone_id are found through their lines.
-describe('ManufacturingOrderService — one MO per zone', () => {
-  function make(existing: { id: number; mo_code: string } | null, lineZones: number[] = []) {
-    const tx = { manufacturing_order: { create: jest.fn().mockResolvedValue({ id: 50, mo_code: 'MO-50' }) }, mo_assembly_line: { createMany: jest.fn() }, mo_status_history: { create: jest.fn() } }
-    const prisma = {
-      routing_template: { findUnique: jest.fn().mockResolvedValue({ id: 7 }) },
-      project_zone: { findFirst: jest.fn().mockResolvedValue({ id: 33 }) },
-      sub_zone: { findFirst: jest.fn() },
-      manufacturing_order: { findFirst: jest.fn().mockResolvedValue(existing) },
-      bom_assembly: { count: jest.fn().mockResolvedValue(0), findMany: jest.fn().mockResolvedValue(lineZones.map((z, i) => ({ id: 700 + i, dispatch: { project_id: 16, zone_id: z } }))) },
-      $transaction: jest.fn((cb: (t: unknown) => unknown) => cb(tx)),
-    }
-    // create checks one-MO-per-zone inside the transaction, under a zone lock (2026-11-04)
-    Object.assign(tx, { $queryRaw: jest.fn(), manufacturing_order: { ...tx.manufacturing_order, findFirst: prisma.manufacturing_order.findFirst } })
-    const svc = new ManufacturingOrderService(prisma as any, { log: jest.fn() } as any, { generate: jest.fn().mockResolvedValue('MO-50') } as any, {} as any, {} as any, {} as any, { createDispatch: jest.fn().mockResolvedValue(new Map([['BUH1-3', 700]])) } as any)
-    jest.spyOn(svc as any, 'assertQtyWithinRemaining').mockResolvedValue(undefined)
-    jest.spyOn(svc, 'findOne').mockResolvedValue({ id: 50 } as any)
-    return { svc, prisma, tx }
-  }
-  const PRE = [{ assembly_mark: 'BUH1-3', qty: 2, weight_kg: null, surface_area_m2: null, length_mm: null, parts: [] }]
-
-  // QA review F-005 (2026-10-09): pre-shop rows belong to their own MO — never picked as BOM lines
-  it('refuses picking a pre-shop row as an assembly line', async () => {
-    const { svc, prisma } = make(null, [33])
-    prisma.bom_assembly.findMany.mockResolvedValue([{ id: 700, dispatch: { project_id: 16, zone_id: 33, source: 'PRE_SHOP' } }])
-    await expect(svc.create({ routing_template_id: 7, assembly_lines: [{ bom_assembly_id: 700, qty: 1 }] } as any, 1, 'tao')).rejects.toThrow('pre-shop')
-  })
-
-  it('409s when the zone already has a live MO', async () => {
-    const { svc, prisma } = make({ id: 36, mo_code: 'MO-26000013' })
-    await expect(svc.create({ shop_type: 'PRE_SHOP', routing_template_id: 7, project_id: 16, zone_id: 33, assembly_lines: [], preshop_assemblies: PRE } as any, 1, 'tao'))
-      .rejects.toThrow('Zone นี้มี MO-26000013 อยู่แล้ว (1 zone ได้ 1 MO)')
-    expect(prisma.manufacturing_order.findFirst.mock.calls[0][0].where).toEqual({
-      kind: 'ASSEMBLY', status: { not: 'CANCELLED' },
-      OR: [{ zone_id: 33 }, { assembly_lines: { some: { bom_assembly: { dispatch: { zone_id: 33 } } } } }],
-    })
-  })
-
-  // 2026-11-04: two creates for one zone at the same moment must not both see
-  // "no MO yet" — the check runs inside the transaction after a per-zone lock.
-  it('checks the zone under a per-zone advisory lock inside the transaction', async () => {
-    const { svc, prisma, tx } = make(null)
-    await svc.create({ shop_type: 'PRE_SHOP', routing_template_id: 7, project_id: 16, zone_id: 33, assembly_lines: [], preshop_assemblies: PRE } as any, 1, 'tao')
-    const lock = (tx as any).$queryRaw.mock
-    expect(lock.calls[0][0].join('?')).toContain('pg_advisory_xact_lock')
-    expect(lock.calls[0].slice(1)).toEqual([4201, 33])
-    expect(lock.invocationCallOrder[0]).toBeLessThan(prisma.manufacturing_order.findFirst.mock.invocationCallOrder[0])
-    expect(prisma.manufacturing_order.findFirst.mock.invocationCallOrder[0]).toBeLessThan(tx.manufacturing_order.create.mock.invocationCallOrder[0])
-  })
-
-  it('takes the zone from the picked BOM lines when none is sent, and saves it on the MO', async () => {
-    const { svc, prisma, tx } = make(null, [33, 33])
-    await svc.create({ routing_template_id: 7, assembly_lines: [{ bom_assembly_id: 700, qty: 1 }, { bom_assembly_id: 701, qty: 1 }] } as any, 1, 'tao')
-    expect(prisma.manufacturing_order.findFirst.mock.calls[0][0].where.OR[0]).toEqual({ zone_id: 33 })
-    expect(tx.manufacturing_order.create.mock.calls[0][0].data).toMatchObject({ project_id: 16, zone_id: 33 })
-  })
-
-  it('rejects picked assemblies from another zone', async () => {
-    const { svc } = make(null, [33, 34])
-    await expect(svc.create({ routing_template_id: 7, project_id: 16, zone_id: 33, assembly_lines: [{ bom_assembly_id: 700, qty: 1 }, { bom_assembly_id: 701, qty: 1 }] } as any, 1, 'tao'))
-      .rejects.toThrow('All assemblies of an MO must be in one zone')
-  })
-})
-
-describe('ManufacturingOrderService.update — stays in its zone', () => {
-  it('rejects edited lines from another zone', async () => {
-    const prisma = {
-      manufacturing_order: { findUnique: jest.fn().mockResolvedValue({ id: 41, status: 'DRAFT', kind: 'ASSEMBLY', shop_type: 'FULL_SHOP', zone_id: 33, routing_template_id: 7 }) },
-      bom_assembly: { findMany: jest.fn().mockResolvedValue([{ id: 800, dispatch: { project_id: 16, zone_id: 34 } }]) },
-    }
-    const svc = new ManufacturingOrderService(prisma as any, {} as any, {} as any, {} as any, {} as any, {} as any)
-    jest.spyOn(svc as any, 'assertQtyWithinRemaining').mockResolvedValue(undefined)
-    await expect(svc.update(41, { assembly_lines: [{ bom_assembly_id: 800, qty: 1 }] } as any, 1, 'tao')).rejects.toThrow('must be in one zone')
-  })
-})
-
-// 2026-10-07 flow change (user): a PRE_SHOP MO is created EMPTY — project, zone,
-// plan only, DRAFT — and gets its assemblies from a Dispatch Note / pre-shop
-// drawing upload (or the BOM) on the MO page, any time before DONE. It can't be
-// confirmed (so not started) until it has assemblies and a routing.
-describe('PRE_SHOP MO — created empty, filled in later', () => {
-  function makeCreate() {
-    const tx = { manufacturing_order: { create: jest.fn().mockResolvedValue({ id: 60, mo_code: 'MO-60' }) }, mo_assembly_line: { createMany: jest.fn() }, mo_status_history: { create: jest.fn() } }
-    const prisma = {
-      routing_template: { findUnique: jest.fn().mockResolvedValue({ id: 7 }) },
-      bom_assembly: { count: jest.fn().mockResolvedValue(0) }, // zone has no real BOM yet
-      project_zone: { findFirst: jest.fn().mockResolvedValue({ id: 33 }) },
-      sub_zone: { findFirst: jest.fn() },
-      manufacturing_order: { findFirst: jest.fn().mockResolvedValue(null) },
-      $transaction: jest.fn((cb: (t: unknown) => unknown) => cb(tx)),
-    }
-    // create checks one-MO-per-zone inside the transaction, under a zone lock (2026-11-04)
-    Object.assign(tx, { $queryRaw: jest.fn(), manufacturing_order: { ...tx.manufacturing_order, findFirst: prisma.manufacturing_order.findFirst } })
-    const svc = new ManufacturingOrderService(prisma as any, { log: jest.fn() } as any, { generate: jest.fn().mockResolvedValue('MO-60') } as any, {} as any, {} as any, {} as any, {} as any)
-    jest.spyOn(svc, 'findOne').mockResolvedValue({ id: 60 } as any)
-    return { svc, tx, prisma }
-  }
-
-  // Routing is required for every MO, pre-shop too (2026-10-08, user: "ห้ามสร้าง
-  // หรือแก้ไขถ้าไม่ได้เลือก routing").
-  it('creates an empty DRAFT PRE_SHOP MO with project, zone, plan and routing', async () => {
-    const { svc, tx } = makeCreate()
-    await svc.create({ shop_type: 'PRE_SHOP', project_id: 16, zone_id: 33, routing_template_id: 7, plan_start: '2026-10-08T01:00:00.000Z', assembly_lines: [] } as any, 1, 'tao')
-    expect(tx.manufacturing_order.create.mock.calls[0][0].data).toMatchObject({ shop_type: 'PRE_SHOP', status: 'DRAFT', project_id: 16, zone_id: 33, routing_template_id: 7 })
-  })
-
-  it('an MO created with uploaded assemblies logs each of them and every part', async () => {
-    const { svc, tx } = makeCreate()
-    ;(svc as any).preshop = { createDispatch: jest.fn().mockResolvedValue(new Map([['BUH9', 750]])) }
-    const part = { part_mark: 'C-f1', profile: 'PL25x400', length_mm: 10550, grade: 'SM520', qty: 2, unit_weight_kg: 828.17 }
-    await svc.create({ shop_type: 'PRE_SHOP', project_id: 16, zone_id: 33, routing_template_id: 7, assembly_lines: [],
-      preshop_assemblies: [{ assembly_mark: 'BUH9', qty: 4, length_mm: 10550, weight_kg: 3561.15, surface_area_m2: null, parts: [part] }] } as any, 1, 'tao')
-    expect(tx.mo_status_history.create.mock.calls[0][0].data.reason).toBe(
-      'สร้าง MO (Pre-shop): เพิ่ม BUH9 (ชุด 4, L 10550, kg/ชุด 3561.15) · BUH9 part C-f1 PL25x400 SM520 L10550 ×2/ชุด 828.17 kg/ชิ้น')
-  })
-
-  it('no MO without a routing, pre-shop included', async () => {
-    const { svc } = makeCreate()
-    await expect(svc.create({ shop_type: 'PRE_SHOP', project_id: 16, zone_id: 33, assembly_lines: [] } as any, 1, 'tao')).rejects.toThrow('routing_template_id is required')
-  })
-
-  it('asks for a code of its type (MO-P… / MO-F…)', async () => {
-    const { svc, prisma } = makeCreate()
-    await svc.create({ shop_type: 'PRE_SHOP', project_id: 16, zone_id: 33, routing_template_id: 7, assembly_lines: [] } as any, 1, 'tao')
-    expect((svc as any).codeGen.generate).toHaveBeenCalledWith(expect.anything(), 'PRE_SHOP')
-    void prisma
-  })
-
-  it('every new MO gets a "created" line in its History, by whom', async () => {
-    const { svc, tx } = makeCreate()
-    await svc.create({ shop_type: 'PRE_SHOP', project_id: 16, zone_id: 33, routing_template_id: 7, assembly_lines: [] } as any, 1, 'tao')
-    expect(tx.mo_status_history.create).toHaveBeenCalledWith({ data: { mo_id: 60, from_status: 'DRAFT', to_status: 'DRAFT', changed_by: 'tao', reason: 'สร้าง MO (Pre-shop)' } })
-  })
-
-  it('PRE_SHOP needs a project and zone; FULL_SHOP still needs a routing and assemblies', async () => {
-    const { svc } = makeCreate()
-    await expect(svc.create({ shop_type: 'PRE_SHOP', routing_template_id: 7, assembly_lines: [] } as any, 1, 'tao')).rejects.toThrow('project_id and zone_id')
-    await expect(svc.create({ shop_type: 'FULL_SHOP', assembly_lines: [{ bom_assembly_id: 1, qty: 1 }] } as any, 1, 'tao')).rejects.toThrow('routing_template_id is required')
-  })
-
-  it('cannot be confirmed or started without assemblies and a routing', async () => {
-    const prisma = {
-      manufacturing_order: { findUnique: jest.fn().mockResolvedValue({ id: 60, mo_code: 'MO-60', status: 'DRAFT', kind: 'ASSEMBLY', shop_type: 'PRE_SHOP', routing_template_id: null }) },
-      mo_assembly_line: { count: jest.fn().mockResolvedValue(0) },
-    }
-    const svc = new ManufacturingOrderService(prisma as any, {} as any, {} as any, {} as any, {} as any, {} as any)
-    await expect(svc.changeStatus(60, { to_status: 'CONFIRMED', reason: 'x' } as any, 1, 'tao'))
-      .rejects.toThrow('ยังไม่มี assembly — กด Upload เพื่อเพิ่มข้อมูลก่อน')
-    prisma.mo_assembly_line.count.mockResolvedValue(4)
-    await expect(svc.changeStatus(60, { to_status: 'CONFIRMED', reason: 'x' } as any, 1, 'tao')).rejects.toThrow('ยังไม่ได้เลือก routing')
-    // same for a Full shop MO left empty after a type change
-    prisma.mo_assembly_line.count.mockResolvedValue(0)
-    prisma.manufacturing_order.findUnique.mockResolvedValue({ id: 60, mo_code: 'MO-60', status: 'DRAFT', kind: 'ASSEMBLY', shop_type: 'FULL_SHOP', routing_template_id: 7 })
-    await expect(svc.changeStatus(60, { to_status: 'CONFIRMED', reason: 'x' } as any, 1, 'tao')).rejects.toThrow('ยังไม่มี assembly')
-  })
-})
-
-// 2026-10-08, user: every value an upload brings is shown old vs new and the
-// user decides (or types their own). So for a mark the MO already has, the
-// upload carries the FINAL state — sets, L, kg/set, parts — and the server
-// applies it; the dry run returns the MO's current state to compare against.
-describe('ManufacturingOrderService.mergePreshop', () => {
-  type Part = { part_mark: string; profile: string; length_mm: number; grade: string; qty: number; unit_weight_kg: number }
-  const P: Part[] = [{ part_mark: 'C-f1', profile: 'PL25x400', length_mm: 10550, grade: 'SM520', qty: 2, unit_weight_kg: 828.17 }]
-  const AP = [{ id: 1, qty: '2', part_id: 900, _count: { work_order_parts: 0 }, part: { part_mark: 'C-f1', profile: 'PL25x400', length_mm: '10550', grade: 'SM520', weight_kg: '828.17' } }]
-  const LINE = (id: number, asmId: number, mark: string, qty: number, parts: typeof AP = [], L: number | null = 10550) => ({
-    id, bom_assembly_id: asmId, qty: String(qty), line_seq: id - 1,
-    bom_assembly: { id: asmId, assembly_mark: mark, dispatch_id: 14, length_mm: L == null ? null : String(L), weight_kg: '3561.15', dispatch: { source: 'PRE_SHOP' }, assembly_parts: parts },
-  })
-  function make(status = 'IN_PROGRESS', planned: { bom_assembly_id: number; qty_planned: string; work_order: { source_routing_op_id: number } }[] = [], woMarks: unknown[] = []) {
-    const mo = { id: 36, mo_code: 'MO-26000013', status, kind: 'ASSEMBLY', shop_type: 'PRE_SHOP', project_id: 16, zone_id: 33, sub_zone_id: null }
-    const tx = {
-      mo_assembly_line: { update: jest.fn(), createMany: jest.fn() },
-      bom_assembly: { update: jest.fn() },
-      bom_assembly_part: { update: jest.fn(), delete: jest.fn(), create: jest.fn(), count: jest.fn().mockResolvedValue(0), findMany: jest.fn().mockImplementation(({ where }: any) => Promise.resolve(where.part_id ? [] : AP)) },
-      bom_part: { update: jest.fn(), delete: jest.fn(), create: jest.fn().mockResolvedValue({ id: 950 }), findFirst: jest.fn().mockResolvedValue(null) },
-      mo_status_history: { create: jest.fn() },
-      manufacturing_order: { update: jest.fn() },
-      work_order_mark: { findMany: jest.fn().mockResolvedValue(woMarks) },
-      work_order_event: { create: jest.fn() },
-    }
-    const prisma = {
-      manufacturing_order: { findUnique: jest.fn().mockResolvedValue(mo) },
-      bom_dispatch: { findFirst: jest.fn().mockResolvedValue(null) },
-      mo_assembly_line: { findMany: jest.fn().mockResolvedValue([LINE(1, 700, 'BUH1-3', 2, AP), LINE(2, 701, 'BUH1A-12', 1, [])]) },
-      work_order_mark: { findMany: jest.fn().mockResolvedValue(planned) },
-      bom_assembly: { findMany: jest.fn().mockResolvedValue([]) },
-      $transaction: jest.fn((cb: (t: unknown) => unknown) => cb(tx)),
-    }
-    const preshop = { createDispatch: jest.fn().mockResolvedValue(new Map([['BUH9', 750]])), sizeChanges: new PreshopService().sizeChanges }
-    const svc = new ManufacturingOrderService(prisma as any, { log: jest.fn() } as any, {} as any, {} as any, {} as any, {} as any, preshop as any)
-    jest.spyOn(svc as any, 'assertQtyWithinRemaining').mockResolvedValue(undefined)
-    jest.spyOn(svc, 'findOne').mockResolvedValue({ id: 36 } as any)
-    return { svc, tx, prisma, preshop }
-  }
-  const NONE = { name: null, width_mm: null, height_mm: null, surface_area_m2: null }
-  const A = (mark: string, qty: number, parts: Part[] = P, L: number | null = 10550, kg: number | null = 3561.15) => ({ assembly_mark: mark, qty, weight_kg: kg, surface_area_m2: null, length_mm: L, parts })
-
-  it('dry run: new marks, and for marks already in the MO their current values to compare with', async () => {
-    const { svc, tx } = make('IN_PROGRESS', [{ bom_assembly_id: 700, qty_planned: '1', work_order: { source_routing_op_id: 5 } }])
-    const r = await svc.mergePreshop(36, { source: 'PRESHOP_PDF', dry_run: true, preshop_assemblies: [A('BUH1-3', 3), A('BUH1A-12', 1, P, 9000), A('BUH9', 4)] }, 1, 'tao')
-    expect(r.rows).toEqual([
-      { assembly_mark: 'BUH1-3', status: 'same', existing: { qty: 2, ...NONE, length_mm: 10550, weight_kg: 3561.15, parts: P, wo_qty: 1, wo_parts: [] } },
-      { assembly_mark: 'BUH1A-12', status: 'changed', existing: { qty: 1, ...NONE, length_mm: 10550, weight_kg: 3561.15, parts: [], wo_qty: 0, wo_parts: [] } },
-      { assembly_mark: 'BUH9', status: 'new', existing: null, rename_candidates: [] },
-    ])
-    expect(tx.mo_assembly_line.update).not.toHaveBeenCalled()
-  })
-
-  // every value is compared, saved and logged (2026-10-09, user: "ต้องเปรียบเทียบกันทุกค่า")
-  it('dry run: a different name / W / H / area makes the mark "changed"', async () => {
-    const { svc } = make()
-    for (const v of [{ name: 'WEB' }, { width_mm: 400 }, { height_mm: 1200 }, { surface_area_m2: 42.708 }]) {
-      const r = await svc.mergePreshop(36, { source: 'DISPATCH_NOTE', dry_run: true, preshop_assemblies: [{ ...A('BUH1-3', 2, []), ...v }] }, 1, 'tao')
-      expect(r.rows[0].status).toBe('changed')
-    }
-  })
-
-  it('an existing mark takes the chosen name, W, H and area too — each logged old → new', async () => {
-    const { svc, tx } = make()
-    await svc.mergePreshop(36, { source: 'DISPATCH_NOTE', filename: 'DN.xls', preshop_assemblies: [{ ...A('BUH1-3', 2, P), name: 'WEB', width_mm: 400, height_mm: 1200, surface_area_m2: 42.708 }] }, 1, 'tao')
-    const data = tx.bom_assembly.update.mock.calls[0][0].data
-    expect([data.name, Number(data.width_mm), Number(data.height_mm), Number(data.surface_area_m2)]).toEqual(['WEB', 400, 1200, 42.708])
-    expect(tx.mo_status_history.create.mock.calls[0][0].data.reason).toBe(
-      'เพิ่มข้อมูลจาก Dispatch Note (DN.xls): BUH1-3 Name — → WEB · BUH1-3 W — → 400 · BUH1-3 H — → 1200 · BUH1-3 area/ชุด — → 42.708 · Rev.0 → Rev.1')
-  })
-
-  it('a new mark is logged with every value it brings', async () => {
-    const { svc, tx } = make()
-    await svc.mergePreshop(36, { source: 'DISPATCH_NOTE', filename: 'DN.xls', preshop_assemblies: [{ ...A('BUH9', 4), name: 'BUILT-UP H', width_mm: 400, height_mm: 1200, surface_area_m2: 42.708 }] }, 1, 'tao')
-    expect(tx.mo_status_history.create.mock.calls[0][0].data.reason).toMatch(
-      /^เพิ่มข้อมูลจาก Dispatch Note \(DN.xls\): เพิ่ม BUH9 \(ชุด 4, Name BUILT-UP H, L 10550, W 400, H 1200, kg\/ชุด 3561.15, area\/ชุด 42.708\) · /)
-  })
-
-  it('dry run works before any sets are typed (a pre-shop PDF has none)', async () => {
-    const { svc } = make()
-    const r = await svc.mergePreshop(36, { source: 'PRESHOP_PDF', dry_run: true, preshop_assemblies: [A('BUH1-3', 0), A('BUH9', 0)] }, 1, 'tao')
-    expect(r.rows.map((x: any) => x.status)).toEqual(['same', 'new'])
-  })
-
-  it('an existing mark takes the final values the user chose — sets, L, kg, parts — logged old → new', async () => {
-    const { svc, tx } = make()
-    const NEWP: Part[] = [{ ...P[0], profile: 'PL28x400' }, { part_mark: 'C-wx58', profile: 'PL20x1150', length_mm: 10550, grade: 'SM520', qty: 1, unit_weight_kg: 1904.8 }]
-    await svc.mergePreshop(36, { source: 'PRESHOP_PDF', filename: 'pre.pdf', preshop_assemblies: [A('BUH1-3', 5, NEWP, 10600, 3600)] }, 1, 'tao')
-    expect(Number(tx.mo_assembly_line.update.mock.calls[0][0].data.qty)).toBe(5)
-    expect(tx.bom_assembly.update.mock.calls[0][0].data).toMatchObject({ length_mm: expect.anything(), weight_kg: expect.anything() })
-    expect(Number(tx.bom_assembly.update.mock.calls[0][0].data.qty)).toBe(5)
-    // existing part total grows by 3 more sets × 2, then the spec change applies
-    expect(Number(tx.bom_part.update.mock.calls[0][0].data.qty.increment)).toBe(6)
-    expect(tx.bom_part.create.mock.calls[0][0].data).toMatchObject({ part_mark: 'C-wx58' })
-    expect(Number(tx.bom_part.create.mock.calls[0][0].data.qty)).toBe(5) // 1 per set × 5 sets
-    expect(tx.mo_status_history.create.mock.calls[0][0].data.reason).toBe(
-      'เพิ่มข้อมูลจาก Pre-shop drawing (pre.pdf): BUH1-3 ชุด 2 → 5 · BUH1-3 L 10550 → 10600 · BUH1-3 kg/ชุด 3561.15 → 3600 · BUH1-3 C-f1 profile PL25x400 → PL28x400 · BUH1-3 เพิ่ม C-wx58 PL20x1150 SM520 L10550 ×1/ชุด 1904.8 kg/ชิ้น · Rev.0 → Rev.1')
-  })
-
-  it('a Dispatch Note and a drawing read together are logged as both', async () => {
-    const { svc, tx } = make()
-    await svc.mergePreshop(36, { source: 'DN_PDF', filename: 'DN.xls, pre.pdf', preshop_assemblies: [A('BUH9', 4)] }, 1, 'tao')
-    expect(tx.mo_status_history.create.mock.calls[0][0].data.reason).toBe('เพิ่มข้อมูลจาก Dispatch Note + Pre-shop drawing (DN.xls, pre.pdf): เพิ่ม BUH9 (ชุด 4, L 10550, kg/ชุด 3561.15) · BUH9 part C-f1 PL25x400 SM520 L10550 ×2/ชุด 828.17 kg/ชิ้น · Rev.0 → Rev.1')
-  })
-
-  // Each upload says how it came in and what the file reader warned about, so a
-  // bad file or a parser bug can be traced later (2026-10-08).
-  it('logs the file-reading warnings with the upload', async () => {
-    const { svc, tx } = make()
-    await svc.mergePreshop(36, { source: 'PRESHOP_PDF', filename: 'a.pdf, b.pdf', notes: ['b.pdf: BUH9 already read from a.pdf — skipped'], preshop_assemblies: [A('BUH9', 4)] }, 1, 'tao')
-    expect(tx.mo_status_history.create.mock.calls[0][0].data.reason).toContain(' · คำเตือนตอนอ่านไฟล์: b.pdf: BUH9 already read from a.pdf — skipped')
-  })
-
-  it('an existing mark left exactly as it was changes nothing and logs nothing', async () => {
-    const { svc, tx } = make()
-    await svc.mergePreshop(36, { source: 'PRESHOP_PDF', preshop_assemblies: [A('BUH1-3', 2)] }, 1, 'tao')
-    expect(tx.mo_assembly_line.update).not.toHaveBeenCalled()
-    expect(tx.mo_status_history.create).not.toHaveBeenCalled()
-  })
-
-  it('sets cannot go below what WOs already planned', async () => {
-    const { svc } = make('IN_PROGRESS', [{ bom_assembly_id: 700, qty_planned: '2', work_order: { source_routing_op_id: 5 } }])
-    await expect(svc.mergePreshop(36, { source: 'DISPATCH_NOTE', preshop_assemblies: [A('BUH1-3', 1)] }, 1, 'tao')).rejects.toThrow('BUH1-3: ออก WO ไปแล้ว 2 ชุด')
-  })
-
-  it('new marks are added; every mark needs complete parts and its sets', async () => {
-    const { svc, preshop, tx } = make()
-    await svc.mergePreshop(36, { source: 'DISPATCH_NOTE', preshop_assemblies: [A('BUH9', 4)] }, 1, 'tao')
-    expect(preshop.createDispatch).toHaveBeenCalledWith(tx, { project_id: 16, zone_id: 33, sub_zone_id: null }, [A('BUH9', 4)], 1)
-    await expect(svc.mergePreshop(36, { source: 'DISPATCH_NOTE', preshop_assemblies: [A('BUH10', 1, [])] }, 1, 'tao')).rejects.toThrow('BUH10: ยังไม่มี part')
-    await expect(svc.mergePreshop(36, { source: 'DISPATCH_NOTE', preshop_assemblies: [A('BUH10', 1, [{ ...P[0], length_mm: 0 }])] }, 1, 'tao')).rejects.toThrow('BUH10 · C-f1: ยังไม่ใส่ L')
-    await expect(svc.mergePreshop(36, { source: 'PRESHOP_PDF', preshop_assemblies: [A('BUH10', 0)] }, 1, 'tao')).rejects.toThrow('BUH10: ยังไม่ได้กรอกจำนวนชุด')
-  })
-
-  // 2026-10-08, user: a pre-shop MO gets real-BOM data only through the BOM
-  // compare (bom-compare / bom-link), never as a plain upload.
-  it('a pre-shop MO takes no BOM picks through upload', async () => {
-    const { svc } = make()
-    await expect(svc.mergePreshop(36, { source: 'BOM', assembly_lines: [{ bom_assembly_id: 3003, qty: 1 }] } as any, 1, 'tao')).rejects.toThrow('เทียบกับ BOM')
-  })
-
-  it('not on a DONE / CANCELLED MO; a Full shop MO takes only BOM picks', async () => {
-    await expect(make('DONE').svc.mergePreshop(36, { source: 'DISPATCH_NOTE', preshop_assemblies: [A('X', 1)] }, 1, 'tao')).rejects.toThrow(ConflictException)
-    const { svc, prisma } = make()
-    prisma.manufacturing_order.findUnique.mockResolvedValue({ id: 36, mo_code: 'MO-36', status: 'DRAFT', kind: 'ASSEMBLY', shop_type: 'FULL_SHOP', project_id: 16, zone_id: 33, sub_zone_id: null })
-    await expect(svc.mergePreshop(36, { source: 'DISPATCH_NOTE', preshop_assemblies: [A('X', 1)] }, 1, 'tao')).rejects.toThrow('Full shop')
-    // security review M1 (2026-10-09): a Full shop MO takes no pre-shop rows, even sent with source BOM
-    await expect(svc.mergePreshop(36, { source: 'BOM', preshop_assemblies: [A('X', 1)] }, 1, 'tao')).rejects.toThrow('Full shop')
-  })
-
-  // 2026-10-22, [[preshop-mark-rename-plan]]: a Dispatch Note / pre-shop drawing
-  // whose mark changed name is suggested against every MO mark the upload
-  // doesn't carry any more, so the user can pair it instead of adding a
-  // duplicate. T1 = the dry-run suggestions; T2 below = the paired save.
-  it('refuses a pre-shop upload once the zone has a real BOM — use "เทียบกับ BOM" instead', async () => {
-    const { svc, prisma, tx } = make('IN_PROGRESS')
-    ;(prisma as any).bom_dispatch.findFirst.mockResolvedValue({ id: 60 })
-    await expect(svc.mergePreshop(36, { source: 'DISPATCH_NOTE', dry_run: true, preshop_assemblies: [A('BUH9', 1)] }, 1, 'tao'))
-      .rejects.toThrow('zone นี้มี BOM แล้ว')
-    expect((prisma as any).bom_dispatch.findFirst).toHaveBeenCalledWith(expect.objectContaining({ where: expect.objectContaining({ project_id: 16, zone_id: 33, sub_zone_id: null, source: 'BOM_UPLOAD' }) }))
-    expect(tx.mo_assembly_line.createMany).not.toHaveBeenCalled()
-  })
-
-  describe('dry run — rename_candidates (T1)', () => {
-    it('offers every absent pre-shop mark, name-similar ones first, no score exposed', async () => {
-      const { svc, prisma } = make()
-      prisma.mo_assembly_line.findMany.mockResolvedValue([
-        LINE(1, 700, '2BUH1B-4', 2, AP), // absent from this upload, name-similar to 9BUH1B-4
-        LINE(2, 701, 'BUH1A-12', 1, []), // absent too, not name-similar
-      ])
-      const r = await svc.mergePreshop(36, { source: 'DISPATCH_NOTE', dry_run: true, preshop_assemblies: [A('9BUH1B-4', 2, [])] }, 1, 'tao')
-      const rows = r.rows as any[]
-      expect(rows[0].status).toBe('new')
-      const candidates = rows[0].rename_candidates
-      expect(candidates.map((c: any) => c.assembly_mark)).toEqual(['2BUH1B-4', 'BUH1A-12'])
-      expect(Object.keys(candidates[0]).sort()).toEqual(['assembly_mark', 'existing', 'line_id'])
-      expect(candidates[0]).toMatchObject({ line_id: 1, assembly_mark: '2BUH1B-4' })
-      expect(candidates[0].existing).toMatchObject({ qty: 2, length_mm: 10550, weight_kg: 3561.15, parts: P })
-    })
-
-    // Review Focus 1: a DN-only (no parts) upload still offers absent marks to
-    // pair with — scoring never gates or filters the list any more.
-    it('a DN-only upload (no parts on either side) still offers the absent marks', async () => {
-      const { svc, prisma } = make()
-      prisma.mo_assembly_line.findMany.mockResolvedValue([LINE(1, 700, 'ZZZ-1', 1, [], 99999)]) // L very different, no parts
-      const r = await svc.mergePreshop(36, { source: 'DISPATCH_NOTE', dry_run: true, preshop_assemblies: [A('ZZZ-9', 2, [])] }, 1, 'tao')
-      expect((r.rows as any[])[0].rename_candidates.map((c: any) => c.assembly_mark)).toEqual(['ZZZ-1'])
-    })
-
-    it('no absent pre-shop marks → an empty list', async () => {
-      const { svc } = make() // both existing lines (BUH1-3, BUH1A-12) are in this upload
-      const r = await svc.mergePreshop(36, { source: 'DISPATCH_NOTE', dry_run: true, preshop_assemblies: [A('BUH1-3', 2), A('BUH1A-12', 1, []), A('BUH9', 4)] }, 1, 'tao')
-      expect((r.rows as any[]).find((x: any) => x.assembly_mark === 'BUH9').rename_candidates).toEqual([])
-    })
-
-    // Review Focus 3 (part 2): a mark linked to the real BOM switched
-    // dispatches (bomCompare/linkBom) and is never PRE_SHOP any more.
-    it('a mark linked to the real BOM (not a PRE_SHOP dispatch) is never offered', async () => {
-      const { svc, prisma } = make()
-      const linked = LINE(3, 702, 'LINKED-1', 1, [])
-      linked.bom_assembly.dispatch = { source: 'BOM_UPLOAD' }
-      prisma.mo_assembly_line.findMany.mockResolvedValue([linked])
-      const r = await svc.mergePreshop(36, { source: 'DISPATCH_NOTE', dry_run: true, preshop_assemblies: [A('NEWMARK', 2, [])] }, 1, 'tao')
-      expect((r.rows as any[])[0].rename_candidates).toEqual([])
-    })
-
-    it('ties on name-similarity break by the existing pairScore, descending', async () => {
-      const { svc, prisma } = make()
-      prisma.mo_assembly_line.findMany.mockResolvedValue([
-        LINE(1, 700, 'ZZZ-2', 1, []), // neither similar to Q-9 nor matching parts/dims
-        LINE(2, 701, 'ZZZ-1', 1, AP), // neither similar to Q-9, but parts/L/kg match → higher pairScore
-      ])
-      const r = await svc.mergePreshop(36, { source: 'DISPATCH_NOTE', dry_run: true, preshop_assemblies: [A('Q-9', 2, P)] }, 1, 'tao')
-      expect((r.rows as any[])[0].rename_candidates.map((c: any) => c.assembly_mark)).toEqual(['ZZZ-1', 'ZZZ-2'])
-    })
-  })
-
-  // T2: the paired save — rename_from on the uploaded row.
-  describe('save — rename_from (T2)', () => {
-    function makeRenameSave(opts: { oldPart?: Record<string, unknown>; woMarks?: unknown[]; bomAssemblyFindFirst?: unknown; txBomAssemblyFindFirst?: unknown; sharedOthersCount?: number } = {}) {
-      const mo = { id: 36, mo_code: 'MO-26000013', status: 'IN_PROGRESS', kind: 'ASSEMBLY', shop_type: 'PRE_SHOP', project_id: 16, zone_id: 33, sub_zone_id: null }
-      let partMark = (opts.oldPart?.part_mark as string) ?? 'C-f1'
-      // tracks the assembly's live mark across the whole test (including
-      // several sequential mergePreshop calls against the same svc/tx) —
-      // fix round 1 (item 5): the in-tx fresh re-check reads this, so it
-      // reflects whatever tx.bom_assembly.update actually wrote, exactly
-      // like a real DB would on a second read in the same transaction.
-      let currentAssemblyMark = '2BUH1B-4'
-      const partRow = () => ({ id: 1, part_id: 900, qty: '2', _count: { work_order_parts: (opts.oldPart as any)?.withdrawn ? 1 : 0 },
-        part: { part_mark: partMark, profile: (opts.oldPart as any)?.profile ?? 'PL25x400', length_mm: '10550', grade: 'SM520', weight_kg: '828.17' } })
-      const tx = {
-        mo_assembly_line: { update: jest.fn(), createMany: jest.fn() },
-        bom_assembly: {
-          update: jest.fn().mockImplementation(({ data }: any) => { if (data.assembly_mark) currentAssemblyMark = data.assembly_mark; return Promise.resolve({}) }),
-          findUnique: jest.fn().mockImplementation(() => Promise.resolve({ assembly_mark: currentAssemblyMark, dispatch_id: 14, dispatch: { source: 'PRE_SHOP' } })),
-          findFirst: jest.fn().mockResolvedValue(opts.txBomAssemblyFindFirst ?? null),
-        },
-        bom_assembly_part: {
-          findMany: jest.fn().mockImplementation(({ where }: any) => Promise.resolve(where.part_id ? [] : [partRow()])),
-          update: jest.fn(), delete: jest.fn(), create: jest.fn(), count: jest.fn().mockResolvedValue(opts.sharedOthersCount ?? 0),
-        },
-        bom_part: {
-          update: jest.fn().mockImplementation(({ data }: any) => { if (data.part_mark) partMark = data.part_mark; return Promise.resolve({ id: 900, part_mark: partMark }) }),
-          delete: jest.fn(), create: jest.fn().mockResolvedValue({ id: 951 }), findFirst: jest.fn().mockResolvedValue(null),
-        },
-        bom_mark_rename: { findFirst: jest.fn().mockResolvedValue(null), create: jest.fn(), update: jest.fn(), delete: jest.fn() },
-        bom_mark_rename_event: { create: jest.fn() },
-        mo_status_history: { create: jest.fn() },
-        manufacturing_order: { update: jest.fn() },
-        work_order_mark: { findMany: jest.fn().mockResolvedValue(opts.woMarks ?? []) },
-        work_order_event: { create: jest.fn() },
-      }
-      const prisma = {
-        manufacturing_order: { findUnique: jest.fn().mockResolvedValue(mo) },
-        bom_dispatch: { findFirst: jest.fn().mockResolvedValue(null) },
-        mo_assembly_line: { findMany: jest.fn().mockResolvedValue([LINE(1, 700, '2BUH1B-4', 2, [partRow()])]) },
-        work_order_mark: { findMany: jest.fn().mockResolvedValue([]) }, // issued() — nothing planned unless overridden below
-        bom_assembly: { findMany: jest.fn().mockResolvedValue([]), findFirst: jest.fn().mockResolvedValue(opts.bomAssemblyFindFirst ?? null) },
-        $transaction: jest.fn((cb: (t: unknown) => unknown) => cb(tx)),
-      }
-      const preshop = { createDispatch: jest.fn(), sizeChanges: new PreshopService().sizeChanges }
-      const woAutoCreate = { recomputeParts: jest.fn().mockResolvedValue(undefined), recomputeDuration: jest.fn().mockResolvedValue(undefined) }
-      const svc = new ManufacturingOrderService(prisma as any, { log: jest.fn() } as any, {} as any, {} as any, woAutoCreate as any, {} as any, preshop as any)
-      jest.spyOn(svc, 'findOne').mockResolvedValue({ id: 36 } as any)
-      return { svc, tx, prisma, woAutoCreate }
-    }
-
-    it('renames the assembly in place — never added as a new mark, logs "ชื่อ mark X → Y"', async () => {
-      const { svc, tx } = makeRenameSave()
-      await svc.mergePreshop(36, { source: 'DISPATCH_NOTE', filename: 'DN.xls', preshop_assemblies: [{ ...A('9BUH1B-4', 2, P), rename_from: '2BUH1B-4' }] }, 1, 'tao')
-      expect(tx.bom_assembly.update).toHaveBeenCalledWith({ where: { id: 700 }, data: { assembly_mark: '9BUH1B-4' } })
-      expect(tx.mo_assembly_line.createMany).not.toHaveBeenCalled()
-      expect(tx.mo_status_history.create.mock.calls[0][0].data.reason).toContain('9BUH1B-4 ชื่อ mark 2BUH1B-4 → 9BUH1B-4')
-      expect(tx.bom_mark_rename.create).toHaveBeenCalledWith({ data: expect.objectContaining({
-        kind: 'ASSEMBLY', from_mark: '2BUH1B-4', to_mark: '9BUH1B-4', from_ref_id: 700, to_ref_id: 700, confirmed_by: 'tao',
-      }) })
-      expect(tx.bom_mark_rename.create.mock.calls[0][0].data.used_at).toBeInstanceOf(Date)
-      expect(tx.bom_mark_rename_event.create).toHaveBeenCalledWith({ data: expect.objectContaining({ kind: 'ASSEMBLY', action: 'PAIR', from_mark: '2BUH1B-4', to_mark: '9BUH1B-4' }) })
-    })
-
-    // Review Focus 2: pairing a mark that already has a WO keeps the WO on
-    // the SAME assembly — nothing is duplicated, nothing re-pointed.
-    it('keeps the existing WO on the same assembly — no re-pointing, one History line on the WO too', async () => {
-      const { svc, tx } = makeRenameSave({ woMarks: [{ work_order_id: 500 }] })
-      await svc.mergePreshop(36, { source: 'DISPATCH_NOTE', preshop_assemblies: [{ ...A('9BUH1B-4', 2, P), rename_from: '2BUH1B-4' }] }, 1, 'tao')
-      expect((tx.work_order_mark as any).update).toBeUndefined()
-      expect((tx.work_order_mark as any).updateMany).toBeUndefined()
-      expect(tx.work_order_event.create).toHaveBeenCalledTimes(1)
-      expect(tx.work_order_event.create.mock.calls[0][0].data).toMatchObject({ work_order_id: 500 })
-      expect(tx.work_order_event.create.mock.calls[0][0].data.notes).toContain('ชื่อ mark 2BUH1B-4 → 9BUH1B-4')
-    })
-
-    // Review Focus 4: a part matched by spec (different name) is renamed in
-    // place — a withdrawal already entered against it is never deleted.
-    it('a part renamed by spec match is renamed in place, withdrawal kept — not deleted', async () => {
-      const { svc, tx } = makeRenameSave({ oldPart: { part_mark: 'C-OLD', withdrawn: true } })
-      const newPart = { part_mark: 'C-NEW', profile: 'PL25x400', length_mm: 10550, grade: 'SM520', qty: 2, unit_weight_kg: 828.17 }
-      await expect(svc.mergePreshop(36, { source: 'DISPATCH_NOTE', preshop_assemblies: [{ ...A('9BUH1B-4', 2, [newPart]), rename_from: '2BUH1B-4' }] }, 1, 'tao')).resolves.toBeDefined()
-      expect(tx.bom_part.update).toHaveBeenCalledWith(expect.objectContaining({ where: { id: 900 }, data: expect.objectContaining({ part_mark: 'C-NEW' }) }))
-      expect(tx.bom_assembly_part.delete).not.toHaveBeenCalled()
-      // ref'd by the bom_assembly_part junction row (fix round 1, item 2/3) —
-      // stable even when a SHARED part's underlying bom_part row changes
-      expect(tx.bom_mark_rename.create).toHaveBeenCalledWith({ data: expect.objectContaining({ kind: 'PART', from_mark: 'C-OLD', to_mark: 'C-NEW', from_ref_id: 1, to_ref_id: 1 }) })
-    })
-
-    // Review Focus 3 (part 1): 1:1 — the same absent mark can't be the
-    // pairing target of two uploaded rows.
-    it('validations: not found / still in the file / used twice / not a pre-shop mark / target name clash — all 400', async () => {
-      const { svc } = makeRenameSave()
-      await expect(svc.mergePreshop(36, { source: 'DISPATCH_NOTE', preshop_assemblies: [{ ...A('9BUH1B-4', 2, P), rename_from: 'NOPE' }] }, 1, 'tao'))
-        .rejects.toThrow(BadRequestException)
-      await expect(svc.mergePreshop(36, { source: 'DISPATCH_NOTE', preshop_assemblies: [
-        { ...A('2BUH1B-4', 2, P) }, { ...A('9BUH1B-4', 2, P), rename_from: '2BUH1B-4' },
-      ] }, 1, 'tao')).rejects.toThrow(BadRequestException) // still in the file
-      await expect(svc.mergePreshop(36, { source: 'DISPATCH_NOTE', preshop_assemblies: [
-        { ...A('9BUH1B-4', 2, P), rename_from: '2BUH1B-4' }, { ...A('8BUH1B-4', 2, P), rename_from: '2BUH1B-4' },
-      ] }, 1, 'tao')).rejects.toThrow(BadRequestException) // used twice
-
-      const { svc: svc2, prisma: prisma2 } = makeRenameSave()
-      prisma2.mo_assembly_line.findMany.mockResolvedValue([{ ...LINE(1, 700, '2BUH1B-4', 2, []), bom_assembly: { ...LINE(1, 700, '2BUH1B-4', 2, []).bom_assembly, dispatch: { source: 'BOM_UPLOAD' } } }])
-      await expect(svc2.mergePreshop(36, { source: 'DISPATCH_NOTE', preshop_assemblies: [{ ...A('9BUH1B-4', 2, P), rename_from: '2BUH1B-4' }] }, 1, 'tao'))
-        .rejects.toThrow('ไม่ใช่ mark จาก Pre-shop') // not a pre-shop mark — exact wording (fix round 1, item 7)
-
-      const { svc: svc3, prisma: prisma3 } = makeRenameSave({ txBomAssemblyFindFirst: { id: 999 } })
-      await expect(svc3.mergePreshop(36, { source: 'DISPATCH_NOTE', preshop_assemblies: [{ ...A('9BUH1B-4', 2, P), rename_from: '2BUH1B-4' }] }, 1, 'tao'))
-        .rejects.toThrow(BadRequestException) // target name clash in the same dispatch
-      void prisma3
-    })
-
-    it('a dry run with rename_from still never writes anything', async () => {
-      const { svc, tx, prisma } = makeRenameSave()
-      await svc.mergePreshop(36, { source: 'DISPATCH_NOTE', dry_run: true, preshop_assemblies: [{ ...A('9BUH1B-4', 2, P), rename_from: '2BUH1B-4' }] }, 1, 'tao')
-      expect(tx.bom_assembly.update).not.toHaveBeenCalled()
-      expect(tx.bom_mark_rename.create).not.toHaveBeenCalled()
-      expect(prisma.$transaction).not.toHaveBeenCalled()
-    })
-
-    // Fix round 1, item 4: a bad upload (the same mark twice) can't silently
-    // half-apply — caught before any write, and the dry-run preview says so.
-    it('duplicate assembly_mark rows in the uploaded file → 400 at save; dry run flags it cheaply', async () => {
-      const { svc } = makeRenameSave()
-      await expect(svc.mergePreshop(36, { source: 'DISPATCH_NOTE', preshop_assemblies: [A('BUH9', 2), A('BUH9', 3)] }, 1, 'tao'))
-        .rejects.toThrow(BadRequestException)
-      const r: any = await svc.mergePreshop(36, { source: 'DISPATCH_NOTE', dry_run: true, preshop_assemblies: [A('BUH9', 2), A('BUH9', 3)] }, 1, 'tao')
-      expect(r.duplicate_marks).toEqual(['BUH9'])
-    })
-
-    // Fix round 1, item 5: validation reads move inside the transaction — a
-    // change that only shows up at write time (not at the earlier read used
-    // to build byMark/renameFrom) is still a clean 400, never a raw 500.
-    it('a concurrent change only visible at write time is a clean 400, not a 500', async () => {
-      const { svc, tx } = makeRenameSave()
-      tx.bom_assembly.findUnique = jest.fn().mockResolvedValue({ assembly_mark: 'SOMEONE-ELSE-ALREADY-RENAMED-IT', dispatch_id: 14, dispatch: { source: 'PRE_SHOP' } })
-      await expect(svc.mergePreshop(36, { source: 'DISPATCH_NOTE', preshop_assemblies: [{ ...A('9BUH1B-4', 2, P), rename_from: '2BUH1B-4' }] }, 1, 'tao'))
-        .rejects.toThrow(BadRequestException)
-    })
-
-    it('a target-name clash that only appears at write time (tx) is a clean 400, not a 500', async () => {
-      const { svc, tx } = makeRenameSave()
-      tx.bom_assembly.findFirst = jest.fn().mockResolvedValue({ id: 999 })
-      await expect(svc.mergePreshop(36, { source: 'DISPATCH_NOTE', preshop_assemblies: [{ ...A('9BUH1B-4', 2, P), rename_from: '2BUH1B-4' }] }, 1, 'tao'))
-        .rejects.toThrow(BadRequestException)
-    })
-
-    it('a leftover unique-constraint race (P2002) surfaces as 409, never a raw 500', async () => {
-      const { svc, prisma } = makeRenameSave()
-      const { Prisma } = require('@prisma/client')
-      prisma.$transaction = jest.fn().mockRejectedValue(new Prisma.PrismaClientKnownRequestError('dup', { code: 'P2002', clientVersion: 'x' }))
-      await expect(svc.mergePreshop(36, { source: 'DISPATCH_NOTE', preshop_assemblies: [{ ...A('9BUH1B-4', 2, P), rename_from: '2BUH1B-4' }] }, 1, 'tao'))
-        .rejects.toThrow(ConflictException)
-    })
-
-    // Fix round 1, item 3: at most one pre-shop rename row per ref per
-    // dispatch — "original name → current name". A→B then B→A nets to
-    // nothing; A→B again re-inserts fresh; A→B then B→C collapses to A→C,
-    // so the Drawing fallback for C still finds the ORIGINAL name A.
-    describe('bom_mark_rename upsert collapsing (one row per ref, original → current)', () => {
-      function makeStatefulRenameRows() {
-        const rows: any[] = []
-        let nextId = 1
-        return {
-          rows,
-          findFirst: jest.fn(({ where }: any) => Promise.resolve(rows.find(r => r.dispatch_id === where.dispatch_id && r.kind === where.kind && r.to_ref_id === where.to_ref_id && r.to_mark === where.to_mark) ?? null)),
-          create: jest.fn(({ data }: any) => { const row = { id: nextId++, ...data }; rows.push(row); return Promise.resolve(row) }),
-          update: jest.fn(({ where, data }: any) => { Object.assign(rows.find(r => r.id === where.id)!, data); return Promise.resolve({}) }),
-          delete: jest.fn(({ where }: any) => { const i = rows.findIndex(r => r.id === where.id); if (i >= 0) rows.splice(i, 1); return Promise.resolve({}) }),
-        }
-      }
-
-      it('A→B then B→A nets to nothing; A→B again re-inserts fresh', async () => {
-        const { svc, tx, prisma } = makeRenameSave()
-        const fake = makeStatefulRenameRows()
-        tx.bom_mark_rename = fake as any
-        const upload = (from: string, to: string) => svc.mergePreshop(36, { source: 'DISPATCH_NOTE', preshop_assemblies: [{ ...A(to, 2, []), rename_from: from }] }, 1, 'tao')
-
-        prisma.mo_assembly_line.findMany.mockResolvedValue([LINE(1, 700, '2BUH1B-4', 2, AP)])
-        await upload('2BUH1B-4', '9BUH1B-4')
-        expect(fake.rows).toMatchObject([{ from_mark: '2BUH1B-4', to_mark: '9BUH1B-4' }])
-
-        prisma.mo_assembly_line.findMany.mockResolvedValue([LINE(1, 700, '9BUH1B-4', 2, AP)])
-        await upload('9BUH1B-4', '2BUH1B-4')
-        expect(fake.rows).toEqual([])
-
-        prisma.mo_assembly_line.findMany.mockResolvedValue([LINE(1, 700, '2BUH1B-4', 2, AP)])
-        await upload('2BUH1B-4', '9BUH1B-4')
-        expect(fake.rows).toMatchObject([{ from_mark: '2BUH1B-4', to_mark: '9BUH1B-4' }])
-      })
-
-      it('A→B then B→C collapses to a single row A→C', async () => {
-        const { svc, tx, prisma } = makeRenameSave()
-        const fake = makeStatefulRenameRows()
-        tx.bom_mark_rename = fake as any
-        const upload = (from: string, to: string) => svc.mergePreshop(36, { source: 'DISPATCH_NOTE', preshop_assemblies: [{ ...A(to, 2, []), rename_from: from }] }, 1, 'tao')
-
-        prisma.mo_assembly_line.findMany.mockResolvedValue([LINE(1, 700, '2BUH1B-4', 2, AP)])
-        await upload('2BUH1B-4', '9BUH1B-4')
-        prisma.mo_assembly_line.findMany.mockResolvedValue([LINE(1, 700, '9BUH1B-4', 2, AP)])
-        await upload('9BUH1B-4', 'XBUH1B-4')
-
-        expect(fake.rows).toEqual([expect.objectContaining({ from_mark: '2BUH1B-4', to_mark: 'XBUH1B-4' })])
-      })
-
-      it('always writes a PAIR event, even when the row itself collapses/drops', async () => {
-        const { svc, tx, prisma } = makeRenameSave()
-        const fake = makeStatefulRenameRows()
-        tx.bom_mark_rename = fake as any
-        const upload = (from: string, to: string) => svc.mergePreshop(36, { source: 'DISPATCH_NOTE', preshop_assemblies: [{ ...A(to, 2, []), rename_from: from }] }, 1, 'tao')
-
-        prisma.mo_assembly_line.findMany.mockResolvedValue([LINE(1, 700, '2BUH1B-4', 2, AP)])
-        await upload('2BUH1B-4', '9BUH1B-4')
-        prisma.mo_assembly_line.findMany.mockResolvedValue([LINE(1, 700, '9BUH1B-4', 2, AP)])
-        await upload('9BUH1B-4', '2BUH1B-4') // pairs back — row dropped, event still written
-
-        expect(tx.bom_mark_rename_event.create).toHaveBeenCalledTimes(2)
-        expect(tx.bom_mark_rename_event.create.mock.calls[1][0].data).toMatchObject({ action: 'PAIR', from_mark: '9BUH1B-4', to_mark: '2BUH1B-4' })
-      })
-    })
-
-    // Fix round 1, item 2 (IMPORTANT): a part shared with another assembly
-    // must never be renamed in place — that would silently rename it for the
-    // other assembly too. Split this assembly off onto its own part row.
-    it('a part shared with another assembly is split onto its own row — never renamed in place; its withdrawal survives', async () => {
-      const bomParts = new Map<number, any>([[900, { id: 900, part_mark: 'C-OLD', profile: 'PL25x400', grade: 'SM520', length_mm: '10550', weight_kg: '828.17', qty: '9' }]])
-      const bomAssemblyParts = new Map<number, any>([
-        [1, { id: 1, assembly_id: 700, part_id: 900, qty: '2' }],
-        [2, { id: 2, assembly_id: 701, part_id: 900, qty: '1' }], // another assembly shares bom_part 900
-      ])
-      let nextPartId = 952
-      const mo = { id: 36, mo_code: 'MO-36', status: 'IN_PROGRESS', kind: 'ASSEMBLY', shop_type: 'PRE_SHOP', project_id: 16, zone_id: 33, sub_zone_id: null }
-      const tx = {
-        mo_assembly_line: { update: jest.fn() },
-        bom_assembly: {
-          update: jest.fn(), findUnique: jest.fn().mockResolvedValue({ assembly_mark: '2BUH1B-4', dispatch_id: 14, dispatch: { source: 'PRE_SHOP' } }),
-          findFirst: jest.fn().mockResolvedValue(null),
-        },
-        bom_assembly_part: {
-          findMany: jest.fn(({ where }: any) => Promise.resolve(
-            where.part_id != null
-              ? [...bomAssemblyParts.values()].filter(r => r.part_id === where.part_id && r.assembly_id !== where.assembly_id?.not)
-              : [...bomAssemblyParts.values()].filter(r => r.assembly_id === where.assembly_id).map(r => ({ ...r, part: bomParts.get(r.part_id), _count: { work_order_parts: r.id === 1 ? 1 : 0 } })),
-          )),
-          update: jest.fn(({ where, data }: any) => { Object.assign(bomAssemblyParts.get(where.id)!, data); return Promise.resolve({}) }),
-          delete: jest.fn(), create: jest.fn(),
-          count: jest.fn(({ where }: any) => Promise.resolve([...bomAssemblyParts.values()].filter(r => r.part_id === where.part_id && r.assembly_id !== where.assembly_id?.not).length)),
-        },
-        bom_part: {
-          update: jest.fn(({ where, data }: any) => {
-            const row = bomParts.get(where.id)!
-            if (data.qty?.increment !== undefined) row.qty = String(Number(row.qty) + Number(data.qty.increment))
-            if (data.qty?.decrement !== undefined) row.qty = String(Number(row.qty) - Number(data.qty.decrement))
-            if (data.part_mark) row.part_mark = data.part_mark
-            return Promise.resolve(row)
-          }),
-          create: jest.fn(({ data }: any) => { const row = { id: nextPartId++, ...data }; bomParts.set(row.id, row); return Promise.resolve(row) }),
-          findFirst: jest.fn(({ where }: any) => Promise.resolve([...bomParts.values()].find(p => p.part_mark === where.part_mark) ?? null)),
-          delete: jest.fn(),
-        },
-        bom_mark_rename: { findFirst: jest.fn().mockResolvedValue(null), create: jest.fn(), update: jest.fn(), delete: jest.fn() },
-        bom_mark_rename_event: { create: jest.fn() },
-        mo_status_history: { create: jest.fn() },
-        manufacturing_order: { update: jest.fn() },
-        work_order_mark: { findMany: jest.fn().mockResolvedValue([]) },
-        work_order_event: { create: jest.fn() },
-      }
-      const prisma = {
-        manufacturing_order: { findUnique: jest.fn().mockResolvedValue(mo) },
-        bom_dispatch: { findFirst: jest.fn().mockResolvedValue(null) },
-        mo_assembly_line: { findMany: jest.fn().mockResolvedValue([{
-          id: 1, bom_assembly_id: 700, qty: '2', line_seq: 0,
-          bom_assembly: { id: 700, assembly_mark: '2BUH1B-4', dispatch_id: 14, length_mm: '10550', weight_kg: '3561.15', dispatch: { source: 'PRE_SHOP' },
-            assembly_parts: [{ id: 1, qty: '2', part_id: 900, _count: { work_order_parts: 1 }, part: { part_mark: 'C-OLD', profile: 'PL25x400', length_mm: '10550', grade: 'SM520', weight_kg: '828.17' } }] },
-        }]) },
-        work_order_mark: { findMany: jest.fn().mockResolvedValue([]) },
-        bom_assembly: { findMany: jest.fn().mockResolvedValue([]), findFirst: jest.fn().mockResolvedValue(null) },
-        $transaction: jest.fn((cb: any) => cb(tx)),
-      }
-      const preshop = { createDispatch: jest.fn(), sizeChanges: new PreshopService().sizeChanges }
-      const woAutoCreate = { recomputeParts: jest.fn().mockResolvedValue(undefined), recomputeDuration: jest.fn().mockResolvedValue(undefined) }
-      const svc = new ManufacturingOrderService(prisma as any, { log: jest.fn() } as any, {} as any, {} as any, woAutoCreate as any, {} as any, preshop as any)
-      jest.spyOn(svc, 'findOne').mockResolvedValue({ id: 36 } as any)
-
-      const newPart = { part_mark: 'C-NEW', profile: 'PL25x400', length_mm: 10550, grade: 'SM520', qty: 2, unit_weight_kg: 828.17 }
-      await svc.mergePreshop(36, { source: 'DISPATCH_NOTE', preshop_assemblies: [
-        { assembly_mark: '9BUH1B-4', rename_from: '2BUH1B-4', qty: 2, weight_kg: 3561.15, surface_area_m2: null, length_mm: 10550, parts: [newPart] },
-      ] } as any, 1, 'tao')
-
-      expect(bomParts.get(900)!.part_mark).toBe('C-OLD') // the SHARED part is never renamed in place
-      expect(bomAssemblyParts.get(1)!.part_id).not.toBe(900) // this assembly's own row re-points elsewhere
-      expect(bomParts.get(bomAssemblyParts.get(1)!.part_id)!.part_mark).toBe('C-NEW')
-      expect(tx.bom_assembly_part.delete).not.toHaveBeenCalled() // the withdrawal survives — never deleted
-    })
-
-    // Fix round 1, item 6: a part-rename chain spanning TWO assemblies in one
-    // save must apply in dependency order so neither clashes with the other.
-    it('a cross-assembly part-rename chain (P1→P2 while P2→P3) in one save applies safely, regardless of row order', async () => {
-      const bomParts = new Map<number, any>([
-        [900, { id: 900, part_mark: 'P1', profile: 'PL25x400', grade: 'SM520', length_mm: '300', weight_kg: '10', qty: '2' }],
-        [901, { id: 901, part_mark: 'P2', profile: 'PL12x150', grade: 'SM520', length_mm: '400', weight_kg: '5', qty: '1' }],
-      ])
-      const bomAssemblyParts = new Map<number, any>([
-        [1, { id: 1, assembly_id: 700, part_id: 900, qty: '1' }], // only assembly 700 uses P1 — not shared
-        [2, { id: 2, assembly_id: 701, part_id: 901, qty: '1' }], // only assembly 701 uses P2 — not shared
-      ])
-      const mo = { id: 36, mo_code: 'MO-36', status: 'IN_PROGRESS', kind: 'ASSEMBLY', shop_type: 'PRE_SHOP', project_id: 16, zone_id: 33, sub_zone_id: null }
-      const assemblyMarkOf: Record<number, string> = { 700: '2AAA-1', 701: '2BBB-1' }
-      const tx = {
-        mo_assembly_line: { update: jest.fn() },
-        bom_assembly: {
-          update: jest.fn(({ where, data }: any) => { if (data.assembly_mark) assemblyMarkOf[where.id] = data.assembly_mark; return Promise.resolve({}) }),
-          findUnique: jest.fn(({ where }: any) => Promise.resolve({ assembly_mark: assemblyMarkOf[where.id], dispatch_id: 14, dispatch: { source: 'PRE_SHOP' } })),
-          findFirst: jest.fn().mockResolvedValue(null),
-        },
-        bom_assembly_part: {
-          findMany: jest.fn(({ where }: any) => Promise.resolve(
-            where.part_id != null
-              ? [...bomAssemblyParts.values()].filter(r => r.part_id === where.part_id && r.assembly_id !== where.assembly_id?.not)
-              : [...bomAssemblyParts.values()].filter(r => r.assembly_id === where.assembly_id).map(r => ({ ...r, part: bomParts.get(r.part_id), _count: { work_order_parts: r.id === 1 ? 1 : 0 } })),
-          )),
-          update: jest.fn(({ where, data }: any) => { Object.assign(bomAssemblyParts.get(where.id)!, data); return Promise.resolve({}) }),
-          delete: jest.fn(), create: jest.fn(),
-          count: jest.fn(({ where }: any) => Promise.resolve([...bomAssemblyParts.values()].filter(r => r.part_id === where.part_id && r.assembly_id !== where.assembly_id?.not).length)),
-        },
-        bom_part: {
-          update: jest.fn(({ where, data }: any) => { const row = bomParts.get(where.id)!; if (data.part_mark) row.part_mark = data.part_mark; return Promise.resolve(row) }),
-          create: jest.fn(({ data }: any) => { const row = { id: 999, ...data }; bomParts.set(row.id, row); return Promise.resolve(row) }),
-          findFirst: jest.fn(({ where }: any) => Promise.resolve([...bomParts.values()].find(p => p.part_mark === where.part_mark && p.id !== where.id?.not) ?? null)),
-          delete: jest.fn(),
-        },
-        bom_mark_rename: { findFirst: jest.fn().mockResolvedValue(null), create: jest.fn(), update: jest.fn(), delete: jest.fn() },
-        bom_mark_rename_event: { create: jest.fn() },
-        mo_status_history: { create: jest.fn() },
-        manufacturing_order: { update: jest.fn() },
-        work_order_mark: { findMany: jest.fn().mockResolvedValue([]) },
-        work_order_event: { create: jest.fn() },
-      }
-      const prisma = {
-        manufacturing_order: { findUnique: jest.fn().mockResolvedValue(mo) },
-        bom_dispatch: { findFirst: jest.fn().mockResolvedValue(null) },
-        mo_assembly_line: { findMany: jest.fn().mockResolvedValue([
-          { id: 1, bom_assembly_id: 700, qty: '1', line_seq: 0,
-            bom_assembly: { id: 700, assembly_mark: '2AAA-1', dispatch_id: 14, length_mm: '300', weight_kg: '10', dispatch: { source: 'PRE_SHOP' },
-              assembly_parts: [{ id: 1, qty: '1', part_id: 900, _count: { work_order_parts: 1 }, part: { part_mark: 'P1', profile: 'PL25x400', length_mm: '300', grade: 'SM520', weight_kg: '10' } }] } },
-          { id: 2, bom_assembly_id: 701, qty: '1', line_seq: 1,
-            bom_assembly: { id: 701, assembly_mark: '2BBB-1', dispatch_id: 14, length_mm: '400', weight_kg: '5', dispatch: { source: 'PRE_SHOP' },
-              assembly_parts: [{ id: 2, qty: '1', part_id: 901, _count: { work_order_parts: 0 }, part: { part_mark: 'P2', profile: 'PL12x150', length_mm: '400', grade: 'SM520', weight_kg: '5' } }] } },
-        ]) },
-        work_order_mark: { findMany: jest.fn().mockResolvedValue([]) },
-        bom_assembly: { findMany: jest.fn().mockResolvedValue([]), findFirst: jest.fn().mockResolvedValue(null) },
-        $transaction: jest.fn((cb: any) => cb(tx)),
-      }
-      const preshop = { createDispatch: jest.fn(), sizeChanges: new PreshopService().sizeChanges }
-      const woAutoCreate = { recomputeParts: jest.fn().mockResolvedValue(undefined), recomputeDuration: jest.fn().mockResolvedValue(undefined) }
-      const svc = new ManufacturingOrderService(prisma as any, { log: jest.fn() } as any, {} as any, {} as any, woAutoCreate as any, {} as any, preshop as any)
-      jest.spyOn(svc, 'findOne').mockResolvedValue({ id: 36 } as any)
-
-      const p1AsP2 = { part_mark: 'P2', profile: 'PL25x400', length_mm: 300, grade: 'SM520', qty: 1, unit_weight_kg: 10 }
-      const p2AsP3 = { part_mark: 'P3', profile: 'PL12x150', length_mm: 400, grade: 'SM520', qty: 1, unit_weight_kg: 5 }
-      await expect(svc.mergePreshop(36, { source: 'DISPATCH_NOTE', preshop_assemblies: [
-        { assembly_mark: '9AAA-1', rename_from: '2AAA-1', qty: 1, weight_kg: 10, surface_area_m2: null, length_mm: 300, parts: [p1AsP2] },
-        { assembly_mark: '9BBB-1', rename_from: '2BBB-1', qty: 1, weight_kg: 5, surface_area_m2: null, length_mm: 400, parts: [p2AsP3] },
-      ] } as any, 1, 'tao')).resolves.toBeDefined()
-
-      // both renamed successfully — if applied in file order (700 then 701)
-      // without the ordering fix, 700's P1→P2 would clash with 701's
-      // still-named-P2 part and be skipped, and the withdrawn P1 would then
-      // be blocked from removal by applyParts, throwing instead of resolving.
-      expect(bomParts.get(900)!.part_mark).toBe('P2')
-      expect(bomParts.get(901)!.part_mark).toBe('P3')
     })
   })
 })
@@ -1608,7 +1007,7 @@ describe('ManufacturingOrderService.getAssemblies — progress per operation', (
 
   it('lists each operation with the WOs holding the mark and the QC-passed total', async () => {
     const prisma = {
-      manufacturing_order: { findUnique: jest.fn().mockResolvedValue({ id: 51, kind: 'ASSEMBLY', shop_type: 'PRE_SHOP', routing_template_id: 17 }) },
+      manufacturing_order: { findUnique: jest.fn().mockResolvedValue({ id: 51, kind: 'ASSEMBLY', shop_type: 'PRE_SHOP', has_preshop_op: true, routing_template_id: 17 }) },
       mrp_routing_workcenter: { findMany: jest.fn().mockImplementation(({ where }: any) => Promise.resolve(where.template?.code ? [OPS[0]] : OPS.slice(1))) },
       mo_assembly_line: { findMany: jest.fn().mockResolvedValue([line]) },
       work_order_mark: { findMany: jest.fn().mockResolvedValue([wm(9, 0, { qty_done: '2', qty_qc_passed: '2', actual_finish: '2026-10-14T03:30:00.000Z' })]) },
@@ -1630,7 +1029,7 @@ describe('ManufacturingOrderService.getAssemblies — progress per operation', (
 
   it('a mark split across several WOs of one operation lists each with its own qty; QC Passed adds up', async () => {
     const prisma = {
-      manufacturing_order: { findUnique: jest.fn().mockResolvedValue({ id: 51, kind: 'ASSEMBLY', shop_type: 'FULL_SHOP', routing_template_id: 17 }) },
+      manufacturing_order: { findUnique: jest.fn().mockResolvedValue({ id: 51, kind: 'ASSEMBLY', shop_type: 'FULL_SHOP', has_preshop_op: false, routing_template_id: 17 }) },
       mrp_routing_workcenter: { findMany: jest.fn().mockResolvedValue(OPS.slice(1)) },
       mo_assembly_line: { findMany: jest.fn().mockResolvedValue([{ ...line, qty: '3' }]) },
       work_order_mark: { findMany: jest.fn().mockResolvedValue([
@@ -1656,7 +1055,7 @@ describe('ManufacturingOrderService.updatePreshopParts', () => {
     part: { id: partId, part_mark: mark, profile, grade: 'SM520', length_mm: '10550', weight_kg: '828.17', qty: '10' },
   })
   const P = (part_mark: string, qty: number, profile = 'PL25x400') => ({ part_mark, profile, grade: 'SM520', length_mm: 10550, qty, unit_weight_kg: 828.17 })
-  function make(rows = [ROW(1, 900, 'C-f1', 2), ROW(2, 901, 'C-wx58', 1)], status = 'IN_PROGRESS', source = 'PRE_SHOP', sharedWith: unknown[] = [], woMarks: unknown[] = []) {
+  function make(rows = [ROW(1, 900, 'C-f1', 2), ROW(2, 901, 'C-wx58', 1)], status = 'IN_PROGRESS', source = 'PRE_SHOP', sharedWith: unknown[] = [], woMarks: unknown[] = [], revision = 0) {
     const tx = {
       bom_assembly_part: { update: jest.fn(), delete: jest.fn(), create: jest.fn(), count: jest.fn().mockResolvedValue(0), findMany: jest.fn().mockImplementation(({ where }: any) => Promise.resolve(where.part_id ? sharedWith : rows)) },
       bom_part: { update: jest.fn(), delete: jest.fn(), create: jest.fn().mockResolvedValue({ id: 950 }), findFirst: jest.fn().mockResolvedValue(null) },
@@ -1666,8 +1065,8 @@ describe('ManufacturingOrderService.updatePreshopParts', () => {
       work_order_event: { create: jest.fn() },
     }
     const prisma = {
-      manufacturing_order: { findUnique: jest.fn().mockResolvedValue({ id: 36, mo_code: 'MO-36', status, kind: 'ASSEMBLY', shop_type: 'PRE_SHOP' }) },
-      mo_assembly_line: { findFirst: jest.fn().mockResolvedValue({ id: 5, mo_id: 36, qty: '3', bom_assembly_id: 700, bom_assembly: { id: 700, assembly_mark: 'BUH1-3', dispatch_id: 14, dispatch: { source } } }) },
+      manufacturing_order: { findUnique: jest.fn().mockResolvedValue({ id: 36, mo_code: 'MO-36', status, kind: 'ASSEMBLY', shop_type: 'PRE_SHOP', has_preshop_op: true }) },
+      mo_assembly_line: { findFirst: jest.fn().mockResolvedValue({ id: 5, mo_id: 36, qty: '3', bom_assembly_id: 700, bom_assembly: { id: 700, assembly_mark: 'BUH1-3', dispatch_id: 14, dispatch: { source, revision } } }) },
       bom_assembly_part: { findMany: jest.fn().mockResolvedValue(rows) },
       $transaction: jest.fn((cb: (t: unknown) => unknown) => cb(tx)),
     }
@@ -1726,6 +1125,14 @@ describe('ManufacturingOrderService.updatePreshopParts', () => {
     await expect(svc.updatePreshopParts(36, 5, [P('C-f1', 2)], 1, 'tao')).rejects.toThrow('C-wx58 กรอกยอดเบิกใน WO แล้ว — เอาออกไม่ได้')
   })
 
+  // BOM-page pre-shop (revision ≥ 1) is Engineering's data — the MO never writes to it (mo-bom-sync-plan anti-goal)
+  it('refuses a BOM-page pre-shop row (revision ≥ 1) and writes nothing', async () => {
+    const { svc, tx } = make(undefined, 'IN_PROGRESS', 'PRE_SHOP', [], [], 2)
+    await expect(svc.updatePreshopParts(36, 5, [P('C-f1', 3)], 1, 'tao')).rejects.toThrow('BUH1-3 มาจาก BOM — แก้ part ที่ BOM')
+    expect(tx.bom_assembly_part.update).not.toHaveBeenCalled()
+    expect(tx.bom_part.update).not.toHaveBeenCalled()
+  })
+
   it('rejects bad rows, a BOM-sourced assembly and a closed MO', async () => {
     await expect(make().svc.updatePreshopParts(36, 5, [P('C-f1', 0)], 1, 'tao')).rejects.toThrow('C-f1: จำนวนต่อชุดต้องมากกว่า 0')
     await expect(make().svc.updatePreshopParts(36, 5, [], 1, 'tao')).rejects.toThrow('BUH1-3: ต้องมีอย่างน้อย 1 part')
@@ -1782,7 +1189,7 @@ describe('ManufacturingOrderService — compare with the real BOM', () => {
       bom_mark_rename: { updateMany: jest.fn() },
     }
     const prisma = {
-      manufacturing_order: { findUnique: jest.fn().mockResolvedValue({ id: 46, mo_code: 'MO-23', status: 'DRAFT', kind: 'ASSEMBLY', shop_type: 'PRE_SHOP', project_id: 3, zone_id: 6, sub_zone_id: null }) },
+      manufacturing_order: { findUnique: jest.fn().mockResolvedValue({ id: 46, mo_code: 'MO-23', status: 'DRAFT', kind: 'ASSEMBLY', shop_type: 'PRE_SHOP', has_preshop_op: true, project_id: 3, zone_id: 6, sub_zone_id: null }) },
       mo_assembly_line: { findMany: jest.fn().mockResolvedValue(lines) },
       bom_dispatch: { findFirst: jest.fn().mockResolvedValue(bom.length ? { id: 28, revision: 1, uploaded_at: new Date('2026-10-08T10:57:00Z') } : null),
         count: jest.fn().mockResolvedValue(1), findMany: jest.fn().mockResolvedValue([{ id: 28, project_id: 3, zone_id: 6, sub_zone_id: null }]) },
@@ -2120,6 +1527,22 @@ describe('ManufacturingOrderService — Full shop MO vs a new BOM version', () =
     expect(r.pending).toBe(2)
   })
 
+  // MO follows the BOM (2026-11-26): the MO page shows "เทียบกับ BOM" only for MO-page pre-shop lines (rev 0)
+  it('rev0_lines counts live lines on PRE_SHOP revision 0 rows only', async () => {
+    const pre = (l: any, revision: number) => ({ ...l, bom_assembly: { ...l.bom_assembly, dispatch: { source: 'PRE_SHOP', revision } } })
+    const { svc } = make([pre(LINE(1, 500, 'A', 2, [P('a1')]), 0), pre(LINE(2, 501, 'B', 1, [P('b1')]), 1), LINE(3, 502, 'C', 1, [P('c1')])], [BOM(600, 'A', 2, [P('a1')])], ['A'])
+    expect((await svc.bomCompare(50)).rev0_lines).toBe(1)
+  })
+
+  // a line on a BOM-page pre-shop row (revision ≥ 1) follows the BOM by itself — it is not part of the
+  // legacy compare, so linkBom can never write to Engineering's row
+  it('leaves BOM-page pre-shop lines (revision ≥ 1) out of the legacy compare', async () => {
+    const pre = (l: any, revision: number) => ({ ...l, bom_assembly: { ...l.bom_assembly, dispatch: { source: 'PRE_SHOP', revision } } })
+    const { svc } = make([pre(LINE(1, 500, 'A', 2, [P('a1')]), 0), pre(LINE(2, 501, 'B', 1, [P('b1')]), 2)], [BOM(600, 'A', 2, [P('a1')]), BOM(601, 'B', 1, [P('b1')])], ['A', 'B'])
+    const r = await svc.bomCompare(50)
+    expect(r.rows.map((x: any) => x.assembly_mark)).toEqual(['A'])
+  })
+
   // bug 2026-10-09 (manual test): a mark already taken from THIS version made
   // the version count as "old", hiding every mark the version added
   it('a mark already on the version being compared does not hide that version\'s other marks', async () => {
@@ -2196,15 +1619,40 @@ describe('ManufacturingOrderService — Full shop mark confirmed as matching the
   })
 })
 
-// 2026-10-09, user: "เทียบและปรับให้เสร็จ" — an MO can't be completed while
-// marks still wait to be compared with the zone's BOM.
-describe('ManufacturingOrderService.changeStatus — Complete waits for the BOM compare', () => {
-  it('refuses DONE while marks are pending, allows it once none are', async () => {
-    const prisma = { manufacturing_order: { findUnique: jest.fn().mockResolvedValue({ id: 46, mo_code: 'MO-P2600023', status: 'IN_PROGRESS', kind: 'ASSEMBLY', shop_type: 'PRE_SHOP' }) } }
+// Complete gate (decision 10, ruling: legacy gate): every MO waits for its open
+// WO decisions; only an MO still holding MO-page pre-shop lines (rev 0) also
+// waits for the old "เทียบกับ BOM".
+describe('ManufacturingOrderService.changeStatus — Complete waits for BOM decisions', () => {
+  const DONE = { to_status: 'DONE', reason: 'x', actual_start: '2026-10-01T01:00:00.000Z', actual_finish: '2026-10-02T01:00:00.000Z' }
+  function make(rev0Lines: number) {
+    const prisma = {
+      manufacturing_order: { findUnique: jest.fn().mockResolvedValue({ id: 46, mo_code: 'MO-P2600023', status: 'IN_PROGRESS', kind: 'ASSEMBLY', shop_type: 'PRE_SHOP', has_preshop_op: true }) },
+      mo_assembly_line: { count: jest.fn().mockResolvedValue(rev0Lines) },
+    }
     const svc = new ManufacturingOrderService(prisma as any, {} as any, {} as any, {} as any, {} as any, {} as any)
-    jest.spyOn(svc, 'bomCompare').mockResolvedValue({ bom: { dispatch_id: 28, revision: 1 }, rows: [], bom_only: [], pending: 2 } as any)
-    await expect(svc.changeStatus(46, { to_status: 'DONE', reason: 'x', actual_start: '2026-10-01T01:00:00.000Z', actual_finish: '2026-10-02T01:00:00.000Z' } as any, 1, 'tao'))
-      .rejects.toThrow('ยังเทียบกับ BOM ไม่ครบ 2 mark')
+    const cmp = jest.spyOn(svc, 'bomCompare').mockResolvedValue({ pending: 2 } as any)
+    const open = jest.spyOn(svc, 'openDecisionCount').mockResolvedValue(0)
+    jest.spyOn(svc, 'qcShortfalls').mockResolvedValue([{ assembly_mark: 'A', operation: '010 Fit-Up', passed: 0, need: 1 }])
+    return { svc, prisma, cmp, open }
+  }
+
+  it('Complete refused while openDecisionCount > 0', async () => {
+    const { svc, open } = make(0)
+    open.mockResolvedValue(3)
+    await expect(svc.changeStatus(46, DONE as any, 1, 'tao')).rejects.toThrow('ยังมี 3 mark บน WO ที่ต้องตัดสินใจตาม BOM update')
+  })
+
+  it('legacy MO with rev-0 lines still needs bomCompare.pending = 0', async () => {
+    const { svc, prisma } = make(2)
+    await expect(svc.changeStatus(46, DONE as any, 1, 'tao')).rejects.toThrow('ยังเทียบกับ BOM ไม่ครบ 2 mark')
+    expect(prisma.mo_assembly_line.count).toHaveBeenCalledWith({ where: { mo_id: 46, removed_at: null, bom_assembly: { dispatch: { source: 'PRE_SHOP', revision: 0 } } } })
+  })
+
+  it('MO with no rev-0 lines skips bomCompare', async () => {
+    const { svc, cmp } = make(0)
+    // passes the BOM gates, stops at QC
+    await expect(svc.changeStatus(46, DONE as any, 1, 'tao')).rejects.toThrow('ยัง QC ผ่านไม่ครบ')
+    expect(cmp).not.toHaveBeenCalled()
   })
 })
 
@@ -2223,7 +1671,7 @@ describe('ManufacturingOrderService — MO revision', () => {
       work_order_mark: { findMany: jest.fn().mockResolvedValue([]) },
     }
     const prisma = {
-      manufacturing_order: { findUnique: jest.fn().mockResolvedValue({ id: 36, mo_code: 'MO-P2600023', status, kind: 'ASSEMBLY', shop_type: 'PRE_SHOP', revision }) },
+      manufacturing_order: { findUnique: jest.fn().mockResolvedValue({ id: 36, mo_code: 'MO-P2600023', status, kind: 'ASSEMBLY', shop_type: 'PRE_SHOP', has_preshop_op: true, revision }) },
       mo_assembly_line: { findFirst: jest.fn().mockResolvedValue({ id: 5, mo_id: 36, qty: '2', bom_assembly_id: 700, bom_assembly: { id: 700, assembly_mark: 'BUH1-3', dispatch_id: 14, dispatch: { source: 'PRE_SHOP' } } }) },
       $transaction: jest.fn((cb: (t: unknown) => unknown) => cb(tx)),
     }
@@ -2275,7 +1723,7 @@ describe('ManufacturingOrderService — marks renamed in the real BOM', () => {
       bom_mark_rename: { updateMany: jest.fn() },
     }
     const prisma = {
-      manufacturing_order: { findUnique: jest.fn().mockResolvedValue({ id: 46, mo_code: 'MO-P2600023', status: 'IN_PROGRESS', kind: 'ASSEMBLY', shop_type: 'PRE_SHOP', project_id: 3, zone_id: 6, sub_zone_id: null, revision: 1 }) },
+      manufacturing_order: { findUnique: jest.fn().mockResolvedValue({ id: 46, mo_code: 'MO-P2600023', status: 'IN_PROGRESS', kind: 'ASSEMBLY', shop_type: 'PRE_SHOP', has_preshop_op: true, project_id: 3, zone_id: 6, sub_zone_id: null, revision: 1 }) },
       mo_assembly_line: { findMany: jest.fn().mockResolvedValue([line]) },
       bom_dispatch: { findFirst: jest.fn().mockResolvedValue({ id: 28, revision: 1, uploaded_at: new Date() }), findMany: jest.fn().mockResolvedValue([]) },
       bom_assembly: { findMany: jest.fn().mockResolvedValue(bomRows) },
@@ -2330,7 +1778,7 @@ describe('ManufacturingOrderService — Complete waits for QC on every operation
   const M = (asm: number, op: number, passed: string | null) => ({ bom_assembly_id: asm, qty_qc_passed: passed, work_order: { source_routing_op_id: op, sequence: SEQ[op] ?? -1 } })
   function make(marks: unknown[], shop = 'PRE_SHOP') {
     const prisma = {
-      manufacturing_order: { findUnique: jest.fn().mockResolvedValue({ id: 51, mo_code: 'MO-P2600028', status: 'IN_PROGRESS', kind: 'ASSEMBLY', shop_type: shop, routing_template_id: 17 }) },
+      manufacturing_order: { findUnique: jest.fn().mockResolvedValue({ id: 51, mo_code: 'MO-P2600028', status: 'IN_PROGRESS', kind: 'ASSEMBLY', shop_type: shop, has_preshop_op: shop === 'PRE_SHOP', routing_template_id: 17 }) },
       mrp_routing_workcenter: { findMany: jest.fn().mockImplementation(({ where }: any) => Promise.resolve(where.template?.code ? [OPS[0]] : OPS.slice(1))) },
       mo_assembly_line: { findMany: jest.fn().mockResolvedValue(LINES) },
       work_order_mark: { findMany: jest.fn().mockResolvedValue(marks) },
@@ -2366,8 +1814,138 @@ describe('ManufacturingOrderService — Complete waits for QC on every operation
 
   it('Complete is refused while anything is short', async () => {
     const { svc } = make([M(1, 900, '2')])
-    jest.spyOn(svc, 'bomCompare').mockResolvedValue({ pending: 0 } as any)
+    jest.spyOn(svc, 'openDecisionCount').mockResolvedValue(0)
+    ;(svc as any).prisma.mo_assembly_line.count = jest.fn().mockResolvedValue(0) // no MO-page pre-shop lines
     await expect(svc.changeStatus(51, { to_status: 'DONE', reason: 'done', actual_start: '2026-10-09T01:00:00Z', actual_finish: '2026-10-09T05:00:00Z' } as any, 1, 'tao'))
       .rejects.toThrow('ยัง QC ผ่านไม่ครบ: BUH1A-12 · 000 Build-up(Pre-Shop) 0/1, BUH1-3 · 010 Fit-Up 0/2, BUH1A-12 · 010 Fit-Up 0/1, BUH1-3 · 020 WELDING 0/2, BUH1A-12 · 020 WELDING 0/1')
+  })
+})
+
+// Lines the BOM dropped are soft-removed (mo_assembly_line.removed_at, Task 3):
+// every MO read leaves them out (the sync and History read them on purpose).
+describe('ManufacturingOrderService — removed lines', () => {
+  it('removed lines excluded from WO budget (computeMarkBudget), qcShortfalls, assemblies list and print', async () => {
+    const prisma = {
+      manufacturing_order: { findUnique: jest.fn().mockResolvedValue({ id: 36, kind: 'ASSEMBLY', status: 'CONFIRMED', routing_template_id: 7, has_preshop_op: false, routing_template: null, assembly_lines: [] }) },
+      mo_assembly_line: { findMany: jest.fn().mockResolvedValue([]) },
+      work_order_mark: { findMany: jest.fn().mockResolvedValue([]) },
+      mrp_routing_workcenter: { findMany: jest.fn().mockResolvedValue([]) },
+      activity_consume: { findMany: jest.fn().mockResolvedValue([]) },
+      bom_mark_rename: { findMany: jest.fn().mockResolvedValue([]) },
+    }
+    const svc = new ManufacturingOrderService(prisma as any, {} as any, {} as any, {} as any, {} as any, {} as any)
+    await svc.getAssemblies(36)
+    await svc.getParts(36)
+    await svc.qcShortfalls(36)
+    for (const call of prisma.mo_assembly_line.findMany.mock.calls) expect(call[0].where).toEqual({ mo_id: 36, removed_at: null })
+    expect(prisma.mo_assembly_line.findMany).toHaveBeenCalledTimes(3)
+    await svc.findOne(36)
+    expect(prisma.manufacturing_order.findUnique.mock.calls.at(-1)[0].include.assembly_lines.where).toEqual({ removed_at: null })
+  })
+})
+
+// Live test bug 1 (2026-11-27): the sync's identical switch (bomSync) moves the
+// marks of DONE WOs too — same piece, only the row id changed — but never
+// recomputes or writes an EDIT event on them; CANCELLED WOs stay put; linkBom
+// keeps moving every WO as before.
+describe('ManufacturingOrderService.switchToBomVersion — bomSync', () => {
+  function make(marks: unknown[] = [], woParts: unknown[] = []) {
+    const parts = [{ id: 501, part: { part_mark: 'p1' } }]
+    const newParts = [{ id: 601, part: { part_mark: 'p1' } }]
+    const tx: any = {
+      bom_assembly_part: { findMany: jest.fn().mockImplementation(({ where }: any) => Promise.resolve(where.assembly_id === 10 ? parts : newParts)) },
+      work_order_mark: { findMany: jest.fn().mockResolvedValue(marks), updateMany: jest.fn() },
+      work_order_part: { findMany: jest.fn().mockResolvedValue(woParts), update: jest.fn(), delete: jest.fn() },
+      work_order_event: { create: jest.fn() },
+      mo_assembly_line: { update: jest.fn() },
+    }
+    const woAuto = { recomputeParts: jest.fn(), recomputeDuration: jest.fn() }
+    const svc = new ManufacturingOrderService({} as any, {} as any, {} as any, {} as any, woAuto as any, {} as any)
+    return { svc, tx, woAuto }
+  }
+  const line = { id: 1, qty: 2, bom_assembly_id: 10, bom_assembly: { assembly_mark: 'RF10' } }
+  const sync = (svc: ManufacturingOrderService, tx: unknown) =>
+    svc.switchToBomVersion(tx as any, 7, line, { qty: 2, parts: [] }, { assembly_id: 11, parts: [] }, 2, 20, 'eng', undefined, undefined, undefined, undefined, { bomSync: true })
+
+  it('sync identical moves DONE WO mark, no event/recompute on it', async () => {
+    const marks = [{ id: 81, work_order_id: 1, work_order: { status: 'DONE' } }, { id: 82, work_order_id: 2, work_order: { status: 'IN_PROGRESS' } }]
+    const woParts = [{ id: 91, work_order_id: 1, bom_assembly_part_id: 501, updated_by: 'x', work_order: { wo_code: 'WO-1' } }, { id: 92, work_order_id: 2, bom_assembly_part_id: 501, updated_by: null, work_order: { wo_code: 'WO-2' } }]
+    const { svc, tx, woAuto } = make(marks, woParts)
+    await sync(svc, tx)
+    expect(tx.work_order_mark.findMany.mock.calls[0][0].where).toEqual({ bom_assembly_id: 10, removed_at: null, work_order: { mo_id: 7, status: { not: 'CANCELLED' } } })
+    expect(tx.work_order_mark.updateMany).toHaveBeenCalledWith({ where: { id: { in: [81, 82] } }, data: { bom_assembly_id: 11, bom_dispatch_id_snapshot: 20 } })
+    expect(tx.work_order_part.update).toHaveBeenCalledWith({ where: { id: 91 }, data: { bom_assembly_part_id: 601 } }) // the DONE WO's part row follows
+    expect(tx.work_order_part.update).toHaveBeenCalledWith({ where: { id: 92 }, data: { bom_assembly_part_id: 601 } })
+    expect(woAuto.recomputeParts.mock.calls.map(c => c[2])).toEqual([2])
+    expect(woAuto.recomputeDuration.mock.calls.map(c => c[1])).toEqual([2])
+    expect(tx.work_order_event.create.mock.calls.map(c => c[0].data.work_order_id)).toEqual([2])
+  })
+
+  it('default (linkBom) → every WO of the MO, as before', async () => {
+    const { svc, tx } = make()
+    await svc.switchToBomVersion(tx, 7, line, { qty: 2, parts: [] }, { assembly_id: 11, parts: [] }, 2, 20, 'eng')
+    expect(tx.work_order_mark.findMany.mock.calls[0][0].where).toEqual({ bom_assembly_id: 10, removed_at: null, work_order: { mo_id: 7 } })
+  })
+})
+
+// Live test bug 1 (2026-11-27): a mark left on a replaced row (a changed mark on
+// a DONE WO, information only — decision 15 — or a pending decision) still counts
+// for the MO line now on its successor: QC gate, progress chips, WO remaining.
+describe('ManufacturingOrderService — marks on a replaced row count for the line', () => {
+  const OPS = [{ id: 101, sequence: 10, op_code: 'OP-FITUP-01', name: 'Fit-Up' }]
+  const LINE = { id: 1, line_seq: 0, bom_assembly_id: 200, qty: '5', bom_assembly: { assembly_mark: 'RA2', name: null, qty: '5', dispatch: { project: { name: 'P' }, zone: { label: 'Z' }, sub_zone: null, source: 'PRE_SHOP', revision: 2 }, assembly_parts: [] } }
+  const WO = (id: number, status: string) => ({ id, wo_code: `WO-${id}`, status, sequence: 10, source_routing_op_id: 101 })
+  // DONE WO-143: RA2 6 on the old row 100 (rev 1), QC 6; row 100 → 200 (qty 6 → 5); row 300 gone
+  const DONE_OLD = { bom_assembly_id: 100, qty_planned: '6', qty_not_started: '0', qty_in_progress: '0', qty_done: '6', qty_qc_passed: '6', qty_rework: '0', qty_renew: '0', actual_finish: null, work_order: WO(143, 'DONE') }
+  const GONE = { ...DONE_OLD, bom_assembly_id: 300, work_order: WO(144, 'DONE') }
+  function make(marks: unknown[]) {
+    const prisma: any = {
+      manufacturing_order: { findUnique: jest.fn().mockResolvedValue({ id: 91, mo_code: 'MO-P2600068', status: 'IN_PROGRESS', kind: 'ASSEMBLY', shop_type: 'PRE_SHOP', has_preshop_op: false, routing_template_id: 17, follows_bom: true }) },
+      mrp_routing_workcenter: { findMany: jest.fn().mockResolvedValue(OPS) },
+      mo_assembly_line: { findMany: jest.fn().mockResolvedValue([LINE]), count: jest.fn().mockResolvedValue(0) },
+      work_order_mark: { findMany: jest.fn().mockImplementation(({ where }: any) => Promise.resolve(
+        (marks as any[]).filter(m => where.work_order.source_routing_op_id === undefined || m.work_order.source_routing_op_id === where.work_order.source_routing_op_id))) },
+      bom_mark_rename: { findMany: jest.fn().mockResolvedValue([]) },
+    }
+    const lineage = {
+      successorOf: jest.fn(async (_db: unknown, id: number) => (id === 100 ? { kind: 'replaced', row: { id: 200 }, renameIds: [] } : id === 300 ? { kind: 'gone' } : { kind: 'current' })),
+      currentZoneBom: jest.fn(), diffRows: jest.fn(), supersededAt: jest.fn(),
+    }
+    const svc = new ManufacturingOrderService(prisma, { log: jest.fn() } as any, {} as any, { allocationBreakdown: jest.fn().mockResolvedValue([]) } as any, {} as any, {} as any, undefined as any, undefined as any, lineage as any)
+    return { svc, prisma, lineage }
+  }
+
+  it('qcShortfalls counts QC of a DONE WO mark on a predecessor row', async () => {
+    expect(await make([DONE_OLD]).svc.qcShortfalls(91)).toEqual([])
+  })
+
+  it('a gone mark on a DONE WO counts for no line (its line is removed)', async () => {
+    expect(await make([GONE]).svc.qcShortfalls(91)).toEqual([{ assembly_mark: 'RA2', operation: '010 Fit-Up', passed: 0, need: 5 }])
+  })
+
+  it('getAssemblies progress + wo_remaining count predecessor-row marks', async () => {
+    const { svc } = make([DONE_OLD])
+    const [r] = await svc.getAssemblies(91, 101)
+    expect(r.progress[0]).toMatchObject({ sequence: 10, need: 5, qc_passed: 6 })
+    expect(r.progress[0].wos.map((w: any) => w.wo_code)).toEqual(['WO-143'])
+    expect(r.wo_remaining).toBe(0) // 6 already planned on the old row ≥ 5 — same as computeMarkBudget
+  })
+
+  it('wo_remaining: a pending mark on an open WO holds its qty, a mark of another operation does not', async () => {
+    const open = { ...DONE_OLD, qty_planned: '3', qty_qc_passed: '0', work_order: WO(150, 'IN_PROGRESS') }
+    const otherOp = { ...DONE_OLD, bom_assembly_id: 200, qty_planned: '4', work_order: { ...WO(151, 'IN_PROGRESS'), source_routing_op_id: 999, sequence: 30 } }
+    const { svc } = make([open, otherOp])
+    const [r] = await svc.getAssemblies(91, 101)
+    expect(r.wo_remaining).toBe(2)
+  })
+
+  it('MO Complete passes in the C7 scenario (open decisions 0, DONE WO on old row with full QC)', async () => {
+    const { svc, prisma } = make([DONE_OLD])
+    jest.spyOn(svc, 'openDecisionCount').mockResolvedValue(0)
+    const tx = { manufacturing_order: { update: jest.fn() }, mo_status_history: { create: jest.fn() } }
+    prisma.$transaction = jest.fn((cb: (t: unknown) => unknown) => cb(tx))
+    jest.spyOn(svc, 'findOne').mockResolvedValue({} as any)
+    await svc.changeStatus(91, { to_status: 'DONE', reason: 'done', actual_start: '2026-11-20T01:00:00Z', actual_finish: '2026-11-21T05:00:00Z' } as any, 1, 'tao')
+    expect(tx.manufacturing_order.update).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ status: 'DONE' }) }))
   })
 })

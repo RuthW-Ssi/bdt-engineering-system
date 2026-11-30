@@ -982,3 +982,13 @@ describe('MoPrintService.drawingRevStatus', () => {
     expect(alias.renamesFor).toHaveBeenCalledWith({ project_id: 6, zone_id: 23, sub_zone_id: null }, { includePreshop: true })
   })
 })
+
+// MO follows the BOM (2026-11-26): a line the BOM dropped is not printed.
+describe('MoPrintService.buildPlan — removed lines', () => {
+  it('removed lines excluded from print: the line read filters removed_at', async () => {
+    const prisma = makePrisma()
+    const svc = new MoPrintService(prisma as any, makeDrawings() as any, makeFileStorage() as any, makeMoService() as any)
+    await svc.buildPlan(85)
+    expect(prisma.mo_assembly_line.findMany.mock.calls[0][0].where).toEqual({ mo_id: 85, removed_at: null })
+  })
+})
