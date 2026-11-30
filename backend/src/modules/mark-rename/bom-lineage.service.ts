@@ -20,10 +20,15 @@ export type Successor =
 type Db = Pick<Prisma.TransactionClient, 'bom_assembly' | 'bom_dispatch' | 'bom_mark_rename'>
 type DispatchKind = { source: string; revision: number }
 type ZoneBom = { rows: CurrentRow[]; allFullShop: boolean; empty: boolean }
-/** Per-call memo (ruling 22): one read of a zone's BOM / renames shared by
- *  many lookups — only for read-only callers (the MO list badge). */
-export type LineageCache = { bom: Map<string, Promise<ZoneBom>>; renames: Map<string, Promise<RenameRow[]>> }
-export const newLineageCache = (): LineageCache => ({ bom: new Map(), renames: new Map() })
+/** Per-call memo (ruling 22): one read of a zone's BOM / renames, and one
+ *  successor / diff per row, shared by many lookups — only for read-only
+ *  callers within one request (MO list badge, BOM update, Complete gate).
+ *  `succ` / `diff` are optional so a plain { bom, renames } still works. */
+export type LineageCache = {
+  bom: Map<string, Promise<ZoneBom>>; renames: Map<string, Promise<RenameRow[]>>
+  succ?: Map<number, Promise<Successor>>; diff?: Map<string, Promise<AssemblyDiff>>
+}
+export const newLineageCache = (): LineageCache => ({ bom: new Map(), renames: new Map(), succ: new Map(), diff: new Map() })
 const key = (s: Scope, k = '') => `${s.projectId}:${s.zoneId}:${s.subZoneId ?? '-'}:${k}`
 
 /** A BOM version: a Full shop, or a BOM-page pre-shop (rev ≥ 1). MO pre-shop (rev 0) never is. */
@@ -98,6 +103,14 @@ export class BomLineageService {
    *  mark, current → replaced (no renamedFrom), also when a chain exists but
    *  none of its hops is current; 3) else gone. */
   async successorOf(db: Db, assemblyId: number, cache?: LineageCache): Promise<Successor> {
+    if (cache?.succ) {
+      if (!cache.succ.has(assemblyId)) cache.succ.set(assemblyId, this.successorUncached(db, assemblyId, cache))
+      return cache.succ.get(assemblyId)!
+    }
+    return this.successorUncached(db, assemblyId, cache)
+  }
+
+  private async successorUncached(db: Db, assemblyId: number, cache?: LineageCache): Promise<Successor> {
     const row = await db.bom_assembly.findUnique({
       where: { id: assemblyId },
       select: { id: true, assembly_mark: true, slot: true, status: true, dispatch_id: true,
@@ -169,6 +182,15 @@ export class BomLineageService {
   /** Old row vs new row, with confirmed part renames between their versions
    *  (furthest hop present in the new row, as in WO accept). */
   async diffRows(db: Db, oldAssemblyId: number, newAssemblyId: number, cache?: LineageCache): Promise<AssemblyDiff> {
+    if (cache?.diff) {
+      const k = `${oldAssemblyId}:${newAssemblyId}`
+      if (!cache.diff.has(k)) cache.diff.set(k, this.diffUncached(db, oldAssemblyId, newAssemblyId, cache))
+      return cache.diff.get(k)!
+    }
+    return this.diffUncached(db, oldAssemblyId, newAssemblyId, cache)
+  }
+
+  private async diffUncached(db: Db, oldAssemblyId: number, newAssemblyId: number, cache?: LineageCache): Promise<AssemblyDiff> {
     const oldRow = await loadAsmSnapshot(db, oldAssemblyId)
     const newRow = await loadAsmSnapshot(db, newAssemblyId)
     const own = await db.bom_dispatch.findUnique({ where: { id: oldRow.dispatch_id }, select: { project_id: true, zone_id: true, sub_zone_id: true } })

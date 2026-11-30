@@ -106,7 +106,8 @@ export class MarkRenameService {
   }
 
   // ── pair ────────────────────────────────────────────────────────────────
-  async pair(dispatchId: number, items: RenamePairInput[], uid: number, userName: string): Promise<RenameList> {
+  /** `opts.sync = false`: the caller (BOM upload) runs the MO sync itself, once, after pairing. */
+  async pair(dispatchId: number, items: RenamePairInput[], uid: number, userName: string, opts: { sync?: boolean } = {}): Promise<RenameList> {
     const s = await this.scan(dispatchId)
     if (!s.latest) throw new ConflictException('มี BOM version ใหม่กว่าแล้ว — จับคู่ได้เฉพาะ version ล่าสุด')
     for (const kind of ['ASSEMBLY', 'PART'] as const) {
@@ -179,7 +180,7 @@ export class MarkRenameService {
       if (e instanceof Prisma.PrismaClientKnownRequestError && e.code === 'P2002') throw new ConflictException('มีคนจับคู่ชื่อนี้ไปแล้ว — ปิดหน้านี้แล้วเปิดใหม่')
       throw e
     }
-    await afterBomChange(this.moSync, { projectId: s.d.project_id, zoneId: s.d.zone_id, subZoneId: s.d.sub_zone_id }, userName, this.logger)
+    if (opts.sync !== false) await afterBomChange(this.moSync, { projectId: s.d.project_id, zoneId: s.d.zone_id, subZoneId: s.d.sub_zone_id }, userName, this.logger)
     return this.list(dispatchId)
   }
 

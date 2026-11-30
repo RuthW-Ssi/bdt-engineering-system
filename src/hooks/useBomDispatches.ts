@@ -156,11 +156,12 @@ export function useUploadBomWithPreview() {
     setPendingReview(null)
   }
 
-  async function save(revs: RevEdit[]) {
+  async function save(revs: RevEdit[], renames: RenamePairInput[] = []) {
     const p = pending.current!
     const fd = new FormData()
     for (const [k, v] of p.formData.entries()) fd.append(k, v)
     fd.append('revs', JSON.stringify(revs))
+    if (renames.length) fd.append('renames', JSON.stringify(renames))
     fd.append('base_dispatch_id', p.review.base_dispatch_id == null ? 'null' : String(p.review.base_dispatch_id))
     let res
     try {
@@ -202,19 +203,18 @@ export function useUploadBomWithPreview() {
     return next()
   }
 
-  /** `renames`: missing marks the user said were renamed (2026-11-23) — paired on the
-   *  new dispatch right after it saves. A failed pairing never fails the upload. */
+  /** `renames`: missing marks the user said were renamed (2026-11-23) — sent with the
+   *  upload, which pairs them before the MO sync (QA-05, 2026-11-30: one "renamed" in
+   *  MO History instead of "removed" then "renamed"). A failed pairing never fails the upload. */
   async function confirmReview(revs: RevEdit[], renames: RenamePairInput[] = []) {
     if (!pending.current) return null
-    const res = await save(revs)
+    const res = await save(revs, renames)
     if (!renames.length || !res) return res
-    try {
-      await dispatchesApi.saveRenames(res.id, renames)
-      return { ...res, renamesSaved: true }
-    } catch {
+    if (res.renames_saved === false) {
       toast.warning('บันทึก BOM แล้ว แต่จับคู่ชื่อไม่สำเร็จ — จับคู่ได้ในหน้าถัดไป หรือที่หน้า BOM version')
       return { ...res, renamesSaved: false }
     }
+    return { ...res, renamesSaved: true }
   }
 
   return { submit, confirm, confirmReview, cancel: clear, pendingMismatch, pendingReview, isPreviewing: previewMutation.isPending, uploadMutation }

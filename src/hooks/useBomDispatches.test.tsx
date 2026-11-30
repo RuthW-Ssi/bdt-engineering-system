@@ -144,23 +144,34 @@ describe('useUploadBomWithPreview', () => {
     expect(result.current.pendingReview).toBeNull()
   })
 
-  // A missing mark renamed in the review is paired right after the upload saves (2026-11-23)
-  it('confirmReview with renames: saves, then pairs them on the new dispatch', async () => {
+  // A missing mark renamed in the review rides along with the upload (2026-11-23);
+  // QA-05 2026-11-30: in the same request, paired before the MO sync — no second call
+  it('confirmReview with renames: sends them with the upload, no separate pairing call', async () => {
     mockedApi.previewUpload.mockResolvedValue(reviewResult)
-    mockedApi.upload.mockResolvedValue({ id: 101 } as never)
-    mockedApi.saveRenames.mockResolvedValue({} as never)
+    mockedApi.upload.mockResolvedValue({ id: 101, renames_saved: true } as never)
     const { result } = renderHook(() => useUploadBomWithPreview(), { wrapper })
     await act(async () => { await result.current.submit(new FormData()) })
     let res: unknown
-    await act(async () => { res = await result.current.confirmReview([], [{ kind: 'ASSEMBLY', from_mark: 'CO1', to_mark: 'CO1A' }, { kind: 'PART', from_mark: 'w1', to_mark: 'w1b' }]) })
-    expect(mockedApi.saveRenames).toHaveBeenCalledWith(101, [{ kind: 'ASSEMBLY', from_mark: 'CO1', to_mark: 'CO1A' }, { kind: 'PART', from_mark: 'w1', to_mark: 'w1b' }])
+    const pairs = [{ kind: 'ASSEMBLY' as const, from_mark: 'CO1', to_mark: 'CO1A' }, { kind: 'PART' as const, from_mark: 'w1', to_mark: 'w1b' }]
+    await act(async () => { res = await result.current.confirmReview([], pairs) })
+    const sent = mockedApi.upload.mock.calls[0][0] as FormData
+    expect(JSON.parse(String(sent.get('renames')))).toEqual(pairs)
+    expect(mockedApi.saveRenames).not.toHaveBeenCalled()
     expect(res).toMatchObject({ id: 101, renamesSaved: true })
+  })
+
+  it('no renames → no renames field on the upload', async () => {
+    mockedApi.previewUpload.mockResolvedValue(reviewResult)
+    mockedApi.upload.mockResolvedValue({ id: 103 } as never)
+    const { result } = renderHook(() => useUploadBomWithPreview(), { wrapper })
+    await act(async () => { await result.current.submit(new FormData()) })
+    await act(async () => { await result.current.confirmReview([]) })
+    expect((mockedApi.upload.mock.calls[0][0] as FormData).has('renames')).toBe(false)
   })
 
   it('a failed pairing does not fail the upload — it says so and the post-save dialog can pair', async () => {
     mockedApi.previewUpload.mockResolvedValue(reviewResult)
-    mockedApi.upload.mockResolvedValue({ id: 102 } as never)
-    mockedApi.saveRenames.mockRejectedValue(new Error('x'))
+    mockedApi.upload.mockResolvedValue({ id: 102, renames_saved: false } as never)
     const { result } = renderHook(() => useUploadBomWithPreview(), { wrapper })
     await act(async () => { await result.current.submit(new FormData()) })
     let res: unknown
