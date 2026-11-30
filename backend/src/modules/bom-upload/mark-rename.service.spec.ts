@@ -17,13 +17,15 @@ function matchesSlotAwareWhere(row: { dispatch_id: number; slot?: string | null 
   })
 }
 
+const NO_SYNC = { syncZone: jest.fn().mockResolvedValue({ moId: null, changed: false }), renameUndone: jest.fn().mockResolvedValue(false) } as any
+
 type Row = { id: number; dispatch_id: number; slot?: string | null; status: string; [k: string]: unknown }
 const A = (id: number, d: number, mark: string, status = 'ACTIVE', slot: string | null = null, over: object = {}): Row =>
   ({ id, dispatch_id: d, slot, status, assembly_mark: mark, length_mm: '10550', weight_kg: '3561.15', assembly_parts: [], ...over })
 const PRT = (id: number, d: number, mark: string, status = 'ACTIVE', slot: string | null = null): Row =>
   ({ id, dispatch_id: d, slot, status, part_mark: mark, profile: 'PL25x400', grade: 'SM520', length_mm: '10550', weight_kg: '828.17' })
 
-function make(o: { asm: Row[]; parts?: Row[]; groups: any; progress?: any[]; paint?: any[]; renames?: any[]; entries?: number }) {
+function make(o: { asm: Row[]; parts?: Row[]; groups: any; progress?: any[]; paint?: any[]; renames?: any[]; entries?: number; sync?: any }) {
   const progress = [...(o.progress ?? [])]
   const paint = [...(o.paint ?? [])]
   const renames = [...(o.renames ?? [])]
@@ -78,7 +80,7 @@ function make(o: { asm: Row[]; parts?: Row[]; groups: any; progress?: any[]; pai
     $transaction: jest.fn((cb: any) => cb(prisma)),
   }
   const diff: any = { findPreviousGroup: jest.fn().mockResolvedValue(o.groups), renameDispatchIds: jest.fn().mockReturnValue([9]) }
-  return { svc: new MarkRenameService(prisma, diff), prisma, progress, paint, renames, events }
+  return { svc: new MarkRenameService(prisma, diff, o.sync ?? NO_SYNC), prisma, progress, paint, renames, events }
 }
 
 const COMBINED = { current: { mainId: 9, accId: 9 }, previous: { mainId: 5, accId: 5 } }
@@ -129,6 +131,53 @@ describe('MarkRenameService.pair', () => {
       carried: { keep: 'old', progress: { created: true, before: null }, paint: { created_ids: [expect.any(Number)], before: [] } } })
     expect(m.events[0]).toMatchObject({ action: 'PAIR', keep: 'old', recorded_by: 'tao',
       changes: expect.arrayContaining([{ field: 'ชื่อ mark', old: 'BUH1B-18', new: '3BUH1B-18' }, { field: 'cut', old: 0, new: 50 }, { field: 'สี primer', old: null, new: 'Zinc ×2' }]) })
+  })
+
+  it('save calls syncZone with the zone scope and user login after commit (pair + undo)', async () => {
+    const sync = { syncZone: jest.fn().mockResolvedValue({ moId: 1, changed: true }) }
+    const m = make({ ...base(), sync })
+    sync.syncZone.mockImplementation(() => {
+      expect(m.prisma.$transaction).toHaveBeenCalledTimes(1) // committed first
+      return Promise.resolve({ moId: 1, changed: true })
+    })
+    await m.svc.pair(9, [{ kind: 'ASSEMBLY', from_mark: 'BUH1B-18', to_mark: '3BUH1B-18' }], 7, 'tao')
+    expect(sync.syncZone).toHaveBeenLastCalledWith({ projectId: 3, zoneId: 6, subZoneId: null }, 'tao')
+    sync.syncZone.mockClear(); sync.syncZone.mockResolvedValue({ moId: 1, changed: true })
+    await m.svc.undo(9, 1, 7, 'somchai')
+    expect(sync.syncZone).toHaveBeenCalledTimes(1)
+    expect(sync.syncZone).toHaveBeenCalledWith({ projectId: 3, zoneId: 6, subZoneId: null }, 'somchai')
+  })
+
+  // live test bug 2 (2026-11-27): the undo leaves a trace on the MO — after its sync
+  it('undo → renameUndone(scope, pair, actor) after the sync; never on pair', async () => {
+    const order: string[] = []
+    const sync = {
+      syncZone: jest.fn(async () => { order.push('sync'); return { moId: 1, changed: false } }),
+      renameUndone: jest.fn(async () => { order.push('undone'); return true }),
+    }
+    const m = make({ ...base(), sync })
+    await m.svc.pair(9, [{ kind: 'ASSEMBLY', from_mark: 'BUH1B-18', to_mark: '3BUH1B-18' }], 7, 'tao')
+    expect(sync.renameUndone).not.toHaveBeenCalled()
+    order.length = 0
+    await m.svc.undo(9, 1, 7, 'somchai')
+    expect(sync.renameUndone).toHaveBeenCalledWith({ projectId: 3, zoneId: 6, subZoneId: null }, { from: 'BUH1B-18', to: '3BUH1B-18' }, 'somchai')
+    expect(order).toEqual(['sync', 'undone'])
+  })
+
+  it('renameUndone throwing does not fail the undo', async () => {
+    const sync = { syncZone: jest.fn().mockResolvedValue({ moId: 1, changed: false }), renameUndone: jest.fn().mockRejectedValue(new Error('boom')) }
+    const m = make({ ...base(), sync })
+    await m.svc.pair(9, [{ kind: 'ASSEMBLY', from_mark: 'BUH1B-18', to_mark: '3BUH1B-18' }], 7, 'tao')
+    await expect(m.svc.undo(9, 1, 7, 'tao')).resolves.toBeDefined()
+    expect(sync.renameUndone).toHaveBeenCalledTimes(1)
+  })
+
+  it('syncZone throwing does not fail pair or undo', async () => {
+    const sync = { syncZone: jest.fn().mockRejectedValue(new Error('boom')) }
+    const m = make({ ...base(), sync })
+    await expect(m.svc.pair(9, [{ kind: 'ASSEMBLY', from_mark: 'BUH1B-18', to_mark: '3BUH1B-18' }], 7, 'tao')).resolves.toBeDefined()
+    await expect(m.svc.undo(9, 1, 7, 'tao')).resolves.toBeDefined()
+    expect(sync.syncZone).toHaveBeenCalledTimes(2)
   })
 
   it('b2: both names have data and no choice → 400 asking which set', async () => {
@@ -342,7 +391,7 @@ describe('MarkRenameService.candidates — end-to-end with real BomDiffService (
       bom_mark_rename: { findMany: jest.fn().mockResolvedValue([]) },
     }
     const diff = new BomDiffService(prisma)
-    return { svc: new MarkRenameService(prisma, diff), prisma }
+    return { svc: new MarkRenameService(prisma, diff, NO_SYNC), prisma }
   }
 
   it('first real BOM upload in a zone that only has PRE_SHOP dispatches → no candidates, latest=true, nothing disappeared', async () => {

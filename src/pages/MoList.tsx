@@ -111,6 +111,11 @@ export function MoList() {
                 <span><strong style={{ color: '#333' }}>{mo.operation_count}</strong> ops</span>
                 <span>Plan: <strong style={{ color: '#333' }}>{fmtDate(mo.plan_start)} – {fmtDate(mo.plan_finish)}</strong> <DaysRemainingBadge planFinish={mo.plan_finish} /></span>
               </div>
+              {(mo.bom_update_badge ?? 0) > 0 && (
+                <span title="BOM changed — open the MO and press BOM update" style={{ fontSize: 11, fontWeight: 700, borderRadius: 999, padding: '2px 9px', background: 'var(--color-molten-50)', color: 'var(--color-molten-600)', border: '1px solid var(--color-molten-100)', whiteSpace: 'nowrap' }}>
+                  BOM update {mo.bom_update_badge}
+                </span>
+              )}
               <MoStatusPill status={mo.status} />
               <ChevronRight size={16} style={{ color: '#C2C2C2', flexShrink: 0 }} />
             </div>

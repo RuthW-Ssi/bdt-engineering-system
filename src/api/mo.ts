@@ -105,6 +105,7 @@ export interface MoListItem {
   zone?: { id: number; code: string; label: string } | null
   operation_count: number
   create_date: string
+  bom_update_badge?: number // open WO decisions + unacknowledged BOM updates (2026-11-26)
 }
 
 interface RoutingOpActivity {
@@ -154,7 +155,8 @@ export interface MoAssemblyRow {
   allocation_breakdown: { mo_code: string; qty: number }[]
   // Per operation in routing order: this mark in each live WO (2026-10-14)
   progress: MarkOpProgress[]
-  preshop: boolean // from a pre-shop upload — parts editable on the MO
+  preshop: boolean // pre-shop data (MO page or BOM page)
+  parts_editable: boolean // MO-page pre-shop (revision 0) only — BOM-page data is edited at the BOM
   source_label: string // 'Pre-shop' | 'BOM rev N' (2026-10-09)
   parts: { part_mark: string; profile: string | null; grade: string | null; length_mm: number | null; qty_per_set: number; weight_kg: number | null }[]
 }
@@ -258,7 +260,7 @@ export interface CreateMoPayload {
   sub_zone_id?: number | null
   plan_start?: string
   plan_finish?: string
-  assembly_lines: { bom_assembly_id: number; qty: number }[]
+  assembly_lines?: { bom_assembly_id: number; qty: number }[]
   preshop_assemblies?: PreshopAssembly[]
   confirm?: boolean
 }
@@ -553,6 +555,11 @@ export async function getZoneHasBom(zoneId: number): Promise<boolean> {
   return (await apiClient.get('/mo/zone-bom', { params: { zone_id: zoneId } })).data.has_bom
 }
 
+/** GET /mo/zone-bom-summary — the zone's current BOM: assembly count + type (null = no BOM yet). */
+export async function getZoneBomSummary(projectId: number, zoneId: number): Promise<{ assemblies: number; shop_type: MoShopType | null }> {
+  return (await apiClient.get('/mo/zone-bom-summary', { params: { project_id: projectId, zone_id: zoneId } })).data
+}
+
 /** GET /mo/zone-check — the live MO already holding this zone (1 zone = 1 MO), or null. */
 export async function getZoneMo(zoneId: number): Promise<{ id: number; mo_code: string } | null> {
   return (await apiClient.get('/mo/zone-check', { params: { zone_id: zoneId } })).data || null
@@ -742,6 +749,7 @@ export interface BomCompare {
   bom_only: (BomValues & { assembly_id: number; assembly_mark: string })[]
   pool: (BomValues & { assembly_id: number; assembly_mark: string })[] // every BOM mark the MO doesn't have (renamed marks are among these)
   pending: number
+  rev0_lines?: number // live lines on MO-page pre-shop rows (rev 0) — only those MOs still use "เทียบกับ BOM" (2026-11-26)
 }
 /** One part of an MO mark and its counterpart in the BOM (2026-10-09): same name, renamed (confirmed pair), same spec, or none. */
 export interface PartPair { from: string; to: string | null; how: 'name' | 'rename' | 'spec' | 'none' }
@@ -750,6 +758,36 @@ export interface QcShortfall { assembly_mark: string; operation: string; passed:
 export async function getQcCheck(id: number): Promise<QcShortfall[]> {
   return (await apiClient.get(`/mo/${id}/qc-check`)).data
 }
+// ── BOM update (MO follows the BOM, 2026-11-26) ─────────────────────────────
+// Shapes of backend mo-bom-updates.ts. target_assembly_id null = removed from the BOM.
+export interface BomFieldChange { field: string; from: string; to: string }
+export interface BomPartChange {
+  action: 'add' | 'remove' | 'change'
+  part_mark: string
+  changes: BomFieldChange[]
+  part?: { part_mark: string; profile: string; grade: string; length_mm: number; qty: number; unit_weight_kg: number }
+}
+export interface BomDecision {
+  work_order_id: number; wo_code: string; wo_status: string; work_order_mark_id: number
+  bom_assembly_id: number; target_assembly_id: number | null
+  old_mark: string; new_mark: string | null; fields: BomFieldChange[]; parts: BomPartChange[]
+  qty_planned: number; qty_done: number; new_qty: number | null; is_last_mark: boolean
+  // the accept's pool: Σ qty of open WOs of this MO + operation on the old or target row; on_target = WOs already on the target row
+  op_total_planned: number
+  on_target: { work_order_id: number; wo_code: string; qty_planned: number; qty_done: number }[]
+}
+export interface BomUpdateInfo { id: number; at: string; by: string; text: string } // id: the History row
+export interface BomUpdates { decisions: BomDecision[]; done_wo_info: BomDecision[]; info: BomUpdateInfo[]; badge: number }
+
+export const bomUpdatesKey = (moId: number) => ['mo', moId, 'bom-updates'] as const
+export async function getBomUpdates(id: number): Promise<BomUpdates> {
+  return (await apiClient.get(`/mo/${id}/bom-updates`)).data
+}
+// seenHistoryId: the newest information History row the user saw — anything later stays unseen
+export async function ackBomUpdates(id: number, seenHistoryId?: number): Promise<BomUpdates> {
+  return (await apiClient.post(`/mo/${id}/bom-updates/ack`, seenHistoryId != null ? { seen_history_id: seenHistoryId } : {})).data
+}
+
 export async function getBomCompare(id: number): Promise<BomCompare> {
   return (await apiClient.get(`/mo/${id}/bom-compare`)).data
 }

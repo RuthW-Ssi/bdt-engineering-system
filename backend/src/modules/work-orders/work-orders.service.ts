@@ -7,6 +7,7 @@ import { WorkOrderAutoCreateService } from './wo-auto-create.service'
 import { MarkAliasService, formerMarksOf, type FormerMarksAssembly } from '../mark-rename/mark-alias.service'
 import { followRenames, partRenameChain } from '../mark-rename/mark-alias'
 import { planPartRepoint } from '../mark-rename/part-repoint'
+import { BomLineageService } from '../mark-rename/bom-lineage.service'
 import { isUnchanged, markDiff, partLine, snapshot } from '../bom-upload/mark-rev'
 import { AcceptVersionDto } from './dto/accept-version.dto'
 import { CancelWoDto, WoActualsDto, WoDoneDto } from './dto/wo-transition.dto'
@@ -167,6 +168,8 @@ export class WorkOrdersService {
     private readonly mail: MailMessageService,
     // mark/part renamed in the BOM (2026-10-21) — leaf module, no cycle
     private readonly alias: MarkAliasService = new MarkAliasService(prisma),
+    // MO follows the BOM (2026-11-26): the row that replaced a superseded row — leaf, no cycle
+    private readonly lineage: BomLineageService = new BomLineageService(),
   ) {}
 
   // ── List (filter status | mo_id | work_center_id | mark_prefix_code · search wo_code) ──
@@ -641,7 +644,7 @@ export class WorkOrdersService {
   async done(id: number, dto: WoDoneDto, userName: string) {
     const wo = await this.prisma.work_order.findUnique({
       where: { id },
-      include: { marks: { where: { removed_at: null } } },
+      include: { marks: { where: { removed_at: null }, include: { bom_assembly: { select: { assembly_mark: true } } } } },
     })
     if (!wo) throw new NotFoundException(`WO ${id} not found`)
 
@@ -664,7 +667,9 @@ export class WorkOrdersService {
         planned: Number(m.qty_planned),
         v: Object.fromEntries(EDITABLE_PROGRESS_FIELDS.map((f) => [f, toNum(m[f]) ?? 0])) as Record<EditableProgressField, number>,
       }))
-      const ids = (rows: typeof saved) => rows.map((r) => r.m.bom_assembly_id).join(', ')
+      // messages name the mark (users don't know row ids); fall back to the id if not loaded
+      const markName = (m: { bom_assembly_id: number; bom_assembly?: { assembly_mark: string } | null }) => m.bom_assembly?.assembly_mark ?? String(m.bom_assembly_id)
+      const ids = (rows: typeof saved) => rows.map((r) => markName(r.m)).join(', ')
       const overField = saved.filter(({ v, planned }) => EDITABLE_PROGRESS_FIELDS.some((f) => v[f] > planned))
       if (overField.length > 0) {
         throw new BadRequestException(`Values cannot exceed Quantity for mark(s): ${ids(overField)}`)
@@ -679,12 +684,12 @@ export class WorkOrdersService {
       }
       const notPassed = wo.marks.filter((m) => toNum(m.qty_qc_passed) !== Number(m.qty_planned))
       if (notPassed.length > 0) {
-        throw new BadRequestException(`Every mark needs QC Passed = Quantity before completing: ${notPassed.map((m) => m.bom_assembly_id).join(', ')}`)
+        throw new BadRequestException(`Every mark needs QC Passed = Quantity before completing: ${notPassed.map(markName).join(', ')}`)
       }
       // Finish date per mark (2026-10-14, QA F-2) — required once QC is full.
       const noFinish = wo.marks.filter((m) => m.actual_finish == null)
       if (noFinish.length > 0) {
-        throw new BadRequestException(`Every mark needs a Finish Date before completing: ${noFinish.map((m) => m.bom_assembly_id).join(', ')}`)
+        throw new BadRequestException(`Every mark needs a Finish Date before completing: ${noFinish.map(markName).join(', ')}`)
       }
       const actuals = this.resolveActuals(dto, wo.plan_finish)
       await this.prisma.$transaction(async (tx) => {
@@ -1097,7 +1102,8 @@ export class WorkOrdersService {
       await this.woAutoCreate.recomputeConsume(tx, id, userName)
       await this.woAutoCreate.recomputeParts(tx, wo.mo_id, id, userName)
 
-      const { siblings } = await this.loadRemoveMarkCascadeCandidates(tx, wo.mo_id, target.bom_assembly_id, id)
+      // cascade: false → this WO only (BOM update on the MO page, decision 9 — QA 2026-11-27)
+      const { siblings } = dto.cascade === false ? { siblings: [] as { woId: number; markId: number }[] } : await this.loadRemoveMarkCascadeCandidates(tx, wo.mo_id, target.bom_assembly_id, id)
       for (const sib of siblings) {
         await tx.work_order_mark.update({
           where: { id: sib.markId },
@@ -1528,10 +1534,17 @@ export class WorkOrdersService {
    * to a hold-resolution flow). `note` is always optional now, for the same
    * reason. If `apply_to_other_wos`, re-points every OTHER WO's matching mark
    * (same original bom_assembly_id) in the same MO too.
+   * MO follows the BOM (2026-11-26, decision 14): each WO keeps its own
+   * qty_planned unless `qty_by_wo` sets it, and the MO+operation total must stay
+   * ≤ the new BOM qty. `target_assembly_id` names the successor row directly.
    */
   async acceptNewVersion(id: number, userName: string, dto: AcceptVersionDto) {
-    const wo = await this.prisma.work_order.findUnique({ where: { id }, select: { id: true, mo_id: true } })
+    const wo = await this.prisma.work_order.findUnique({ where: { id }, select: { id: true, mo_id: true, source_routing_op_id: true, status: true } })
     if (!wo) throw new NotFoundException(`WO ${id} not found`)
+    // a finished or cancelled WO is a closed record (decision 15) — same guard as removeMark
+    if (wo.status === 'DONE' || wo.status === 'CANCELLED') {
+      throw new ConflictException(`Cannot accept a BOM change on a work order in status ${wo.status}`)
+    }
 
     const mark = await this.prisma.work_order_mark.findFirst({
       where: { work_order_id: id, bom_assembly_id: dto.bom_assembly_id, removed_at: null },
@@ -1539,31 +1552,42 @@ export class WorkOrdersService {
     })
     if (!mark) throw new NotFoundException(`Active mark ${dto.bom_assembly_id} not found on WO ${id}`)
 
-    const status = await this.markVersionStatus(mark)
-    // REMOVED is checked first (Task 6, preserved): compareAssemblyToLatest()'s
-    // mark-scoped ACTIVE lookup has no "latest dispatch for the group" left to
-    // report for a genuinely-removed mark, so latest_dispatch_id falls back to
-    // the mark's own snapshot dispatch id — which would otherwise equal
-    // snapshot_dispatch_id and trip the "already on latest version" guard below,
-    // masking the more specific REMOVED error.
-    if (status.delta_types.includes('REMOVED')) {
-      throw new ConflictException({
-        message: 'Assembly was REMOVED in the new version — remove the mark instead of accepting',
-        delta_types: status.delta_types,
-      })
+    const target = dto.target_assembly_id != null
+      ? await this.acceptTarget(mark, dto.target_assembly_id)
+      : await this.acceptLatest(mark)
+    const { latestAsm, latestDispatchId, deltaTypes, renamedTo } = target
+
+    const originalBomAssemblyId = dto.bom_assembly_id
+    // a DONE WO is information only (decision 15, ruling 15) — never moved by an accept
+    const others = dto.apply_to_other_wos
+      ? await this.prisma.work_order_mark.findMany({ where: { bom_assembly_id: originalBomAssemblyId, removed_at: null, work_order_id: { not: id }, work_order: { mo_id: wo.mo_id, status: { notIn: ['DONE', 'CANCELLED'] } } } })
+      : []
+    // Decision 14 (MO follows the BOM, 2026-11-26): every WO keeps its own qty
+    // unless qty_by_wo gives a new one — the BOM qty is never copied onto a WO.
+    const qtyByWo = new Map((dto.qty_by_wo ?? []).map(e => [e.work_order_id, Number(e.qty)]))
+    // a WO that no longer makes this mark is Remove from WO, never a 0-qty mark (QA dry run 2026-11-27)
+    if ([...qtyByWo.values()].some(q => !(q > 0))) throw new BadRequestException('จำนวนต้องมากกว่า 0 — ถ้าไม่ทำ mark นี้ใน WO นั้นแล้ว ให้กด Remove from WO')
+    const inAccept = new Set([id, ...others.map(o => o.work_order_id)])
+    // Ruling 21: a WO of the same MO + operation whose mark is already on the
+    // target row shares the new BOM qty — qty_by_wo may set it too
+    const onTarget = [...qtyByWo.keys()].some(w => !inAccept.has(w)) ? await this.targetRowMarks(wo.mo_id, latestAsm.id, inAccept) : []
+    const adjusted = onTarget.filter(m => qtyByWo.has(m.work_order_id))
+    const stray = [...qtyByWo.keys()].filter(w => !inAccept.has(w) && !onTarget.some(m => m.work_order_id === w))
+    if (stray.length) throw new BadRequestException(`qty_by_wo: WO ${stray.join(', ')} is not part of this accept`)
+    const qtyFor = (woId: number, current: Prisma.Decimal | number) => qtyByWo.get(woId) ?? Number(current)
+    // T6: only this WO has the QC breakdown path — a sibling can't drop below what it already did
+    for (const m of [...others, ...adjusted]) {
+      const done = m.qty_done == null ? 0 : Number(m.qty_done)
+      if (qtyByWo.has(m.work_order_id) && qtyByWo.get(m.work_order_id)! < done) throw new BadRequestException(`จำนวนต่ำกว่าที่ทำแล้ว (${done}) — แก้จาก WO นั้นก่อน`)
     }
-    if (!status.is_outdated || status.latest_dispatch_id === status.snapshot_dispatch_id) {
-      throw new ConflictException('This mark is already on the latest BOM version')
-    }
-    const latestAsm = status.latest_assembly_id == null ? null : await this.prisma.bom_assembly.findFirst({ where: { id: status.latest_assembly_id } })
-    if (!latestAsm) throw new ConflictException('Matching assembly not found in latest version')
-    const renamedTo = (status.delta_details as { renamed?: { from: string; to: string; rename_ids: number[] } } | null)?.renamed ?? null
+    const newQtyPlanned = qtyFor(id, mark.qty_planned)
+    const newBomQty = latestAsm.qty == null ? null : Number(latestAsm.qty)
 
     // 2026-09-23: qty_reusable → QC breakdown, same "provided" distinction as
     // removeMark() (a deliberate all-zero breakdown is valid, not missing).
+    // The newly-adopted qty is this WO's own qty after the accept (decision 14).
     const provided = dto.qty_qc_passed != null || dto.qty_rework != null || dto.qty_renew != null
-    const newQty = latestAsm.qty == null ? null : Number(latestAsm.qty)
-    if (mark.qty_done != null && newQty != null && Number(mark.qty_done) > newQty) {
+    if (mark.qty_done != null && Number(mark.qty_done) > newQtyPlanned) {
       if (!provided) {
         throw new BadRequestException(
           'QC breakdown (qty_qc_passed/qty_rework/qty_renew) is required when qty_done already exceeds the newly-adopted qty',
@@ -1578,8 +1602,6 @@ export class WorkOrdersService {
       throw new BadRequestException('QC breakdown cannot exceed qty_done')
     }
 
-    const newQtyPlanned = latestAsm.qty ?? mark.qty_planned
-    const originalBomAssemblyId = dto.bom_assembly_id
     // A provided breakdown replaces all three QC fields (blank = 0); none
     // provided leaves them untouched. Audited (2026-10-05) on the
     // ACCEPT_VERSION event itself.
@@ -1608,9 +1630,6 @@ export class WorkOrdersService {
     const oldParts = await partsOf(mark.bom_assembly_id)
     const newParts = await partsOf(latestAsm.id)
     const newPartMarks = new Set(newParts.map(p => p.part_mark))
-    const others = dto.apply_to_other_wos
-      ? await this.prisma.work_order_mark.findMany({ where: { bom_assembly_id: originalBomAssemblyId, removed_at: null, work_order_id: { not: id }, work_order: { mo_id: wo.mo_id } } })
-      : []
     const woParts = await this.prisma.work_order_part.findMany({
       where: { work_order_id: { in: [id, ...others.map(o => o.work_order_id)] }, bom_assembly_part_id: { in: [...oldParts, ...newParts].map(p => p.id) } },
       select: { id: true, work_order_id: true, bom_assembly_part_id: true, updated_by: true, work_order: { select: { wo_code: true } } },
@@ -1656,11 +1675,14 @@ export class WorkOrdersService {
     }
 
     await this.prisma.$transaction(async (tx) => {
+      // Read + checked inside the tx, rows locked (fix round 1): a concurrent
+      // accept / WO create can't slip a qty past the total.
+      if (newBomQty != null) await this.assertWithinBomQty(tx, wo, mark.id, originalBomAssemblyId, latestAsm.id, newQtyPlanned, [...others, ...adjusted], qtyFor, newBomQty)
       await tx.work_order_mark.update({
         where: { id: mark.id },
         data: {
           bom_assembly_id: latestAsm.id,
-          bom_dispatch_id_snapshot: status.latest_dispatch_id,
+          bom_dispatch_id_snapshot: latestDispatchId,
           qty_planned: newQtyPlanned,
           qty_qc_passed: qc?.qty_qc_passed,
           qty_rework: qc?.qty_rework,
@@ -1673,7 +1695,7 @@ export class WorkOrdersService {
           work_order_id: id,
           work_order_mark_id: mark.id,
           event_type: 'ACCEPT_VERSION',
-          notes: `Accepted BOM version → dispatch ${status.latest_dispatch_id}${status.delta_types.length ? ` (${status.delta_types.join(', ')})` : ''}${dto.note ? ` — ${dto.note}` : ''}${renamedTo ? ` — ชื่อ mark ${renamedTo.from} → ${renamedTo.to}` : ''}${partNoteFor(id)}`,
+          notes: `Accepted BOM version → dispatch ${latestDispatchId}${deltaTypes.length ? ` (${deltaTypes.join(', ')})` : ''}${dto.note ? ` — ${dto.note}` : ''}${renamedTo ? ` — ชื่อ mark ${renamedTo.from} → ${renamedTo.to}` : ''}${partNoteFor(id)}`,
           changes: changes.length ? (changes as unknown as Prisma.InputJsonValue) : undefined,
           recorded_by: userName,
         },
@@ -1693,14 +1715,15 @@ export class WorkOrdersService {
         // `others` was already loaded above (needed to scope the part-repoint
         // query) — their part rows were already moved by the same `plan`.
         for (const other of others) {
-          const otherChanges: (ProgressChange | BomRevChange)[] = diffProgress(other, { qty_planned: newQtyPlanned })
+          const otherQty = qtyFor(other.work_order_id, other.qty_planned)
+          const otherChanges: (ProgressChange | BomRevChange)[] = diffProgress(other, { qty_planned: otherQty })
           if (revChange) otherChanges.push(revChange) // same original row → same rev move
           await tx.work_order_mark.update({
             where: { id: other.id },
             data: {
               bom_assembly_id: latestAsm.id,
-              bom_dispatch_id_snapshot: status.latest_dispatch_id,
-              qty_planned: newQtyPlanned,
+              bom_dispatch_id_snapshot: latestDispatchId,
+              qty_planned: otherQty,
             },
           })
           await tx.work_order_event.create({
@@ -1708,7 +1731,7 @@ export class WorkOrdersService {
               work_order_id: other.work_order_id,
               work_order_mark_id: other.id,
               event_type: 'ACCEPT_VERSION',
-              notes: `Accepted BOM version → dispatch ${status.latest_dispatch_id}${status.delta_types.length ? ` (${status.delta_types.join(', ')})` : ''} (applied from WO ${id})${renamedTo ? ` — ชื่อ mark ${renamedTo.from} → ${renamedTo.to}` : ''}${partNoteFor(other.work_order_id)}`,
+              notes: `Accepted BOM version → dispatch ${latestDispatchId}${deltaTypes.length ? ` (${deltaTypes.join(', ')})` : ''} (applied from WO ${id})${renamedTo ? ` — ชื่อ mark ${renamedTo.from} → ${renamedTo.to}` : ''}${partNoteFor(other.work_order_id)}`,
               changes: otherChanges.length ? (otherChanges as unknown as Prisma.InputJsonValue) : undefined,
               recorded_by: userName,
             },
@@ -1718,8 +1741,115 @@ export class WorkOrdersService {
           await this.woAutoCreate.recomputeParts(tx, wo.mo_id, other.work_order_id, userName)
         }
       }
+
+      // WOs already on the target row whose qty this accept sets (ruling 21)
+      for (const m of adjusted) {
+        const q = qtyFor(m.work_order_id, m.qty_planned)
+        if (q === Number(m.qty_planned)) continue
+        await tx.work_order_mark.update({ where: { id: m.id }, data: { qty_planned: q } })
+        await tx.work_order_event.create({
+          data: {
+            work_order_id: m.work_order_id, work_order_mark_id: m.id, event_type: 'EDIT', recorded_by: userName,
+            notes: `จำนวนตาม BOM update (accept จาก WO ${id})`,
+            changes: diffProgress(m, { qty_planned: q }) as unknown as Prisma.InputJsonValue,
+          },
+        })
+        await this.woAutoCreate.recomputeDuration(tx, m.work_order_id)
+        await this.woAutoCreate.recomputeConsume(tx, m.work_order_id, userName)
+        await this.woAutoCreate.recomputeParts(tx, wo.mo_id, m.work_order_id, userName)
+      }
     })
     return this.findOne(id)
+  }
+
+  /** Non-removed marks on the target row of open WOs (not DONE / CANCELLED) of
+   *  the same MO, on an operation of a WO in the accept, outside the accept. */
+  private async targetRowMarks(moId: number, targetId: number, inAccept: Set<number>) {
+    const ops = (await this.prisma.work_order.findMany({ where: { id: { in: [...inAccept] } }, select: { source_routing_op_id: true } })).map(w => w.source_routing_op_id)
+    return this.prisma.work_order_mark.findMany({
+      where: { bom_assembly_id: targetId, removed_at: null, work_order_id: { notIn: [...inAccept] },
+        work_order: { mo_id: moId, status: { notIn: ['DONE', 'CANCELLED'] }, source_routing_op_id: { in: ops.filter((o): o is number => o != null) } } },
+    })
+  }
+
+  /** The version an accept moves to when the caller names none: the mark's
+   *  latest per markVersionStatus (409 when REMOVED or already latest). */
+  private async acceptLatest(mark: Parameters<WorkOrdersService['markVersionStatus']>[0]) {
+    const status = await this.markVersionStatus(mark)
+    // REMOVED is checked first (Task 6, preserved): compareAssemblyToLatest()'s
+    // mark-scoped ACTIVE lookup has no "latest dispatch for the group" left to
+    // report for a genuinely-removed mark, so latest_dispatch_id falls back to
+    // the mark's own snapshot dispatch id — which would otherwise equal
+    // snapshot_dispatch_id and trip the "already on latest version" guard below,
+    // masking the more specific REMOVED error.
+    if (status.delta_types.includes('REMOVED')) {
+      throw new ConflictException({
+        message: 'Assembly was REMOVED in the new version — remove the mark instead of accepting',
+        delta_types: status.delta_types,
+      })
+    }
+    if (!status.is_outdated || status.latest_dispatch_id === status.snapshot_dispatch_id) {
+      throw new ConflictException('This mark is already on the latest BOM version')
+    }
+    const latestAsm = status.latest_assembly_id == null ? null : await this.prisma.bom_assembly.findFirst({ where: { id: status.latest_assembly_id } })
+    if (!latestAsm) throw new ConflictException('Matching assembly not found in latest version')
+    const renamedTo = (status.delta_details as { renamed?: { from: string; to: string; rename_ids: number[] } } | null)?.renamed ?? null
+    return { latestAsm, latestDispatchId: status.latest_dispatch_id, deltaTypes: status.delta_types, renamedTo }
+  }
+
+  /** MO follows the BOM (2026-11-26): the caller (MO page BOM update) names the
+   *  successor row it showed. It must still be the row's successor — the BOM may
+   *  have moved on since the page loaded. No "outdated" gate: the MO page offers
+   *  every superseded row, whatever its rev significance. */
+  private async acceptTarget(mark: { bom_assembly_id: number; bom_assembly: BomAssemblyLike }, targetId: number) {
+    const stale = () => new ConflictException('BOM เปลี่ยนอีกแล้ว — เปิด BOM update ใหม่')
+    const succ = await this.lineage.successorOf(this.prisma, mark.bom_assembly_id)
+    if (succ.kind !== 'replaced' || succ.row.id !== targetId) throw stale()
+    const latestAsm = await this.prisma.bom_assembly.findFirst({ where: { id: targetId } })
+    if (!latestAsm) throw stale()
+    const cmp = this.classifyAssemblyDelta(mark.bom_assembly, latestAsm)
+    const renamedTo = succ.renamedFrom ? { from: succ.renamedFrom, to: succ.row.assembly_mark, rename_ids: succ.renameIds } : null
+    return { latestAsm, latestDispatchId: latestAsm.dispatch_id, deltaTypes: renamedTo ? ['RENAMED', ...cmp.delta_types] : cmp.delta_types, renamedTo }
+  }
+
+  /** Decision 14: per operation, Σ qty_planned of this mark across the MO's WOs
+   *  (non-removed marks on non-CANCELLED WOs, on the original or the new row), as
+   *  it will be after the accept, must not exceed the new BOM qty. Checked for
+   *  this WO's operation and every operation a moved sibling is on (fix round 1).
+   *  The MO row is locked like WO create (wo-auto-create.service.ts), then the
+   *  counted mark rows, so the total can't change under the check. */
+  private async assertWithinBomQty(
+    tx: Prisma.TransactionClient,
+    wo: { mo_id: number; source_routing_op_id: number | null },
+    markId: number,
+    originalId: number,
+    newId: number,
+    newQty: number,
+    moved: { id: number }[],
+    qtyFor: (woId: number, current: Prisma.Decimal | number) => number,
+    bomQty: number,
+  ) {
+    await tx.$queryRaw`SELECT id FROM manufacturing_order WHERE id = ${wo.mo_id} FOR UPDATE`
+    await tx.$queryRaw`SELECT wm.id FROM work_order_mark wm JOIN work_order w ON w.id = wm.work_order_id
+      WHERE w.mo_id = ${wo.mo_id} AND wm.bom_assembly_id IN (${originalId}, ${newId}) AND wm.removed_at IS NULL AND w.status NOT IN ('CANCELLED', 'DONE')
+      FOR UPDATE OF wm`
+    const pool = await tx.work_order_mark.findMany({
+      // DONE WOs are not counted (ruling 15): they are never moved by an accept
+      where: { removed_at: null, bom_assembly_id: { in: [originalId, newId] }, work_order: { mo_id: wo.mo_id, status: { notIn: ['DONE', 'CANCELLED'] } } },
+      select: { id: true, work_order_id: true, qty_planned: true, work_order: { select: { source_routing_op_id: true } } },
+    })
+    const movedIds = new Set(moved.map(m => m.id))
+    const checked = new Set<number | null>([wo.source_routing_op_id])
+    const totals = new Map<number | null, number>([[wo.source_routing_op_id, newQty]])
+    for (const m of pool) {
+      if (m.id === markId) continue
+      const op = m.work_order.source_routing_op_id
+      if (movedIds.has(m.id)) checked.add(op)
+      totals.set(op, (totals.get(op) ?? 0) + (movedIds.has(m.id) ? qtyFor(m.work_order_id, m.qty_planned) : Number(m.qty_planned)))
+    }
+    for (const op of checked) {
+      if ((totals.get(op) ?? 0) > bomQty + 1e-9) throw new BadRequestException(`จำนวนรวมเกิน BOM ใหม่ (${bomQty}) — ระบุจำนวนแต่ละ WO`)
+    }
   }
 
   /**
@@ -1768,8 +1898,21 @@ export class WorkOrdersService {
   ) {
     // A pre-shop mark is compared with the real BOM on its MO, where the user
     // decides every value (2026-10-08) — never a WO-level "newer version".
-    const own = await this.prisma.bom_dispatch.findUnique({ where: { id: assembly.dispatch_id }, select: { source: true } })
-    if (own?.source === 'PRE_SHOP') return this.classifyAssemblyDelta(assembly, assembly)
+    // Only the MO page's pre-shop (revision 0) is that; a BOM-page pre-shop
+    // (revision ≥ 1, MO follows the BOM 2026-11-26) is a BOM version — its latest
+    // is the row that replaced it (BomLineageService.successorOf).
+    const own = await this.prisma.bom_dispatch.findUnique({ where: { id: assembly.dispatch_id }, select: { source: true, revision: true } })
+    if (own?.source === 'PRE_SHOP') {
+      if (!own.revision) return this.classifyAssemblyDelta(assembly, assembly)
+      const succ = await this.lineage.successorOf(this.prisma, assembly.id)
+      if (succ.kind === 'current' || succ.kind === 'mo_owned') return this.classifyAssemblyDelta(assembly, assembly)
+      const row = succ.kind === 'replaced' ? await this.prisma.bom_assembly.findFirst({ where: { id: succ.row.id } }) : null
+      if (succ.kind !== 'replaced' || !row) return this.classifyAssemblyDelta(assembly, null)
+      const cmp = this.classifyAssemblyDelta(assembly, row)
+      if (!succ.renamedFrom) return cmp
+      return { ...cmp, is_outdated: true, delta_types: ['RENAMED', ...cmp.delta_types],
+        delta_details: { ...(cmp.delta_details ?? {}), renamed: { from: succ.renamedFrom, to: succ.row.assembly_mark, rename_ids: succ.renameIds } } }
+    }
 
     // Name reuse (fix round 1, 2026-10-21 — controller ruling: the spec's name-reuse
     // rule beats an own-name-first lookup): resolve a forward rename pair from THIS
@@ -1969,13 +2112,24 @@ export class WorkOrdersService {
       activeByKey.set(keyOf(a.assembly_mark, a.dispatch.project_id, a.dispatch.zone_id, a.dispatch.sub_zone_id), a)
     }
 
+    // Ruling 12 (MO follows the BOM): only MO-page pre-shop (revision 0) is
+    // "decided on the MO"; a BOM-page pre-shop row (revision ≥ 1) resolves its
+    // latest through successorOf, same as compareAssemblyToLatest (renames too).
+    // One lookup per such row, cached — these rows are few.
+    const bomPreshop = new Map<number, ReturnType<WorkOrdersService['compareAssemblyToLatest']>>()
     const outdated = new Set<number>()
     for (const r of rows) {
       for (const m of r.marks) {
         const d = m.bom_assembly.dispatch
         const key = keyOf(m.bom_assembly.assembly_mark, d.project_id, d.zone_id, d.sub_zone_id)
-        const latest = d.source === 'PRE_SHOP' ? m.bom_assembly : activeByKey.get(key) ?? null // pre-shop: decided on the MO
-        const cmp = this.classifyAssemblyDelta(m.bom_assembly, latest)
+        let cmp
+        if (d.source === 'PRE_SHOP' && d.revision >= 1) {
+          if (!bomPreshop.has(m.bom_assembly.id)) bomPreshop.set(m.bom_assembly.id, this.compareAssemblyToLatest(m.bom_assembly, d))
+          cmp = await bomPreshop.get(m.bom_assembly.id)!
+        } else {
+          const latest = d.source === 'PRE_SHOP' ? m.bom_assembly : activeByKey.get(key) ?? null // MO pre-shop: decided on the MO
+          cmp = this.classifyAssemblyDelta(m.bom_assembly, latest)
+        }
         if (cmp.is_outdated && this.isSignificantDelta(cmp)) {
           outdated.add(r.id)
           break

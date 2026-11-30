@@ -11,6 +11,8 @@ import { BomDiffService, groupToIds, slotAwareWhere } from './bom-diff.service'
 import { uploadNumbersOf } from './upload-number'
 import { parseDispatchNoteRevs } from '../manufacturing-orders/mo-part/dispatch-note-parser'
 import { assertZoneMode } from './zone-mode'
+import { MoBomSyncService } from '../manufacturing-orders/mo-bom-sync.service'
+import { afterBomChange } from './after-bom-change'
 import { decideParts, decideRevs, partConflicts, type PartConflict, finalizeRevs, partLine, reviewRows, snapshot, snapshotsFromUpload, type DnRev, type PartReviewRow, type PrevMark, type PrevPart, type RevDecision, type RevEdit, type RevRow } from './mark-rev'
 import { SEPARATE_DOC_TYPES, dnSlotOf, isDispatchNote } from './filename-classifier'
 import type { BomDocType } from './filename-classifier'
@@ -155,6 +157,7 @@ export class BomUploadService {
     private readonly parser: XlsxParserService,
     private readonly matching: BomMatchingService,
     private readonly diffService: BomDiffService,
+    private readonly moSync: MoBomSyncService,
   ) {}
 
   // ─── Upload ──────────────────────────────────────────────────
@@ -167,7 +170,7 @@ export class BomUploadService {
     subZoneId: number | null,
     uid: number,
     uploadMode: 'combined' | 'separate' = 'combined',
-    opts: { revs?: RevEdit[]; baseDispatchId?: number | null } = {},
+    opts: { revs?: RevEdit[]; baseDispatchId?: number | null; userName?: string } = {},
   ) {
     // 1–2. Validate + parse everything (fail fast before any I/O) — same path as preview
     const prep = this.prepare(files, ncFiles, uploadMode)
@@ -454,6 +457,10 @@ export class BomUploadService {
       // now (factory admin/manager action via POST /wo/:id/hold) — a BOM upload
       // never touches work_order state any more. See WorkOrdersService for the
       // per-mark warning/accept/remove-mark flow that replaces the old auto-hold.
+
+      // The zone's MO follows the BOM: sync after the commit, in its own transaction;
+      // a sync failure is logged and never fails the upload.
+      await afterBomChange(this.moSync, { projectId, zoneId, subZoneId }, opts.userName ?? `uid:${uid}`, this.logger)
       return this.findOne(dispatchId)
     } catch (err) {
       // Rollback: delete saved files
