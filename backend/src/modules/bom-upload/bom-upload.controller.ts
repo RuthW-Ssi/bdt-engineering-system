@@ -14,7 +14,7 @@ import { BomDiffBimMatchService } from './bom-diff-bim-match.service'
 import { PaintConfigService, SavePaintConfigDto } from './paint-config.service'
 import { MarkRenameService } from './mark-rename.service'
 import { MarkRevHistoryService } from './mark-rev-history.service'
-import { parseBaseField, parseRevsField, UPLOAD_FILE_FIELDS } from './upload-body'
+import { parseBaseField, parseRevsField, parseRenamesField, UPLOAD_FILE_FIELDS } from './upload-body'
 import { classifyFilename } from './filename-classifier'
 import type { BomDocType } from './filename-classifier'
 import { QueryDispatchDto, QueryDiffBimModelsDto, QueryLatestRevisionDto } from './dto/dispatch.dto'
@@ -113,6 +113,7 @@ export class BomUploadController {
         upload_mode: { type: 'string', enum: ['combined', 'separate'] },
         revs: { type: 'string', description: 'JSON [{mark, rev}] from the review table' },
         base_dispatch_id: { type: 'string' },
+        renames: { type: 'string', description: 'JSON [{kind, from_mark, to_mark, keep?}] — rename pairs from the review page, paired before the MO sync; response gets renames_saved' },
         bom_files: { type: 'array', maxItems: 8, items: { type: 'string', format: 'binary' } },
         nc_files: { type: 'array', items: { type: 'string', format: 'binary' } },
         doc_types: { type: 'array', items: { type: 'string' }, description: 'One per bom_files entry: ASSEMBLY_LIST | ASSEMBLY_PART_LIST | PART_LIST | DISPATCH_NOTE (combined), or MAIN_*/ACC_* incl. MAIN_DISPATCH_NOTE / ACC_DISPATCH_NOTE (separate). Max 8 files.' },
@@ -156,7 +157,8 @@ export class BomUploadController {
     const uploadMode = (body['upload_mode'] === 'separate' ? 'separate' : 'combined') as 'combined' | 'separate'
     const revs = parseRevsField(body['revs'])
     const baseDispatchId = parseBaseField(body['base_dispatch_id'])
-    return this.svc.upload(fileInputs, ncInputs, projectId, zoneId, subZoneId, user.sub, uploadMode, { revs, baseDispatchId, userName: user.login })
+    const renames = parseRenamesField(body['renames'])
+    return this.svc.upload(fileInputs, ncInputs, projectId, zoneId, subZoneId, user.sub, uploadMode, { revs, baseDispatchId, userName: user.login, renames })
   }
 
   @Post('bom/upload/preview')

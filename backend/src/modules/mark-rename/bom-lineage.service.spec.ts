@@ -93,6 +93,20 @@ describe('BomLineageService.successorOf', () => {
     })
   })
 
+  // Security review 2026-11-30 F-1: one successor lookup per row per request
+  it('with a cache, the same row is looked up once; without one, every call reads', async () => {
+    const db = fakeDb({
+      dispatches: [D(1, 'PRE_SHOP', 1), D(2, 'PRE_SHOP', 2)],
+      assemblies: [A(10, 1, 'RF10', 'INACTIVE'), A(20, 2, 'RF10')],
+    })
+    const cache = newLineageCache()
+    const [a, b] = await Promise.all([svc.successorOf(db as any, 10, cache), svc.successorOf(db as any, 10, cache)])
+    expect(a).toBe(b)
+    expect(db.bom_assembly.findUnique).toHaveBeenCalledTimes(1)
+    await svc.successorOf(db as any, 10)
+    expect(db.bom_assembly.findUnique).toHaveBeenCalledTimes(2)
+  })
+
   it('inactive row, rename RF10→RF18 recorded on the Full shop → replaced, renamedFrom RF10', async () => {
     const db = fakeDb({
       dispatches: [D(1, 'PRE_SHOP', 1), D(2, 'BOM_UPLOAD', 1)],

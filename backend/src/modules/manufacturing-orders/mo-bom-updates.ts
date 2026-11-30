@@ -1,5 +1,5 @@
 import type { Prisma } from '@prisma/client'
-import { changedAfterCutoff, type BomLineageService, type LineageCache } from '../mark-rename/bom-lineage.service'
+import { changedAfterCutoff, newLineageCache, type BomLineageService, type LineageCache } from '../mark-rename/bom-lineage.service'
 import type { FieldChange, PartChange } from '../mark-rename/assembly-diff'
 
 // MO follows the BOM (2026-11-26, wiki features/mo-bom-sync-plan.md §4): what
@@ -103,7 +103,7 @@ export const cutoffOf = (mo: { follows_bom?: boolean; bom_cutoff_at?: Date | nul
 /** The MO's BOM updates: decisions, DONE-WO information, unacknowledged
  *  History rows of kind BOM update (see infoItems). */
 export async function bomUpdates(db: Db, lineage: Lineage, mo: MoRef): Promise<BomUpdates> {
-  const { open, done } = await woMarkItems(db, lineage, mo.id, cutoffOf(mo), false)
+  const { open, done } = await woMarkItems(db, lineage, mo.id, cutoffOf(mo), false, newLineageCache())
   const info = await infoItems(db, mo)
   return { decisions: open, done_wo_info: done, info, badge: open.length + info.length }
 }
@@ -114,6 +114,45 @@ export async function bomBadge(db: Db, lineage: Lineage, mo: MoRef, cache?: Line
   const { open } = await woMarkItems(db, lineage, mo.id, cutoffOf(mo), true, cache)
   return open.length + (await infoItems(db, mo)).length
 }
+
+/** The MO list badges in a few queries (security review 2026-11-30 F-1): one
+ *  read of every MO's BOM update History rows, one read of open-WO marks whose
+ *  row is no longer ACTIVE; only MOs with such a mark get the per-mark lineage
+ *  walk, sharing one cache. Same numbers as bomBadge per MO. */
+export async function bomBadges(db: Db, lineage: Lineage, mos: MoRef[]): Promise<Map<number, number>> {
+  const out = new Map(mos.map(m => [m.id, 0]))
+  if (mos.length === 0) return out
+  const ids = mos.map(m => m.id)
+  const byId = new Map(mos.map(m => [m.id, m]))
+
+  const hist = await db.mo_status_history.findMany({
+    where: { mo_id: { in: ids }, OR: [{ reason: { startsWith: BOM_UPDATE_PREFIX } }, { reason: { startsWith: BOM_CREATE_PREFIX } }] },
+    select: { id: true, mo_id: true, from_status: true, to_status: true, changed_at: true },
+  })
+  for (const h of hist) {
+    const mo = byId.get(h.mo_id)
+    if (mo && h.from_status === h.to_status && isUnacked(mo, h)) out.set(mo.id, out.get(mo.id)! + 1)
+  }
+
+  const superseded = await db.work_order_mark.findMany({
+    where: { removed_at: null, bom_assembly: { status: { not: 'ACTIVE' } }, work_order: { mo_id: { in: ids }, status: { notIn: ['CANCELLED', 'DONE'] } } },
+    select: { work_order: { select: { mo_id: true } } },
+  })
+  const withMarks = [...new Set(superseded.map(m => m.work_order.mo_id))]
+  const cache = newLineageCache()
+  for (let i = 0; i < withMarks.length; i += 5) {
+    await Promise.all(withMarks.slice(i, i + 5).map(async id => {
+      const mo = byId.get(id)!
+      const { open } = await woMarkItems(db, lineage, id, cutoffOf(mo), true, cache)
+      out.set(id, out.get(id)! + open.length)
+    }))
+  }
+  return out
+}
+
+/** Same rule as infoItems' query: above the acked row id; else after bom_ack_at; else never acked. */
+const isUnacked = (mo: MoRef, h: { id: number; changed_at: Date }) =>
+  mo.bom_ack_history_id != null ? h.id > mo.bom_ack_history_id : mo.bom_ack_at ? h.changed_at > mo.bom_ack_at : true
 
 /** Unacknowledged History rows of kind BOM update: id above the acked row
  *  (bom_ack_at only for an ack without one); all when never acked. */
@@ -133,5 +172,5 @@ async function infoItems(db: Db, mo: MoRef): Promise<InfoItem[]> {
 
 /** Open WO decisions — MO Complete waits for 0 (decision 10). `cutoff`: cutoffOf(mo). */
 export async function openDecisionCount(db: Db, lineage: Lineage, moId: number, cutoff?: Date | null): Promise<number> {
-  return (await woMarkItems(db, lineage, moId, cutoff, true)).open.length
+  return (await woMarkItems(db, lineage, moId, cutoff, true, newLineageCache())).open.length
 }

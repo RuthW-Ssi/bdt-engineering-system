@@ -22,6 +22,7 @@ function zoneMocks() {
 }
 
 const NO_SYNC = { syncZone: jest.fn().mockResolvedValue({ moId: null, changed: false }) } as any
+const NO_RENAMES = { pair: jest.fn() } as any
 
 function makePrisma(overrides: Partial<ReturnType<typeof buildPrisma>> = {}) {
   return { ...buildPrisma(), ...overrides }
@@ -170,6 +171,7 @@ function makeSvc(prismaOverrides: any = {}, parserResult: any = {}) {
     makeMatching() as any,
     makeDiffService(prisma) as any,
     NO_SYNC,
+    NO_RENAMES,
   )
 }
 
@@ -298,7 +300,7 @@ describe('BomUploadService.upload()', () => {
     const prisma = makePrisma()
     const storage = makeStorage()
     const parser = makeParser()
-    const svc = new BomUploadService(prisma as any, storage as any, parser as any, makeMatching() as any, makeDiffService(prisma) as any, NO_SYNC)
+    const svc = new BomUploadService(prisma as any, storage as any, parser as any, makeMatching() as any, makeDiffService(prisma) as any, NO_SYNC, NO_RENAMES)
 
     await svc.upload([makeFileInput()], [], 1, 2, null, 99)
 
@@ -312,7 +314,7 @@ describe('BomUploadService.upload()', () => {
       expect(prisma.$transaction).toHaveBeenCalledTimes(1) // the upload's transaction already committed
       return Promise.resolve({ moId: 1, changed: true })
     }) }
-    const svc = new BomUploadService(prisma as any, makeStorage() as any, makeParser() as any, makeMatching() as any, makeDiffService(prisma) as any, sync as any)
+    const svc = new BomUploadService(prisma as any, makeStorage() as any, makeParser() as any, makeMatching() as any, makeDiffService(prisma) as any, sync as any, NO_RENAMES)
     await svc.upload([makeFileInput()], [], 1, 2, 4, 99, 'combined', { userName: 'tao' })
     expect(sync.syncZone).toHaveBeenCalledTimes(1)
     expect(sync.syncZone).toHaveBeenCalledWith({ projectId: 1, zoneId: 2, subZoneId: 4 }, 'tao')
@@ -321,9 +323,45 @@ describe('BomUploadService.upload()', () => {
   it('syncZone throwing does not fail the upload', async () => {
     const prisma = makePrisma()
     const sync = { syncZone: jest.fn().mockRejectedValue(new Error('boom')) }
-    const svc = new BomUploadService(prisma as any, makeStorage() as any, makeParser() as any, makeMatching() as any, makeDiffService(prisma) as any, sync as any)
+    const svc = new BomUploadService(prisma as any, makeStorage() as any, makeParser() as any, makeMatching() as any, makeDiffService(prisma) as any, sync as any, NO_RENAMES)
     await expect(svc.upload([makeFileInput()], [], 1, 2, null, 99, 'combined', { userName: 'tao' })).resolves.toBeDefined()
     expect(sync.syncZone).toHaveBeenCalled()
+  })
+
+  // QA-05 (2026-11-30): review-page renames are paired BEFORE the one MO sync,
+  // so the MO History says "renamed" — not "removed" then "renamed"
+  it('renames: paired on the new version without its own sync, then one MO sync; renames_saved true', async () => {
+    const prisma = makePrisma()
+    const order: string[] = []
+    const sync = { syncZone: jest.fn().mockImplementation(() => { order.push('sync'); return Promise.resolve({ moId: 1, changed: true }) }) }
+    const renames = { pair: jest.fn().mockImplementation(() => { order.push('pair'); return Promise.resolve({}) }) }
+    const svc = new BomUploadService(prisma as any, makeStorage() as any, makeParser() as any, makeMatching() as any, makeDiffService(prisma) as any, sync as any, renames as any)
+    const pairs = [{ kind: 'ASSEMBLY' as const, from_mark: 'RF21', to_mark: 'RF20' }]
+    const res: any = await svc.upload([makeFileInput()], [], 1, 2, null, 99, 'combined', { userName: 'tao', renames: pairs })
+    expect(order).toEqual(['pair', 'sync'])
+    expect(renames.pair.mock.calls[0][1]).toEqual(pairs)
+    expect(renames.pair.mock.calls[0][3]).toBe('tao')
+    expect(renames.pair.mock.calls[0][4]).toEqual({ sync: false })
+    expect(res.renames_saved).toBe(true)
+  })
+
+  it('renames: a failed pairing never fails the upload; the MO still syncs; renames_saved false', async () => {
+    const prisma = makePrisma()
+    const sync = { syncZone: jest.fn().mockResolvedValue({ moId: 1, changed: true }) }
+    const renames = { pair: jest.fn().mockRejectedValue(new Error('stale')) }
+    const svc = new BomUploadService(prisma as any, makeStorage() as any, makeParser() as any, makeMatching() as any, makeDiffService(prisma) as any, sync as any, renames as any)
+    const res: any = await svc.upload([makeFileInput()], [], 1, 2, null, 99, 'combined', { userName: 'tao', renames: [{ kind: 'ASSEMBLY', from_mark: 'A', to_mark: 'B' }] })
+    expect(res.renames_saved).toBe(false)
+    expect(sync.syncZone).toHaveBeenCalledTimes(1)
+  })
+
+  it('no renames: nothing paired, no renames_saved in the answer', async () => {
+    const prisma = makePrisma()
+    const renames = { pair: jest.fn() }
+    const svc = new BomUploadService(prisma as any, makeStorage() as any, makeParser() as any, makeMatching() as any, makeDiffService(prisma) as any, NO_SYNC, renames as any)
+    const res: any = await svc.upload([makeFileInput()], [], 1, 2, null, 99, 'combined', { userName: 'tao' })
+    expect(renames.pair).not.toHaveBeenCalled()
+    expect(res).not.toHaveProperty('renames_saved')
   })
 
   // 2026-10-28: the client's project/zone/sub-zone pairing is never trusted.
@@ -331,7 +369,7 @@ describe('BomUploadService.upload()', () => {
     const prisma = makePrisma()
     prisma.project_zone.findUnique.mockResolvedValue({ code: 'Z9', project_id: 5, project: { project_code: 'OTHER' } })
     const storage = makeStorage()
-    const svc = new BomUploadService(prisma as any, storage as any, makeParser() as any, makeMatching() as any, makeDiffService(prisma) as any, NO_SYNC)
+    const svc = new BomUploadService(prisma as any, storage as any, makeParser() as any, makeMatching() as any, makeDiffService(prisma) as any, NO_SYNC, NO_RENAMES)
 
     await expect(svc.upload([makeFileInput()], [], 1, 2, null, 99)).rejects.toThrow(new BadRequestException('zone นี้ไม่ได้อยู่ใน project ที่เลือก'))
     await expect(svc.preview([makeFileInput()], [], 'combined', { projectId: 1, zoneId: 2, subZoneId: null })).rejects.toThrow(BadRequestException)
@@ -344,7 +382,7 @@ describe('BomUploadService.upload()', () => {
     const prisma = makePrisma()
     prisma.bom_dispatch.findFirst.mockResolvedValue({ upload_mode: 'combined' })
     const storage = makeStorage()
-    const svc = new BomUploadService(prisma as any, storage as any, makeParser() as any, makeMatching() as any, makeDiffService(prisma) as any, NO_SYNC)
+    const svc = new BomUploadService(prisma as any, storage as any, makeParser() as any, makeMatching() as any, makeDiffService(prisma) as any, NO_SYNC, NO_RENAMES)
     await expect(svc.upload([makeFileInput()], [], 1, 2, null, 99, 'separate')).rejects.toThrow(new BadRequestException('Zone นี้เป็นแบบ Combined — เปลี่ยนแบบกลางทางไม่ได้'))
     expect(storage.putObject).not.toHaveBeenCalled()
   })
@@ -352,7 +390,7 @@ describe('BomUploadService.upload()', () => {
   it('preview refuses separate on a combined zone', async () => {
     const prisma = makePrisma()
     prisma.bom_dispatch.findFirst.mockResolvedValue({ upload_mode: 'combined' })
-    const svc = new BomUploadService(prisma as any, makeStorage() as any, makeParser() as any, makeMatching() as any, makeDiffService(prisma) as any, NO_SYNC)
+    const svc = new BomUploadService(prisma as any, makeStorage() as any, makeParser() as any, makeMatching() as any, makeDiffService(prisma) as any, NO_SYNC, NO_RENAMES)
     await expect(svc.preview([makeFileInput()], [], 'separate', { projectId: 1, zoneId: 2, subZoneId: null })).rejects.toThrow(new BadRequestException('Zone นี้เป็นแบบ Combined — เปลี่ยนแบบกลางทางไม่ได้'))
   })
 
@@ -360,7 +398,7 @@ describe('BomUploadService.upload()', () => {
     const prisma = makePrisma()
     prisma.sub_zone.findUnique.mockResolvedValue({ code: 'SZ9', zone_id: 7 })
     const storage = makeStorage()
-    const svc = new BomUploadService(prisma as any, storage as any, makeParser() as any, makeMatching() as any, makeDiffService(prisma) as any, NO_SYNC)
+    const svc = new BomUploadService(prisma as any, storage as any, makeParser() as any, makeMatching() as any, makeDiffService(prisma) as any, NO_SYNC, NO_RENAMES)
 
     await expect(svc.upload([makeFileInput()], [], 1, 2, 3, 99)).rejects.toThrow(new BadRequestException('sub-zone นี้ไม่ได้อยู่ใน zone ที่เลือก'))
     expect(storage.putObject).not.toHaveBeenCalled()
@@ -400,7 +438,7 @@ describe('BomUploadService.upload()', () => {
       }),
     }
 
-    const svc = new BomUploadService(prisma as any, makeStorage() as any, parser as any, makeMatching() as any, makeDiffService(prisma) as any, NO_SYNC)
+    const svc = new BomUploadService(prisma as any, makeStorage() as any, parser as any, makeMatching() as any, makeDiffService(prisma) as any, NO_SYNC, NO_RENAMES)
     await svc.upload(
       [makeFileInput({ docType: 'ASSEMBLY_LIST' }), makeFileInput({ docType: 'PART_LIST', originalname: 'part_list.xlsx' })],
       [makeNcInput('P1', 1)],
@@ -437,7 +475,7 @@ describe('BomUploadService.upload()', () => {
     }
 
     const parser = makeParser({ assemblies: [{ assembly_mark: 'A1' }], parts: [], assemblyParts: [] })
-    const svc = new BomUploadService(prisma as any, makeStorage() as any, parser as any, makeMatching() as any, makeDiffService(prisma) as any, NO_SYNC)
+    const svc = new BomUploadService(prisma as any, makeStorage() as any, parser as any, makeMatching() as any, makeDiffService(prisma) as any, NO_SYNC, NO_RENAMES)
     await svc.upload([makeFileInput()], [], 1, 2, null, 1)
 
     expect(capturedStatus).toBe('partial')
@@ -469,7 +507,7 @@ describe('BomUploadService.upload()', () => {
         return { docType, assemblies: [], parts: [{ part_mark: 'P1', profile: 'L50x50x5' }], assemblyParts: [] }
       }),
     }
-    const svc = new BomUploadService(prisma as any, makeStorage() as any, parser as any, makeMatching() as any, makeDiffService(prisma) as any, NO_SYNC)
+    const svc = new BomUploadService(prisma as any, makeStorage() as any, parser as any, makeMatching() as any, makeDiffService(prisma) as any, NO_SYNC, NO_RENAMES)
 
     await expect(svc.upload(
       [makeFileInput({ docType: 'ASSEMBLY_LIST' }), makeFileInput({ docType: 'PART_LIST', originalname: 'part_list.xlsx' })],
@@ -487,7 +525,7 @@ describe('BomUploadService.upload()', () => {
       }),
     }
     const prisma = makePrisma()
-    const svc = new BomUploadService(prisma as any, makeStorage() as any, parser as any, makeMatching() as any, makeDiffService(prisma) as any, NO_SYNC)
+    const svc = new BomUploadService(prisma as any, makeStorage() as any, parser as any, makeMatching() as any, makeDiffService(prisma) as any, NO_SYNC, NO_RENAMES)
 
     await expect(svc.upload(
       [makeFileInput({ docType: 'ASSEMBLY_LIST' }), makeFileInput({ docType: 'PART_LIST', originalname: 'part_list.xlsx' })],
@@ -504,7 +542,7 @@ describe('BomUploadService.upload()', () => {
       peekContractNo: jest.fn().mockReturnValue(''),
       parse: jest.fn().mockReturnValue({ docType: 'ASSEMBLY_LIST', assemblies: [{ assembly_mark: 'BUH1-3', name: 'WEB' }], parts: [], assemblyParts: [] }),
     }
-    const svc = new BomUploadService(prisma as any, makeStorage() as any, parser as any, makeMatching() as any, makeDiffService(prisma) as any, NO_SYNC)
+    const svc = new BomUploadService(prisma as any, makeStorage() as any, parser as any, makeMatching() as any, makeDiffService(prisma) as any, NO_SYNC, NO_RENAMES)
 
     await expect(svc.upload([makeFileInput()], [], 1, 2, null, 1)).resolves.toBeDefined()
     expect(prisma.$transaction).toHaveBeenCalled()
@@ -556,7 +594,7 @@ describe('BomUploadService.upload()', () => {
     }
 
     const warnSpy = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined as any)
-    const svc = new BomUploadService(prisma as any, makeStorage() as any, parser as any, makeMatching() as any, makeDiffService(prisma) as any, NO_SYNC)
+    const svc = new BomUploadService(prisma as any, makeStorage() as any, parser as any, makeMatching() as any, makeDiffService(prisma) as any, NO_SYNC, NO_RENAMES)
     await svc.upload(
       [
         makeFileInput({ docType: 'ASSEMBLY_LIST' }),
@@ -617,7 +655,7 @@ describe('BomUploadService.upload()', () => {
     }
 
     const warnSpy = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined as any)
-    const svc = new BomUploadService(prisma as any, makeStorage() as any, parser as any, makeMatching() as any, makeDiffService(prisma) as any, NO_SYNC)
+    const svc = new BomUploadService(prisma as any, makeStorage() as any, parser as any, makeMatching() as any, makeDiffService(prisma) as any, NO_SYNC, NO_RENAMES)
     await svc.upload(
       [
         makeFileInput({ docType: 'ASSEMBLY_LIST' }),
@@ -677,7 +715,7 @@ describe('BomUploadService.upload()', () => {
       }),
     }
 
-    const svc = new BomUploadService(prisma as any, makeStorage() as any, parser as any, makeMatching() as any, makeDiffService(prisma) as any, NO_SYNC)
+    const svc = new BomUploadService(prisma as any, makeStorage() as any, parser as any, makeMatching() as any, makeDiffService(prisma) as any, NO_SYNC, NO_RENAMES)
     await svc.upload(
       [
         makeFileInput({ docType: 'ASSEMBLY_LIST' }),
@@ -703,7 +741,7 @@ describe('BomUploadService.upload()', () => {
       ...zoneMocks(),
     }
     const storage = makeStorage()
-    const svc = new BomUploadService(prisma as any, storage as any, makeParser() as any, makeMatching() as any, makeDiffService(prisma) as any, NO_SYNC)
+    const svc = new BomUploadService(prisma as any, storage as any, makeParser() as any, makeMatching() as any, makeDiffService(prisma) as any, NO_SYNC, NO_RENAMES)
 
     await expect(svc.upload([makeFileInput()], [], 1, 2, null, 1)).rejects.toThrow('DB down')
     expect(storage.delete).toHaveBeenCalledTimes(1)
@@ -732,7 +770,7 @@ describe('BomUploadService.upload()', () => {
 
   it('accepts file with matching .xlsx extension even if MIME is octet-stream', async () => {
     const prisma = makePrisma()
-    const svc = new BomUploadService(prisma as any, makeStorage() as any, makeParser() as any, makeMatching() as any, makeDiffService(prisma) as any, NO_SYNC)
+    const svc = new BomUploadService(prisma as any, makeStorage() as any, makeParser() as any, makeMatching() as any, makeDiffService(prisma) as any, NO_SYNC, NO_RENAMES)
     const f = makeFileInput({ mimetype: 'application/octet-stream', originalname: 'assembly_list.xlsx' })
 
     // Should NOT throw — extension override
@@ -777,7 +815,7 @@ describe('BomUploadService.upload()', () => {
       }),
     }
 
-    const svc = new BomUploadService(prisma as any, makeStorage() as any, parser as any, makeMatching() as any, makeDiffService(prisma) as any, NO_SYNC)
+    const svc = new BomUploadService(prisma as any, makeStorage() as any, parser as any, makeMatching() as any, makeDiffService(prisma) as any, NO_SYNC, NO_RENAMES)
     await svc.upload(
       [
         makeFileInput({ docType: 'MAIN_ASSEMBLY_LIST' }),
@@ -826,7 +864,7 @@ describe('BomUploadService.list()', () => {
         ]),
       },
     })
-    const svc = new BomUploadService(prisma as any, makeStorage() as any, makeParser() as any, makeMatching() as any, makeDiffService(prisma) as any, NO_SYNC)
+    const svc = new BomUploadService(prisma as any, makeStorage() as any, makeParser() as any, makeMatching() as any, makeDiffService(prisma) as any, NO_SYNC, NO_RENAMES)
     const result = await svc.list({ page: 1, limit: 20 })
 
     expect(result.assembly_total).toBe(4)
@@ -835,7 +873,7 @@ describe('BomUploadService.list()', () => {
 
   it('carries source and hides MO-made pre-shop (PRE_SHOP revision 0) — 2026-11-23', async () => {
     const prisma = makePrisma()
-    const svc = new BomUploadService(prisma as any, makeStorage() as any, makeParser() as any, makeMatching() as any, makeDiffService(prisma) as any, NO_SYNC)
+    const svc = new BomUploadService(prisma as any, makeStorage() as any, makeParser() as any, makeMatching() as any, makeDiffService(prisma) as any, NO_SYNC, NO_RENAMES)
     const r = await svc.list({ page: 1, limit: 20 })
     expect(r.items[0]).toHaveProperty('source', 'BOM_UPLOAD')
     expect(prisma.bom_dispatch.findMany.mock.calls[0][0].where).toMatchObject({ NOT: { source: 'PRE_SHOP', revision: 0 } })
@@ -843,14 +881,14 @@ describe('BomUploadService.list()', () => {
 
   it('filters by source when asked (zone upload-mode lookup ignores pre-shop) — 2026-11-23', async () => {
     const prisma = makePrisma()
-    const svc = new BomUploadService(prisma as any, makeStorage() as any, makeParser() as any, makeMatching() as any, makeDiffService(prisma) as any, NO_SYNC)
+    const svc = new BomUploadService(prisma as any, makeStorage() as any, makeParser() as any, makeMatching() as any, makeDiffService(prisma) as any, NO_SYNC, NO_RENAMES)
     await svc.list({ zone_id: 2, source: 'BOM_UPLOAD', limit: 1 } as any)
     expect(prisma.bom_dispatch.findMany.mock.calls[0][0].where).toMatchObject({ zone_id: 2, source: 'BOM_UPLOAD' })
   })
 
   it('defaults page=1, limit=20 when not provided', async () => {
     const prisma = makePrisma()
-    const svc = new BomUploadService(prisma as any, makeStorage() as any, makeParser() as any, makeMatching() as any, makeDiffService(prisma) as any, NO_SYNC)
+    const svc = new BomUploadService(prisma as any, makeStorage() as any, makeParser() as any, makeMatching() as any, makeDiffService(prisma) as any, NO_SYNC, NO_RENAMES)
     await svc.list({})
 
     expect(prisma.bom_dispatch.findMany).toHaveBeenCalledWith(
@@ -890,7 +928,7 @@ describe('BomUploadService.findOne()', () => {
     })
     const diff = makeDiffService(prisma)
     const resolve = jest.spyOn(diff, 'resolveEffectiveGroup')
-    const svc = new BomUploadService(prisma as any, makeStorage() as any, makeParser() as any, makeMatching() as any, diff as any, NO_SYNC)
+    const svc = new BomUploadService(prisma as any, makeStorage() as any, makeParser() as any, makeMatching() as any, diff as any, NO_SYNC, NO_RENAMES)
     const r = await svc.findOne(94)
     expect(resolve).not.toHaveBeenCalled()
     expect(prisma.bom_assembly.findMany.mock.calls[0][0].where).toEqual({ dispatch_id: 94 })
@@ -901,7 +939,7 @@ describe('BomUploadService.findOne()', () => {
     const prisma = makePrisma({
       bom_dispatch: { ...makePrisma().bom_dispatch, findUnique: jest.fn().mockResolvedValue(null) },
     })
-    const svc = new BomUploadService(prisma as any, makeStorage() as any, makeParser() as any, makeMatching() as any, makeDiffService(prisma) as any, NO_SYNC)
+    const svc = new BomUploadService(prisma as any, makeStorage() as any, makeParser() as any, makeMatching() as any, makeDiffService(prisma) as any, NO_SYNC, NO_RENAMES)
 
     await expect(svc.findOne(999)).rejects.toThrow(NotFoundException)
   })
@@ -927,7 +965,7 @@ describe('BomUploadService.getRevisions()', () => {
         findUnique: jest.fn().mockResolvedValue(null),
       },
     })
-    const svc = new BomUploadService(prisma as any, makeStorage() as any, makeParser() as any, makeMatching() as any, makeDiffService(prisma) as any, NO_SYNC)
+    const svc = new BomUploadService(prisma as any, makeStorage() as any, makeParser() as any, makeMatching() as any, makeDiffService(prisma) as any, NO_SYNC, NO_RENAMES)
 
     await expect(svc.getRevisions(999)).rejects.toThrow(NotFoundException)
   })
@@ -954,7 +992,7 @@ describe('BomUploadService.upload() — per-mark revs (2026-10-26)', () => {
       bom_dispatch: { ...base.bom_dispatch, findFirst: jest.fn(({ where }: any) => Promise.resolve(where?.id?.not !== undefined || where?.source === 'BIM_PLACEHOLDER' ? null : latest)) },
     })
     const storage = makeStorage()
-    const svc = new BomUploadService(prisma as any, storage as any, makeParser({ assemblies }) as any, makeMatching() as any, makeDiffService(prisma) as any, NO_SYNC)
+    const svc = new BomUploadService(prisma as any, storage as any, makeParser({ assemblies }) as any, makeMatching() as any, makeDiffService(prisma) as any, NO_SYNC, NO_RENAMES)
     return { svc, inner, storage }
   }
   const files = [makeFileInput()]
@@ -1057,14 +1095,14 @@ describe('BomUploadService.upload() — per-mark revs (2026-10-26)', () => {
 describe('BomUploadService — getLatestRevision', () => {
   it('returns null when no dispatch exists for the zone/sub-zone', async () => {
     const prisma = { bom_dispatch: { findFirst: jest.fn().mockResolvedValue(null) } }
-    const svc = new BomUploadService(prisma as any, makeStorage() as any, makeParser() as any, makeMatching() as any, makeDiffService(prisma) as any, NO_SYNC)
+    const svc = new BomUploadService(prisma as any, makeStorage() as any, makeParser() as any, makeMatching() as any, makeDiffService(prisma) as any, NO_SYNC, NO_RENAMES)
     const result = await svc.getLatestRevision(1, 2, null)
     expect(result).toEqual({ revision: null })
   })
 
   it('returns the max revision for that exact zone/sub-zone scope', async () => {
     const prisma = { bom_dispatch: { findFirst: jest.fn().mockResolvedValue({ revision: 5 }) } }
-    const svc = new BomUploadService(prisma as any, makeStorage() as any, makeParser() as any, makeMatching() as any, makeDiffService(prisma) as any, NO_SYNC)
+    const svc = new BomUploadService(prisma as any, makeStorage() as any, makeParser() as any, makeMatching() as any, makeDiffService(prisma) as any, NO_SYNC, NO_RENAMES)
     const result = await svc.getLatestRevision(1, 2, null)
     expect(result).toEqual({ revision: 5 })
     expect(prisma.bom_dispatch.findFirst).toHaveBeenCalledWith(expect.objectContaining({
@@ -1085,7 +1123,7 @@ describe('BomUploadService.previewJunctions()', () => {
       }),
     }
     const prisma = makePrisma()
-    const svc = new BomUploadService(prisma as any, makeStorage() as any, parser as any, makeMatching() as any, makeDiffService(prisma) as any, NO_SYNC)
+    const svc = new BomUploadService(prisma as any, makeStorage() as any, parser as any, makeMatching() as any, makeDiffService(prisma) as any, NO_SYNC, NO_RENAMES)
 
     const result = await svc.previewJunctions([
       makeFileInput({ docType: 'ASSEMBLY_LIST' }),
@@ -1113,7 +1151,7 @@ describe('BomUploadService.previewJunctions()', () => {
       }),
     }
     const prisma = makePrisma()
-    const svc = new BomUploadService(prisma as any, makeStorage() as any, parser as any, makeMatching() as any, makeDiffService(prisma) as any, NO_SYNC)
+    const svc = new BomUploadService(prisma as any, makeStorage() as any, parser as any, makeMatching() as any, makeDiffService(prisma) as any, NO_SYNC, NO_RENAMES)
 
     const result = await svc.previewJunctions([
       makeFileInput({ docType: 'ASSEMBLY_LIST' }),
@@ -1136,7 +1174,7 @@ describe('BomUploadService.previewJunctions()', () => {
       }),
     }
     const prisma = makePrisma()
-    const svc = new BomUploadService(prisma as any, makeStorage() as any, parser as any, makeMatching() as any, makeDiffService(prisma) as any, NO_SYNC)
+    const svc = new BomUploadService(prisma as any, makeStorage() as any, parser as any, makeMatching() as any, makeDiffService(prisma) as any, NO_SYNC, NO_RENAMES)
 
     const result = await svc.previewJunctions([
       makeFileInput({ docType: 'MAIN_ASSEMBLY_LIST' }),
@@ -1150,7 +1188,7 @@ describe('BomUploadService.previewJunctions()', () => {
   it('never touches NC-file matching — the method signature has no nc_files parameter', async () => {
     const parser = makeParser({ assemblies: [{ assembly_mark: 'A1' }], parts: [], assemblyParts: [] })
     const prisma = makePrisma()
-    const svc = new BomUploadService(prisma as any, makeStorage() as any, parser as any, makeMatching() as any, makeDiffService(prisma) as any, NO_SYNC)
+    const svc = new BomUploadService(prisma as any, makeStorage() as any, parser as any, makeMatching() as any, makeDiffService(prisma) as any, NO_SYNC, NO_RENAMES)
     await expect(svc.previewJunctions([makeFileInput()])).resolves.toBeDefined()
   })
 })
@@ -1166,7 +1204,7 @@ describe('BomUploadService — contractNo threading (parseAllFiles)', () => {
       }),
     }
     const prisma = makePrisma()
-    const svc = new BomUploadService(prisma as any, makeStorage() as any, parser as any, makeMatching() as any, makeDiffService(prisma) as any, NO_SYNC)
+    const svc = new BomUploadService(prisma as any, makeStorage() as any, parser as any, makeMatching() as any, makeDiffService(prisma) as any, NO_SYNC, NO_RENAMES)
 
     const asmListFile = makeFileInput({ docType: 'ASSEMBLY_LIST' })
     await svc.previewJunctions([
@@ -1190,7 +1228,7 @@ describe('BomUploadService — contractNo threading (parseAllFiles)', () => {
       parse: jest.fn().mockReturnValue({ docType: 'ASSEMBLY_LIST', assemblies: [], parts: [], assemblyParts: [] }),
     }
     const prisma = makePrisma()
-    const svc = new BomUploadService(prisma as any, makeStorage() as any, parser as any, makeMatching() as any, makeDiffService(prisma) as any, NO_SYNC)
+    const svc = new BomUploadService(prisma as any, makeStorage() as any, parser as any, makeMatching() as any, makeDiffService(prisma) as any, NO_SYNC, NO_RENAMES)
 
     await svc.previewJunctions(
       [
@@ -1214,7 +1252,7 @@ describe('BomUploadService — contractNo threading (parseAllFiles)', () => {
       parse: jest.fn().mockReturnValue({ docType: 'PART_LIST', assemblies: [], parts: [], assemblyParts: [] }),
     }
     const prisma = makePrisma()
-    const svc = new BomUploadService(prisma as any, makeStorage() as any, parser as any, makeMatching() as any, makeDiffService(prisma) as any, NO_SYNC)
+    const svc = new BomUploadService(prisma as any, makeStorage() as any, parser as any, makeMatching() as any, makeDiffService(prisma) as any, NO_SYNC, NO_RENAMES)
 
     await svc.previewJunctions([makeFileInput({ docType: 'PART_LIST' })])
 
@@ -1348,13 +1386,13 @@ describe('BomUploadService — slot-scoped status supersession (write path)', ()
     const parserA = makeBranchingParser({
       ASSEMBLY_LIST: { assemblies: [{ assembly_mark: 'X' }, { assembly_mark: 'Y' }] },
     })
-    const svcA = new BomUploadService(store.prisma as any, storage as any, parserA as any, matching as any, makeDiffService(store.prisma) as any, NO_SYNC)
+    const svcA = new BomUploadService(store.prisma as any, storage as any, parserA as any, matching as any, makeDiffService(store.prisma) as any, NO_SYNC, NO_RENAMES)
     await svcA.upload([makeFileInput({ docType: 'ASSEMBLY_LIST' })], [], 1, 2, null, 1)
 
     const parserB = makeBranchingParser({
       ASSEMBLY_LIST: { assemblies: [{ assembly_mark: 'Y' }, { assembly_mark: 'Z' }] },
     })
-    const svcB = new BomUploadService(store.prisma as any, storage as any, parserB as any, matching as any, makeDiffService(store.prisma) as any, NO_SYNC)
+    const svcB = new BomUploadService(store.prisma as any, storage as any, parserB as any, matching as any, makeDiffService(store.prisma) as any, NO_SYNC, NO_RENAMES)
     await svcB.upload([makeFileInput({ docType: 'ASSEMBLY_LIST' })], [], 1, 2, null, 1)
 
     const byMark = (mark: string) => store.assemblies.filter(a => a.assembly_mark === mark)
@@ -1383,7 +1421,7 @@ describe('BomUploadService — slot-scoped status supersession (write path)', ()
     store.assemblies.push({ id: 903, dispatch_id: 900, assembly_mark: 'X1', status: 'ACTIVE', slot: 'ACC' })
     store.parts.push({ id: 902, dispatch_id: 900, part_mark: 'P101', status: 'ACTIVE', slot: 'MAIN' })
     const parser = makeBranchingParser({ MAIN_ASSEMBLY_LIST: { assemblies: [{ assembly_mark: 'X' }] } })
-    const svc = new BomUploadService(store.prisma as any, makeStorage() as any, parser as any, makeMatching() as any, makeDiffService(store.prisma) as any, NO_SYNC)
+    const svc = new BomUploadService(store.prisma as any, makeStorage() as any, parser as any, makeMatching() as any, makeDiffService(store.prisma) as any, NO_SYNC, NO_RENAMES)
     await svc.upload([makeFileInput({ docType: 'MAIN_ASSEMBLY_LIST' })], [], 1, 2, null, 1, 'separate')
     expect(store.assemblies.find(a => a.id === 901)!.status).toBe('INACTIVE')
     expect(store.assemblies.find(a => a.id === 903)!.status).toBe('ACTIVE')
@@ -1399,7 +1437,7 @@ describe('BomUploadService — slot-scoped status supersession (write path)', ()
       MAIN_ASSEMBLY_LIST: { assemblies: [{ assembly_mark: 'X' }, { assembly_mark: 'Y' }] },
       ACC_ASSEMBLY_LIST: { assemblies: [{ assembly_mark: 'P' }, { assembly_mark: 'Q' }] },
     })
-    const svcA = new BomUploadService(store.prisma as any, storage as any, parserA as any, matching as any, makeDiffService(store.prisma) as any, NO_SYNC)
+    const svcA = new BomUploadService(store.prisma as any, storage as any, parserA as any, matching as any, makeDiffService(store.prisma) as any, NO_SYNC, NO_RENAMES)
     await svcA.upload(
       [
         makeFileInput({ docType: 'MAIN_ASSEMBLY_LIST' }),
@@ -1412,7 +1450,7 @@ describe('BomUploadService — slot-scoped status supersession (write path)', ()
     const parserB = makeBranchingParser({
       ACC_ASSEMBLY_LIST: { assemblies: [{ assembly_mark: 'P' }] },
     })
-    const svcB = new BomUploadService(store.prisma as any, storage as any, parserB as any, matching as any, makeDiffService(store.prisma) as any, NO_SYNC)
+    const svcB = new BomUploadService(store.prisma as any, storage as any, parserB as any, matching as any, makeDiffService(store.prisma) as any, NO_SYNC, NO_RENAMES)
     await svcB.upload(
       [makeFileInput({ docType: 'ACC_ASSEMBLY_LIST', originalname: 'acc_assembly_list_2.xlsx' })],
       [], 1, 2, null, 1, 'separate',
@@ -1452,7 +1490,7 @@ describe('BomUploadService — slot-scoped status supersession (write path)', ()
       MAIN_PART_LIST: { parts: [{ part_mark: 'MP1' }] },
       ACC_PART_LIST: { parts: [{ part_mark: 'AP1' }] },
     })
-    await new BomUploadService(store.prisma as any, storage as any, parserA as any, matching as any, makeDiffService(store.prisma) as any, NO_SYNC).upload([
+    await new BomUploadService(store.prisma as any, storage as any, parserA as any, matching as any, makeDiffService(store.prisma) as any, NO_SYNC, NO_RENAMES).upload([
       makeFileInput({ docType: 'MAIN_ASSEMBLY_LIST' }),
       makeFileInput({ docType: 'ACC_ASSEMBLY_LIST', originalname: 'acc_assembly_list.xlsx' }),
       makeFileInput({ docType: 'MAIN_PART_LIST', originalname: 'main_part_list.xlsx' }),
@@ -1467,7 +1505,7 @@ describe('BomUploadService — slot-scoped status supersession (write path)', ()
       ACC_ASSEMBLY_PART_LIST: { assemblyParts: [{ assembly_mark: 'A1', part_mark: 'AP2', qty: 1 }, { assembly_mark: 'A1', part_mark: 'SH', qty: 1 }] as any },
       MAIN_PART_LIST: { parts: [{ part_mark: 'MP1' }, { part_mark: 'AP2' }, { part_mark: 'SH' }] },
     })
-    await new BomUploadService(store.prisma as any, storage as any, parserB as any, matching as any, makeDiffService(store.prisma) as any, NO_SYNC).upload([
+    await new BomUploadService(store.prisma as any, storage as any, parserB as any, matching as any, makeDiffService(store.prisma) as any, NO_SYNC, NO_RENAMES).upload([
       makeFileInput({ docType: 'MAIN_ASSEMBLY_LIST', originalname: 'main_al_2.xlsx' }),
       makeFileInput({ docType: 'ACC_ASSEMBLY_LIST', originalname: 'acc_al_2.xlsx' }),
       makeFileInput({ docType: 'MAIN_ASSEMBLY_PART_LIST', originalname: 'main_apl_2.xlsx' }),
@@ -1491,7 +1529,7 @@ describe('BomUploadService — slot-scoped status supersession (write path)', ()
       MAIN_PART_LIST: { parts: [{ part_mark: 'AP9' }] },
       ACC_PART_LIST: { parts: [{ part_mark: 'AC1' }] },
     })
-    await new BomUploadService(store.prisma as any, makeStorage() as any, parser as any, makeMatching() as any, makeDiffService(store.prisma) as any, NO_SYNC).upload([
+    await new BomUploadService(store.prisma as any, makeStorage() as any, parser as any, makeMatching() as any, makeDiffService(store.prisma) as any, NO_SYNC, NO_RENAMES).upload([
       makeFileInput({ docType: 'MAIN_ASSEMBLY_LIST' }),
       makeFileInput({ docType: 'ACC_ASSEMBLY_LIST', originalname: 'acc_assembly_list.xlsx' }),
       makeFileInput({ docType: 'MAIN_ASSEMBLY_PART_LIST', originalname: 'main_apl.xlsx' }),
@@ -1513,7 +1551,7 @@ describe('BomUploadService — slot-scoped status supersession (write path)', ()
       MAIN_PART_LIST: { parts: [{ part_mark: 'MP1' }] },
       ACC_PART_LIST: { parts: [{ part_mark: 'AP1' }] },
     })
-    const svc = new BomUploadService(store.prisma as any, storage as any, parser as any, matching as any, makeDiffService(store.prisma) as any, NO_SYNC)
+    const svc = new BomUploadService(store.prisma as any, storage as any, parser as any, matching as any, makeDiffService(store.prisma) as any, NO_SYNC, NO_RENAMES)
     await svc.upload(
       [
         makeFileInput({ docType: 'MAIN_ASSEMBLY_LIST' }),
@@ -1546,7 +1584,7 @@ describe('BomUploadService — slot-scoped status supersession (write path)', ()
       ASSEMBLY_LIST: { assemblies: [{ assembly_mark: 'X' }] },
       PART_LIST: { parts: [{ part_mark: 'P1' }] }, // no profile → no NC file required
     })
-    const svcA = new BomUploadService(store.prisma as any, storage as any, parserA as any, matching as any, makeDiffService(store.prisma) as any, NO_SYNC)
+    const svcA = new BomUploadService(store.prisma as any, storage as any, parserA as any, matching as any, makeDiffService(store.prisma) as any, NO_SYNC, NO_RENAMES)
     await svcA.upload(
       [makeFileInput({ docType: 'ASSEMBLY_LIST' }), makeFileInput({ docType: 'PART_LIST', originalname: 'part_list.xlsx' })],
       [], 1, 2, null, 1,
@@ -1556,7 +1594,7 @@ describe('BomUploadService — slot-scoped status supersession (write path)', ()
     const parserB = makeBranchingParser({
       ASSEMBLY_LIST: { assemblies: [{ assembly_mark: 'Y' }] },
     })
-    const svcB = new BomUploadService(store.prisma as any, storage as any, parserB as any, matching as any, makeDiffService(store.prisma) as any, NO_SYNC)
+    const svcB = new BomUploadService(store.prisma as any, storage as any, parserB as any, matching as any, makeDiffService(store.prisma) as any, NO_SYNC, NO_RENAMES)
     await svcB.upload([makeFileInput({ docType: 'ASSEMBLY_LIST' })], [], 1, 2, null, 1)
 
     expect(store.assemblies.find(a => a.assembly_mark === 'X')?.status).toBe('INACTIVE')
@@ -1578,7 +1616,7 @@ describe('BomUploadService — slot-scoped status supersession (write path)', ()
       ASSEMBLY_LIST: { assemblies: [{ assembly_mark: 'X' }] },
       PART_LIST: { parts: [{ part_mark: 'P1' }] },
     })
-    const svcA = new BomUploadService(store.prisma as any, storage as any, parserA as any, matching as any, makeDiffService(store.prisma) as any, NO_SYNC)
+    const svcA = new BomUploadService(store.prisma as any, storage as any, parserA as any, matching as any, makeDiffService(store.prisma) as any, NO_SYNC, NO_RENAMES)
     await svcA.upload(
       [makeFileInput({ docType: 'ASSEMBLY_LIST' }), makeFileInput({ docType: 'PART_LIST', originalname: 'part_list.xlsx' })],
       [], 1, 2, null, 1,
@@ -1588,7 +1626,7 @@ describe('BomUploadService — slot-scoped status supersession (write path)', ()
     const parserB = makeBranchingParser({
       PART_LIST: { parts: [{ part_mark: 'P2' }] },
     })
-    const svcB = new BomUploadService(store.prisma as any, storage as any, parserB as any, matching as any, makeDiffService(store.prisma) as any, NO_SYNC)
+    const svcB = new BomUploadService(store.prisma as any, storage as any, parserB as any, matching as any, makeDiffService(store.prisma) as any, NO_SYNC, NO_RENAMES)
     await svcB.upload([makeFileInput({ docType: 'PART_LIST' })], [], 1, 2, null, 1)
 
     // Assembly row from upload A must survive untouched — upload B carried no
@@ -1615,7 +1653,7 @@ describe('BomUploadService — carryForwardProgress with a placeholder dispatch'
     const parser = {} as any
     const matching = {} as any
     const diffService = {} as any
-    return { service: new BomUploadService(prisma as any, storage, parser, matching, diffService, NO_SYNC), prisma }
+    return { service: new BomUploadService(prisma as any, storage, parser, matching, diffService, NO_SYNC, NO_RENAMES), prisma }
   }
 
   // Full-shaped progress row builder — every test below needs the same
@@ -1907,7 +1945,7 @@ describe('BomUploadService — carryForwardProgress with a placeholder dispatch'
 // Plate weight bug (memory project_bom_plate_weight_bug, fixed 2026-10-06):
 // for PL profiles the NC "weight" line is kg/m², not a per-piece weight.
 describe('BomUploadService.buildDedupedParts — plate weight', () => {
-  const svc = new BomUploadService({} as any, {} as any, {} as any, {} as any, {} as any, NO_SYNC)
+  const svc = new BomUploadService({} as any, {} as any, {} as any, {} as any, {} as any, NO_SYNC, NO_RENAMES)
   const build = (parts: any[], nc: Record<string, any>) =>
     (svc as any).buildDedupedParts(parts, new Map(Object.entries(nc)))
   const ncOf = (o: Partial<Record<string, unknown>>) => ({ partMark: 'X', grade: 'HY370', qty: 1, profileBase: 'PL10', lengthMm: 358.77, weightKg: 78.5, pieceWeightKg: 7.03, ...o })
@@ -1929,7 +1967,7 @@ describe('BomUploadService.buildDedupedParts — plate weight', () => {
 // 2026-11-25 (Tao): the NC profile line holds only the plate thickness ("PL16"); the Part List
 // has the full size ("PL16x200"). Taking NC's made a part "change" the moment its NC file arrived.
 describe('BomUploadService.buildDedupedParts — profile comes from the Part List', () => {
-  const svc = new BomUploadService({} as any, {} as any, {} as any, {} as any, {} as any, NO_SYNC)
+  const svc = new BomUploadService({} as any, {} as any, {} as any, {} as any, {} as any, NO_SYNC, NO_RENAMES)
   const build = (parts: any[], nc: Record<string, any>) =>
     (svc as any).buildDedupedParts(parts, new Map(Object.entries(nc)))
   const ncOf = (o: Partial<Record<string, unknown>>) => ({ partMark: 'X', grade: 'HY370', qty: 1, profileBase: 'PL16', lengthMm: 200, weightKg: 125.6, pieceWeightKg: 3.1, ...o })
@@ -2004,7 +2042,7 @@ describe('BomUploadService.preview() — rev review', () => {
       // the ACTIVE part behind active()'s p1, as Prisma returns it
       bom_part: { ...base.bom_part, findMany: jest.fn().mockResolvedValue(activeRows.length ? [{ id: 7, part_mark: 'p1', slot: null, profile: 'L50x50', grade: 'SS400', length_mm: '650.00', weight_kg: '5.800', assembly_parts: [] }] : []) } as any,
     })
-    return { svc: new BomUploadService(prisma as any, makeStorage() as any, parser as any, makeMatching() as any, makeDiffService(prisma) as any, NO_SYNC), prisma }
+    return { svc: new BomUploadService(prisma as any, makeStorage() as any, parser as any, makeMatching() as any, makeDiffService(prisma) as any, NO_SYNC, NO_RENAMES), prisma }
   }
   const scope = { projectId: 1, zoneId: 2, subZoneId: null }
 
@@ -2218,7 +2256,7 @@ describe('Rev review — first Full shop vs pre-shop', () => {
       bom_part: { ...(base as any).bom_part, findMany: jest.fn(({ where }: any) => Promise.resolve(where?.dispatch_id === undefined && where?.dispatch === undefined ? [] : rows(parts, where))) } as any,
     })
   }
-  const svcOf = (prisma: any, parsed: any) => new BomUploadService(prisma, makeStorage() as any, makeParser(parsed) as any, makeMatching() as any, makeDiffService(prisma) as any, NO_SYNC)
+  const svcOf = (prisma: any, parsed: any) => new BomUploadService(prisma, makeStorage() as any, makeParser(parsed) as any, makeMatching() as any, makeDiffService(prisma) as any, NO_SYNC, NO_RENAMES)
   const scope = { projectId: 1, zoneId: 2, subZoneId: null }
   const A = (mark: string) => ({ assembly_mark: mark, name: 'X', qty: 1, weight_kg: 10, surface_area_m2: 1 })
   const P = (mark: string) => ({ part_mark: mark, profile: 'H200x100', grade: 'SS400', length_mm: 100, weight_kg: 1, qty: 1 })

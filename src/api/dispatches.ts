@@ -67,6 +67,8 @@ export interface DispatchDetailDto extends DispatchSummaryDto {
   orphan_parts?: AssemblyPartDto[]
   /** Present on `POST /bom/upload` responses only (WO BOM-Version Hold, Sprint 20). */
   hold_summary?: { held_wo_count: number; held_wo_ids: number[] }
+  /** `POST /bom/upload` with `renames` only: whether the pairs were saved (QA-05, 2026-11-30). */
+  renames_saved?: boolean
 }
 
 interface RevisionHistoryDto {
