@@ -112,7 +112,7 @@ export function MoList() {
                 <span>Plan: <strong style={{ color: '#333' }}>{fmtDate(mo.plan_start)} – {fmtDate(mo.plan_finish)}</strong> <DaysRemainingBadge planFinish={mo.plan_finish} /></span>
               </div>
               {(mo.bom_update_badge ?? 0) > 0 && (
-                <span title="BOM changed — open the MO and press BOM update" style={{ fontSize: 11, fontWeight: 700, borderRadius: 999, padding: '2px 9px', background: '#FAEEDA', color: '#854F0B', border: '1px solid #FAC775', whiteSpace: 'nowrap' }}>
+                <span title="BOM changed — open the MO and press BOM update" style={{ fontSize: 11, fontWeight: 700, borderRadius: 999, padding: '2px 9px', background: 'var(--color-molten-50)', color: 'var(--color-molten-600)', border: '1px solid var(--color-molten-100)', whiteSpace: 'nowrap' }}>
                   BOM update {mo.bom_update_badge}
                 </span>
               )}

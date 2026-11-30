@@ -1,5 +1,5 @@
 import { Type } from 'class-transformer'
-import { IsArray, IsBoolean, IsInt, IsNumber, IsOptional, IsPositive, IsString, Min, MinLength, ValidateNested } from 'class-validator'
+import { ArrayMaxSize, IsArray, IsBoolean, IsInt, IsNumber, IsOptional, IsPositive, IsString, Max, Min, MinLength, ValidateNested } from 'class-validator'
 import { MarkQcBreakdownDto } from './mark-qc-breakdown.dto'
 
 /** One WO's quantity after the accept (decision 14, MO follows the BOM 2026-11-26). */
@@ -10,6 +10,7 @@ export class AcceptQtyByWoDto {
 
   @IsNumber()
   @Min(0) // 0 reaches the service, which answers with the Remove-from-WO hint
+  @Max(99_999_999) // fits qty_planned Decimal(12,3)
   qty: number
 }
 
@@ -52,6 +53,7 @@ export class AcceptVersionDto extends MarkQcBreakdownDto {
 
   @IsOptional()
   @IsArray()
+  @ArrayMaxSize(200)
   @ValidateNested({ each: true })
   @Type(() => AcceptQtyByWoDto)
   qty_by_wo?: AcceptQtyByWoDto[]

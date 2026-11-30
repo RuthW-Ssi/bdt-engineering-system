@@ -1539,8 +1539,12 @@ export class WorkOrdersService {
    * ≤ the new BOM qty. `target_assembly_id` names the successor row directly.
    */
   async acceptNewVersion(id: number, userName: string, dto: AcceptVersionDto) {
-    const wo = await this.prisma.work_order.findUnique({ where: { id }, select: { id: true, mo_id: true, source_routing_op_id: true } })
+    const wo = await this.prisma.work_order.findUnique({ where: { id }, select: { id: true, mo_id: true, source_routing_op_id: true, status: true } })
     if (!wo) throw new NotFoundException(`WO ${id} not found`)
+    // a finished or cancelled WO is a closed record (decision 15) — same guard as removeMark
+    if (wo.status === 'DONE' || wo.status === 'CANCELLED') {
+      throw new ConflictException(`Cannot accept a BOM change on a work order in status ${wo.status}`)
+    }
 
     const mark = await this.prisma.work_order_mark.findFirst({
       where: { work_order_id: id, bom_assembly_id: dto.bom_assembly_id, removed_at: null },

@@ -762,6 +762,16 @@ describe('WorkOrdersService.acceptNewVersion (per-mark)', () => {
     await expect(svc.acceptNewVersion(1, 'tester', { bom_assembly_id: 999 } as any)).rejects.toThrow(NotFoundException)
   })
 
+  // Security review 2026-11-30 F-2: a DONE / CANCELLED WO is a closed record — same guard as removeMark
+  it.each(['DONE', 'CANCELLED'])('409s on a %s work order, nothing written', async (status) => {
+    const mark = makeMark()
+    const prisma = makePrisma(mark, { ...mark.bom_assembly, id: 200, dispatch_id: 20, qty: 8 }, { status })
+    const svc = new WorkOrdersService(prisma, makeAutoCreate() as any, {} as any)
+    await expect(svc.acceptNewVersion(1, 'tester', { bom_assembly_id: 100 } as any)).rejects.toThrow(ConflictException)
+    expect(prisma.work_order_mark.findFirst).not.toHaveBeenCalled()
+    expect(prisma.work_order_mark.update).not.toHaveBeenCalled()
+  })
+
   it('404s when the WO itself does not exist', async () => {
     const prisma: any = { work_order: { findUnique: jest.fn().mockResolvedValue(null) } }
     const svc = new WorkOrdersService(prisma, makeAutoCreate() as any, {} as any)
