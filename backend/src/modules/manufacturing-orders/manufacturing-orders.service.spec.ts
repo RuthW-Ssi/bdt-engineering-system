@@ -709,8 +709,13 @@ describe('ManufacturingOrderService — BOM updates', () => {
     const tx = { manufacturing_order: { update: jest.fn() }, mo_status_history: { create: jest.fn() }, $executeRaw: jest.fn().mockImplementation(() => { ackId.value = 40; return Promise.resolve(1) }) }
     const prisma = {
       manufacturing_order: { findUnique: jest.fn().mockImplementation(() => Promise.resolve({ ...mo, bom_ack_at: ackAt.value, bom_ack_history_id: ackId.value })) },
-      work_order_mark: { findMany: jest.fn().mockResolvedValue([{ id: 1, work_order_id: 10, bom_assembly_id: 100, qty_planned: '2', qty_done: null, bom_assembly: { assembly_mark: 'RF7', status: 'INACTIVE', dispatch: { source: 'BOM_UPLOAD', revision: 0 } }, work_order: { wo_code: 'WO-10', status: 'IN_PROGRESS' } }]) },
-      mo_status_history: { findMany: jest.fn().mockImplementation(({ where }: any) => Promise.resolve(history.filter(h => (!where.changed_at || h.changed_at > where.changed_at.gt) && (!where.id || h.id > where.id.gt)))) },
+      // the list's batched read (where.work_order.mo_id.in) gets one superseded mark per MO
+      work_order_mark: { findMany: jest.fn().mockImplementation(({ where }: any) => Promise.resolve(where.work_order.mo_id?.in
+        ? where.work_order.mo_id.in.map((mo_id: number) => ({ work_order: { mo_id } }))
+        : [{ id: 1, work_order_id: 10, bom_assembly_id: 100, qty_planned: '2', qty_done: null, bom_assembly: { assembly_mark: 'RF7', status: 'INACTIVE', dispatch: { source: 'BOM_UPLOAD', revision: 0 } }, work_order: { wo_code: 'WO-10', status: 'IN_PROGRESS' } }])) },
+      mo_status_history: { findMany: jest.fn().mockImplementation(({ where }: any) => Promise.resolve(where.mo_id?.in
+        ? where.mo_id.in.flatMap((mo_id: number) => history.map(h => ({ ...h, mo_id })))
+        : history.filter(h => (!where.changed_at || h.changed_at > where.changed_at.gt) && (!where.id || h.id > where.id.gt)))) },
       $transaction: jest.fn((cb: (t: unknown) => unknown) => cb(tx)),
     }
     Object.assign(prisma.manufacturing_order, { findMany: jest.fn().mockResolvedValue([
@@ -718,6 +723,7 @@ describe('ManufacturingOrderService — BOM updates', () => {
       { ...mo, id: 8, status: 'CANCELLED', kind: 'ASSEMBLY', _count: { assembly_lines: 1, part_lines: 0 } },
       { ...mo, id: 9, status: 'DRAFT', kind: 'PART', _count: { assembly_lines: 0, part_lines: 3 } },
     ]) })
+    Object.assign(prisma, { project_zone: { findFirst: jest.fn().mockImplementation(({ where }: any) => Promise.resolve(where.project_id === 16 && where.id === 33 ? { id: 33 } : null)) } })
     const lineage = { successorOf: jest.fn().mockResolvedValue({ kind: 'gone' }), diffRows: jest.fn(), currentZoneBom: jest.fn() }
     const svc = new ManufacturingOrderService(prisma as any, {} as any, {} as any, {} as any, {} as any, {} as any, {} as any, {} as any, lineage as any)
     return { svc, prisma, tx, lineage }
@@ -763,7 +769,24 @@ describe('ManufacturingOrderService — BOM updates', () => {
     const rows = await svc.findAll({})
     expect(rows.map(r => [r.id, r.bom_update_badge])).toEqual([[7, 2], [8, 0], [9, 0]])
     expect((prisma.manufacturing_order as any).findMany.mock.calls[0][0].include._count).toEqual({ select: { assembly_lines: { where: { removed_at: null } }, part_lines: true } })
-    expect(prisma.work_order_mark.findMany).toHaveBeenCalledTimes(1)
+    // F-1: one batched read of superseded marks, then the lineage walk only for MO 7
+    expect(prisma.work_order_mark.findMany).toHaveBeenCalledTimes(2)
+    expect(prisma.mo_status_history.findMany).toHaveBeenCalledTimes(1)
+  })
+
+  // Security review 2026-11-30 F-1: an MO with no superseded mark on an open WO never gets the per-mark walk
+  it('MO list badge: only MOs with a superseded open-WO mark are walked; acked info rows drop out', async () => {
+    const { svc, prisma, lineage } = make(MO)
+    ;(prisma.manufacturing_order as any).findMany.mockResolvedValue([
+      { ...MO, id: 7, _count: { assembly_lines: 1, part_lines: 0 } },
+      { ...MO, id: 6, bom_ack_history_id: 40, _count: { assembly_lines: 1, part_lines: 0 } },
+    ])
+    prisma.work_order_mark.findMany.mockImplementation(({ where }: any) => Promise.resolve(where.work_order.mo_id?.in
+      ? [{ work_order: { mo_id: 7 } }]
+      : [{ id: 1, work_order_id: 10, bom_assembly_id: 100, qty_planned: '2', qty_done: null, bom_assembly: { assembly_mark: 'RF7', status: 'INACTIVE', dispatch: { source: 'BOM_UPLOAD', revision: 0 } }, work_order: { wo_code: 'WO-10', status: 'IN_PROGRESS' } }]))
+    const rows = await svc.findAll({})
+    expect(rows.map(r => [r.id, r.bom_update_badge])).toEqual([[7, 2], [6, 0]])
+    expect(lineage.successorOf).toHaveBeenCalledTimes(1)
   })
 
   // Ruling 22 (I4): the list badge = open decisions + info; DONE WOs are never
@@ -809,6 +832,13 @@ describe('ManufacturingOrderService — BOM updates', () => {
     await expect(svc.zoneBomSummary(16, 33)).resolves.toEqual({ assemblies: 2, shop_type: 'PRE_SHOP' })
     lineage.currentZoneBom.mockResolvedValue({ rows: [{ id: 1 }], allFullShop: true, empty: false })
     await expect(svc.zoneBomSummary(16, 33)).resolves.toEqual({ assemblies: 1, shop_type: 'FULL_SHOP' })
+  })
+
+  // Security review 2026-11-30 F-4: a zone of another project is a 400, not a quiet zero
+  it('zone-bom-summary: zone not in the project → 400, BOM never read', async () => {
+    const { svc, lineage } = make(MO)
+    await expect(svc.zoneBomSummary(99, 33)).rejects.toThrow(BadRequestException)
+    expect(lineage.currentZoneBom).not.toHaveBeenCalled()
   })
 })
 

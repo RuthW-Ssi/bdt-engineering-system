@@ -29,7 +29,7 @@ import { planPartRepoint } from '../mark-rename/part-repoint'
 import { uploadNumbersOf } from '../bom-upload/upload-number'
 // MO follows the BOM (2026-11-26, wiki features/mo-bom-sync-plan.md)
 import { BomLineageService, lineRowResolver, newLineageCache } from '../mark-rename/bom-lineage.service'
-import { bomBadge, bomUpdates, cutoffOf, openDecisionCount, BOM_ACK_REASON, type BomUpdates } from './mo-bom-updates'
+import { bomBadges, bomUpdates, cutoffOf, openDecisionCount, BOM_ACK_REASON, type BomUpdates } from './mo-bom-updates'
 import { bomVersionLabel } from './bom-version-label'
 
 /** Pre-shop uploaded on the MO page (revision 0) — the only BOM rows an MO may edit. */
@@ -229,15 +229,9 @@ export class ManufacturingOrderService {
       },
     })
     // BOM update badge (2026-11-26, spec §4; ruling 22) — live ASSEMBLY MOs
-    // only: open decisions + information, zone BOM / renames read once per
-    // call, 5 MOs at a time
-    const cache = newLineageCache()
-    const badges: number[] = []
-    for (let i = 0; i < rows.length; i += 5) {
-      badges.push(...(await Promise.all(rows.slice(i, i + 5).map(r =>
-        r.kind === 'ASSEMBLY' && r.status !== 'CANCELLED' ? bomBadge(this.prisma, this.lineage, r, cache) : 0))))
-    }
-    return rows.map((r, i) => ({
+    // only: open decisions + information, batched (security review F-1)
+    const badges = await bomBadges(this.prisma, this.lineage, rows.filter(r => r.kind === 'ASSEMBLY' && r.status !== 'CANCELLED'))
+    return rows.map((r) => ({
       id: r.id,
       mo_code: r.mo_code,
       status: r.status,
@@ -254,7 +248,7 @@ export class ManufacturingOrderService {
       zone: r.zone ?? null,
       operation_count: r.routing_template?._count.operations ?? 0, // from routing template (ops no longer stored on MO)
       create_date: r.create_date,
-      bom_update_badge: badges[i],
+      bom_update_badge: badges.get(r.id) ?? 0,
     }))
   }
 
@@ -1396,6 +1390,7 @@ export class ManufacturingOrderService {
 
   /** What an MO created now would get: assemblies and type (null = no BOM yet). */
   async zoneBomSummary(projectId: number, zoneId: number): Promise<{ assemblies: number; shop_type: 'PRE_SHOP' | 'FULL_SHOP' | null }> {
+    await this.assertZone(projectId, zoneId) // same scope check as MO create (security review 2026-11-30 F-4)
     const bom = await this.lineage.currentZoneBom(this.prisma, { projectId, zoneId, subZoneId: null })
     return { assemblies: bom.rows.length, shop_type: bom.empty ? null : bom.allFullShop ? 'FULL_SHOP' : 'PRE_SHOP' }
   }
