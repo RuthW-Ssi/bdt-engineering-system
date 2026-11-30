@@ -73,4 +73,28 @@ describe('historyView', () => {
     expect(historyView(row('สร้าง MO (Pre-shop)'))).toMatchObject({ kind: 'create', title: 'สร้าง MO (Pre-shop)' })
     expect(historyView(row('สร้าง WO-IN-26000009 (Operation 000 · 1 mark: BUH1-3 ×2)'))).toMatchObject({ kind: 'wo', title: 'สร้าง WO-IN-26000009 (Operation 000 · 1 mark: BUH1-3 ×2)', lines: [] })
   })
+
+  // MO follows the BOM (2026-11-26): the sync / ack rows are their own kind
+  it('"อัปเดตตาม BOM rev 2: L 6000 → 6100" → kind bomupdate', () => {
+    expect(historyView(row('อัปเดตตาม BOM rev 2: L 6000 → 6100')).kind).toBe('bomupdate')
+    expect(historyView(row('รับทราบ BOM update')).kind).toBe('bomupdate')
+    expect(historyView(row('สร้าง MO จาก BOM Pre-shop rev 1: เพิ่ม BUH1 (ชุด 2)')).kind).toBe('bomupdate')
+    expect(historyView(row('สร้าง MO (Pre-shop)')).kind).toBe('create')
+  })
+
+  it('a BOM update: mark values incl. rev, parts, removed mark and type flip as lines', () => {
+    const v = historyView(row('อัปเดตตาม BOM Full shop upload 3: BUH1 L 6000 → 6100 · BUH1 rev 0 → 1 · BUH1 ลบ p9 · BUH1 p1 profile H300 → H350 · ลบ BUH7 · ประเภท MO: Full shop (เดิม Pre-shop) · Rev.1 → Rev.2'))
+    expect(v.title).toBe('อัปเดตตาม BOM Full shop upload 3')
+    expect(v.groups).toEqual([{ mark: 'BUH1', isNew: false,
+      values: [{ field: 'L', from: '6000', to: '6100' }, { field: 'rev', from: '0', to: '1' }],
+      parts: [{ action: 'remove', part_mark: 'p9', changes: [] }, { action: 'change', part_mark: 'p1', changes: [{ field: 'Profile', from: 'H300', to: 'H350' }] }] }])
+    expect(v.lines).toEqual(['ลบ BUH7', 'ประเภท MO: Full shop (เดิม Pre-shop)', 'Rev.1 → Rev.2'])
+  })
+
+  it('a rename undo shows as plain lines, not a phantom mark card', () => {
+    const v = historyView(row('อัปเดตตาม BOM Full shop upload 1: ยกเลิกจับคู่ชื่อ mark TC-OLD7 กับ TC-CO3 · ลบ TC-OLD7'))
+    expect(v.kind).toBe('bomupdate')
+    expect(v.groups).toEqual([])
+    expect(v.lines).toEqual(['ยกเลิกจับคู่ชื่อ mark TC-OLD7 กับ TC-CO3', 'ลบ TC-OLD7'])
+  })
 })

@@ -1,7 +1,9 @@
-import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common'
+import { BadRequestException, ConflictException, Injectable, Logger, NotFoundException } from '@nestjs/common'
 import { Prisma } from '@prisma/client'
 import { PrismaService } from '../../prisma/prisma.service'
 import { BomDiffService, slotAwareWhere } from './bom-diff.service'
+import { MoBomSyncService } from '../manufacturing-orders/mo-bom-sync.service'
+import { afterBomChange } from './after-bom-change'
 import { ProgressChangeLogService } from '../projects/progress-change-log.service'
 import { splitDisappeared, suggestAssemblies, suggestParts, type AsmRow, type PartRow } from '../mark-rename/rename-candidates'
 import { dataSetOf, paintSetEqual, PROGRESS_DEFAULTS, restoreProgress, revCarryOf, snapshotProgress, undoBlockReason, type Carried, type PaintSnap, type RenameDataSet, type Snapshot } from '../mark-rename/rename-carry'
@@ -37,8 +39,9 @@ const paintText = (p: { material?: { name: string } | null; layers: number } | u
  *  The user confirms every pair; the system never pairs on its own. */
 @Injectable()
 export class MarkRenameService {
+  private readonly logger = new Logger(MarkRenameService.name)
   private readonly progressDiff: ProgressChangeLogService
-  constructor(private readonly prisma: PrismaService, private readonly diff: BomDiffService) {
+  constructor(private readonly prisma: PrismaService, private readonly diff: BomDiffService, private readonly moSync: MoBomSyncService) {
     this.progressDiff = new ProgressChangeLogService(prisma)
   }
 
@@ -176,6 +179,7 @@ export class MarkRenameService {
       if (e instanceof Prisma.PrismaClientKnownRequestError && e.code === 'P2002') throw new ConflictException('มีคนจับคู่ชื่อนี้ไปแล้ว — ปิดหน้านี้แล้วเปิดใหม่')
       throw e
     }
+    await afterBomChange(this.moSync, { projectId: s.d.project_id, zoneId: s.d.zone_id, subZoneId: s.d.sub_zone_id }, userName, this.logger)
     return this.list(dispatchId)
   }
 
@@ -260,6 +264,8 @@ export class MarkRenameService {
         changes: [{ field: r.kind === 'ASSEMBLY' ? 'ชื่อ mark' : 'ชื่อ part', old: r.to_mark, new: r.from_mark }, ...changes] as unknown as Prisma.InputJsonValue,
       } })
     })
+    await afterBomChange(this.moSync, { projectId: r.project_id, zoneId: r.zone_id, subZoneId: r.sub_zone_id }, userName, this.logger,
+      r.kind === 'ASSEMBLY' ? { from: r.from_mark, to: r.to_mark } : undefined)
     return this.list(dispatchId)
   }
 

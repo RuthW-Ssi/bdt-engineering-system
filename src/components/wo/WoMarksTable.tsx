@@ -267,7 +267,7 @@ export function WoMarksTable({
       await onRemove(removeTarget.bom_assembly_id, body)
       setRemoveTarget(null)
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : 'Failed to remove mark.')
+      setActionError(getErrorMessage(err, 'Failed to remove mark.'))
     }
   }
 
@@ -278,7 +278,7 @@ export function WoMarksTable({
       await onAcceptVersion(acceptTarget.mark.bom_assembly_id, body)
       setAcceptTarget(null)
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : 'Failed to accept the new version.')
+      setActionError(getErrorMessage(err, 'Failed to accept the new version.'))
     }
   }
 
@@ -681,10 +681,11 @@ function MarkHistory({ rows, loading }: { rows: MarkHistoryRow[]; loading: boole
   )
 }
 
-function RemoveMarkModal({
+/** Also used by the MO page's BOM update modal (2026-11-26) — hence the narrow `mark`. */
+export function RemoveMarkModal({
   mark, isPending, onClose, onSubmit,
 }: {
-  mark: WoMark
+  mark: Pick<WoMark, 'qty_done'> & { bom_assembly: { assembly_mark: string } }
   isPending: boolean
   onClose: () => void
   onSubmit: (body: { reason: string; qty_qc_passed?: number; qty_rework?: number; qty_renew?: number }) => void
@@ -745,10 +746,9 @@ function AcceptVersionModal({
   const [applyToOthers, setApplyToOthers] = useState(false)
 
   const qtyDone = mark.qty_done != null ? Number(mark.qty_done) : 0
-  const qtyDelta = bom.delta_types.includes('QTY_CHANGED')
-    ? (bom.delta_details as { qty?: { from: number; to: number } } | null)?.qty
-    : undefined
-  const needsBreakdown = qtyDelta != null && qtyDone > qtyDelta.to
+  // Accept keeps the WO's own qty (decision 14, 2026-11-26) — the server asks for
+  // the breakdown when qty_done exceeds THAT, never the BOM's new qty.
+  const needsBreakdown = qtyDone > Number(mark.qty_planned)
   const canSubmit = !needsBreakdown || qcBreakdownValid(breakdown, qtyDone)
 
   function handleSubmit() {

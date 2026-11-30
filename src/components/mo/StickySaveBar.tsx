@@ -14,7 +14,7 @@ export function StickySaveBar({
 }: {
   typeLabel: string | null // MO type (replaced the mark prefix, 2026-10-07)
   assemblyCount: number
-  totalQty: number
+  totalQty: number | null // null = not known yet (a new MO takes its qty from the BOM)
   routingName: string | null
   canSave: boolean
   saving: boolean
@@ -30,7 +30,7 @@ export function StickySaveBar({
       <div style={{ fontSize: 12, color: '#666', display: 'flex', gap: 18 }}>
         <span>MO type: <strong style={{ color: '#1A1A1A' }}>{typeLabel ?? '—'}</strong></span>
         <span>Assemblies: <strong style={{ color: '#1A1A1A' }}>{assemblyCount}</strong></span>
-        <span>Total qty: <strong style={{ color: '#1A1A1A' }}>{totalQty}</strong></span>
+        {totalQty != null && <span>Total qty: <strong style={{ color: '#1A1A1A' }}>{totalQty}</strong></span>}
         <span>Routing: <strong style={{ color: '#1A1A1A' }}>{routingName ?? '—'}</strong></span>
       </div>
       <div className="flex items-center gap-2">

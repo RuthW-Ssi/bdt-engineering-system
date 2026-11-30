@@ -1,9 +1,11 @@
-import { BadRequestException, ConflictException, Injectable } from '@nestjs/common'
+import { BadRequestException, ConflictException, Injectable, Logger } from '@nestjs/common'
 import { Prisma } from '@prisma/client'
 import { PrismaService } from '../../prisma/prisma.service'
 import { PreshopService } from '../manufacturing-orders/preshop/preshop.service'
 import type { PreshopAssembly } from '../manufacturing-orders/preshop/preshop-pdf-parser'
 import { XlsxParserService } from './xlsx-parser.service'
+import { MoBomSyncService } from '../manufacturing-orders/mo-bom-sync.service'
+import { afterBomChange } from './after-bom-change'
 import { assertZoneMode, type UploadMode } from './zone-mode'
 
 // Pre-shop at the BOM page (2026-11-23, wiki features/bom-preshop-upload-plan).
@@ -23,10 +25,12 @@ const n = (v: Prisma.Decimal | null) => (v == null ? null : Number(v))
 
 @Injectable()
 export class BomPreshopService {
+  private readonly logger = new Logger(BomPreshopService.name)
   constructor(
     private readonly prisma: PrismaService,
     private readonly preshop: PreshopService,
     private readonly xlsx: XlsxParserService,
+    private readonly moSync: MoBomSyncService,
   ) {}
 
   private where(scope: PreshopScope) {
@@ -96,7 +100,7 @@ export class BomPreshopService {
    *  after that, refuse with 409 + the latest revision so the Engineer sees what changed and decides;
    *  `overwrite` = they saw it and chose to save on top (2026-11-23, Tao). */
   async save(
-    scope: PreshopScope, assemblies: PreshopAssembly[], userId: number,
+    scope: PreshopScope, assemblies: PreshopAssembly[], userId: number, userName: string,
     opts: { baseRevision?: number | null; overwrite?: boolean; uploadMode?: UploadMode } = {},
   ): Promise<{ dispatch_id: number; revision: number }> {
     const uploadMode = opts.uploadMode ?? 'combined'
@@ -127,7 +131,7 @@ export class BomPreshopService {
       if (!sub) throw new BadRequestException('Sub-zone นี้ไม่ได้อยู่ใน zone ที่เลือก')
     }
 
-    return this.prisma.$transaction(async (tx) => {
+    const saved = await this.prisma.$transaction(async (tx) => {
       // two saves for one zone at the same moment would both read the same "previous" revision
       await tx.$queryRaw`SELECT 1 FROM (SELECT pg_advisory_xact_lock(${BOM_PRESHOP_LOCK}::int, ${scope.zone_id}::int)) l`
       const prev = await tx.bom_dispatch.findFirst({ where: this.where(scope), orderBy: { id: 'desc' }, select: { id: true, revision: true } })
@@ -152,5 +156,7 @@ export class BomPreshopService {
       const created = await tx.bom_dispatch.findFirst({ where: { ...this.where(scope), revision }, orderBy: { id: 'desc' }, select: { id: true } })
       return { dispatch_id: created!.id, revision }
     })
+    await afterBomChange(this.moSync, { projectId: scope.project_id, zoneId: scope.zone_id, subZoneId: scope.sub_zone_id ?? null }, userName, this.logger)
+    return saved
   }
 }

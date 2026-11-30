@@ -58,7 +58,8 @@ export class PreshopAssemblyDto {
 }
 
 export class CreateMoDto {
-  // MO type replaces the mark-prefix choice (2026-10-07). Default FULL_SHOP.
+  // Ignored since 2026-11-26 — the MO type follows the zone's BOM. Still
+  // accepted so an older page doesn't fail.
   @IsOptional()
   @IsIn(['FULL_SHOP', 'PRE_SHOP'])
   shop_type?: 'FULL_SHOP' | 'PRE_SHOP'
@@ -69,12 +70,12 @@ export class CreateMoDto {
   @Length(1, 10)
   primary_mark_prefix_code?: string
 
-  // PRE_SHOP upload scope — the PRE_SHOP BOM dispatch is created here.
+  // The MO's zone — its lines are the zone's current BOM (required, checked in the service).
   @IsOptional() @IsInt() @IsPositive() project_id?: number
   @IsOptional() @IsInt() @IsPositive() zone_id?: number
   @IsOptional() @IsInt() @IsPositive() sub_zone_id?: number | null
 
-  // PRE_SHOP only: assemblies from a Dispatch Note / pre-shop drawing upload.
+  // Ignored since 2026-11-26 — pre-shop is uploaded on the BOM page.
   @IsOptional()
   @IsArray()
   @ArrayMaxSize(2000)
@@ -97,12 +98,12 @@ export class CreateMoDto {
   @IsISO8601()
   plan_finish?: string
 
-  // Assemblies picked from the BOM (FULL_SHOP; PRE_SHOP may add them too). At
-  // least one line overall — checked in the service.
+  // Ignored since 2026-11-26 — the MO takes every current assembly of its zone.
+  @IsOptional()
   @IsArray()
   @ValidateNested({ each: true })
   @Type(() => MoAssemblyLineInputDto)
-  assembly_lines: MoAssemblyLineInputDto[]
+  assembly_lines?: MoAssemblyLineInputDto[]
 
   // Save Draft (false/omitted) vs Save + Confirm (true) — P3 lifecycle
   @IsOptional()

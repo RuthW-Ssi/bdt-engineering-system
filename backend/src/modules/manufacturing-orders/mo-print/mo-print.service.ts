@@ -348,7 +348,7 @@ export class MoPrintService {
     if (!mo) throw new NotFoundException(`MO ${moId} not found`)
 
     const lines = await this.prisma.mo_assembly_line.findMany({
-      where: { mo_id: moId },
+      where: { mo_id: moId, removed_at: null }, // dropped by the BOM (2026-11-26) — not printed
       orderBy: { line_seq: 'asc' },
       include: {
         bom_assembly: {
