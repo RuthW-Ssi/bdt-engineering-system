@@ -14,6 +14,7 @@ import { assertZoneMode } from './zone-mode'
 import { MoBomSyncService } from '../manufacturing-orders/mo-bom-sync.service'
 import { afterBomChange } from './after-bom-change'
 import { decideParts, decideRevs, partConflicts, type PartConflict, finalizeRevs, partLine, reviewRows, snapshot, snapshotsFromUpload, type DnRev, type PartReviewRow, type PrevMark, type PrevPart, type RevDecision, type RevEdit, type RevRow } from './mark-rev'
+import { MarkRenameService, type RenamePairInput } from './mark-rename.service'
 import { SEPARATE_DOC_TYPES, dnSlotOf, isDispatchNote } from './filename-classifier'
 import type { BomDocType } from './filename-classifier'
 import { parseNcDetail } from './nc-parser'
@@ -158,6 +159,7 @@ export class BomUploadService {
     private readonly matching: BomMatchingService,
     private readonly diffService: BomDiffService,
     private readonly moSync: MoBomSyncService,
+    private readonly renames: MarkRenameService,
   ) {}
 
   // ─── Upload ──────────────────────────────────────────────────
@@ -170,7 +172,7 @@ export class BomUploadService {
     subZoneId: number | null,
     uid: number,
     uploadMode: 'combined' | 'separate' = 'combined',
-    opts: { revs?: RevEdit[]; baseDispatchId?: number | null; userName?: string } = {},
+    opts: { revs?: RevEdit[]; baseDispatchId?: number | null; userName?: string; renames?: RenamePairInput[] } = {},
   ) {
     // 1–2. Validate + parse everything (fail fast before any I/O) — same path as preview
     const prep = this.prepare(files, ncFiles, uploadMode)
@@ -458,10 +460,25 @@ export class BomUploadService {
       // never touches work_order state any more. See WorkOrdersService for the
       // per-mark warning/accept/remove-mark flow that replaces the old auto-hold.
 
+      // Rename pairs from the review page (QA-05, 2026-11-30): paired BEFORE the MO
+      // sync so the MO History says "renamed" once, not "removed" then "renamed".
+      // A failed pairing never fails the upload — the user can pair on the BOM page.
+      let renamesSaved: boolean | undefined
+      if (opts.renames?.length) {
+        try {
+          await this.renames.pair(dispatchId, opts.renames, uid, opts.userName ?? `uid:${uid}`, { sync: false })
+          renamesSaved = true
+        } catch (err) {
+          renamesSaved = false
+          this.logger.warn(`Rename pairing after upload ${dispatchId} failed: ${err instanceof Error ? err.message : String(err)}`)
+        }
+      }
+
       // The zone's MO follows the BOM: sync after the commit, in its own transaction;
       // a sync failure is logged and never fails the upload.
       await afterBomChange(this.moSync, { projectId, zoneId, subZoneId }, opts.userName ?? `uid:${uid}`, this.logger)
-      return this.findOne(dispatchId)
+      const saved = await this.findOne(dispatchId)
+      return renamesSaved === undefined ? saved : { ...saved, renames_saved: renamesSaved }
     } catch (err) {
       // Rollback: delete saved files
       for (const { key } of savedKeys) {
