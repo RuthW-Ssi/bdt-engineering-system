@@ -789,6 +789,7 @@ describe('bulkUpdateAssemblyProgress', () => {
 
 // 2026-09-29 — department-scoped sections: BDP = Fabrication, BSC = Material
 // Payment/Transport, BCD = Erection, admin = all, anyone else = view-only.
+// (2026-12-03: BCD now edits every section — see progress-department.ts.)
 describe('progress edits — department sections', () => {
   const makeSingle = (current: Record<string, unknown> | null = null) => {
     const upsert = jest.fn().mockResolvedValue({ ...EMPTY, assembly_id: 1, write_uid: 1, write_date: D })

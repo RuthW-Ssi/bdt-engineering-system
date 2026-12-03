@@ -12,15 +12,17 @@ import { FAB_STAGES } from './progress-shared'
 //   2026-09-30: the Plan/Actual dates of Fabrication, Transport and
 //   Erection became their own groups, editable by the section owner AND
 //   BCD (user request).
+//   2026-12-03: BCD (Project Control) edits every group — %, loaded pcs
+//   and erected pcs too (user request).
 export const PROGRESS_GROUPS = [
-  { key: 'fabrication', label: 'Fabrication', departments: ['BDP'], fields: [...FAB_STAGES] as string[] },
+  { key: 'fabrication', label: 'Fabrication', departments: ['BDP', 'BCD'], fields: [...FAB_STAGES] as string[] },
   { key: 'fab_dates', label: 'Fabrication dates', departments: ['BDP', 'BCD'],
     fields: ['fab_plan_finish_date', 'fab_actual_finish_date'] },
   { key: 'payment', label: 'Material Payment', departments: ['BCD'], fields: ['payment_status'] },
-  { key: 'transport', label: 'Transport', departments: ['BSC'], fields: ['loaded_pcs'] },
+  { key: 'transport', label: 'Transport', departments: ['BSC', 'BCD'], fields: ['loaded_pcs'] },
   { key: 'transport_dates', label: 'Transport dates', departments: ['BSC', 'BCD'],
     fields: ['plan_load_date', 'actual_load_date'] },
-  { key: 'erection', label: 'Erection', departments: ['BTC'], fields: ['erected_pcs'] },
+  { key: 'erection', label: 'Erection', departments: ['BTC', 'BCD'], fields: ['erected_pcs'] },
   { key: 'erection_dates', label: 'Erection dates', departments: ['BTC', 'BCD'],
     fields: ['erection_plan_finish_date', 'erection_actual_finish_date'] },
 ] as const
