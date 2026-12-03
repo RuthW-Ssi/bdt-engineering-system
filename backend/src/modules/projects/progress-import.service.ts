@@ -146,7 +146,9 @@ export class ProgressImportService {
     const sheetNames = sanitizeSheetNames(zones.map(z => z.label))
     const zoneBySheetName = new Map(zones.map((z, i) => [sheetNames[i], z]))
 
-    const workbook = XLSX.read(buffer, { type: 'buffer', cellDates: true })
+    // No cellDates: in Asia/Bangkok it turns 2026-12-15 into Dec 14 23:59:56.
+    // Date cells stay serial numbers and parseDateCell decodes them exactly.
+    const workbook = XLSX.read(buffer, { type: 'buffer' })
 
     const metaSheet = workbook.Sheets[META_SHEET_NAME]
     if (!metaSheet) throw new BadRequestException('This file has no _meta sheet — it was not exported from this system.')
@@ -281,16 +283,11 @@ function assertRowsAllowed(role: string | null, rows: ParsedRow[]): void {
   assertDepartmentCanEdit(role, [...new Set(rows.flatMap(r => r.diff.map(d => d.field)))])
 }
 
-// A date cell comes back in one of three shapes: the "YYYY-MM-DD" text the
-// export writes, a JS Date (cellDates: true, when Excel turned a typed date
-// into a real date cell), or a bare serial number. All map to UTC midnight
-// of that calendar day, the same way the app stores a typed date.
+// A date cell comes back as the "YYYY-MM-DD" text the export writes, or as
+// a serial number when Excel turned a typed date into a real date cell.
+// Both map to UTC midnight of that calendar day, the same way the app
+// stores a typed date.
 function parseDateCell(raw: unknown): Date | null {
-  if (raw instanceof Date) {
-    if (Number.isNaN(raw.getTime())) return null
-    // xlsx builds the Date from local-time parts — read them back the same way.
-    return new Date(Date.UTC(raw.getFullYear(), raw.getMonth(), raw.getDate()))
-  }
   if (typeof raw === 'number') {
     const p = XLSX.SSF.parse_date_code(raw)
     return p ? new Date(Date.UTC(p.y, p.m - 1, p.d)) : null

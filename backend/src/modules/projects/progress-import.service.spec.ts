@@ -306,8 +306,19 @@ describe('ProgressImportService — 2026-12-03 restore', () => {
     )
   })
 
+  // A date cell Excel saved (numeric serial + date format) — with cellDates
+  // xlsx turned 2026-12-15 into "Dec 14 23:59:56" in Asia/Bangkok (live bug).
+  it('imports a date-formatted Excel cell as its own calendar day', async () => {
+    const svc = makeService(makePrisma())
+    const buffer = buildWorkbookBuffer('0X220', [{ name: 'Zone-A', rows: [baseRow('TC-CO1')] }])
+    const wb = XLSX.read(buffer, { type: 'buffer' })
+    wb.Sheets['Zone-A'][XLSX.utils.encode_cell({ r: 4, c: FAB_PLAN_IDX })] = { t: 'n', v: 46371, z: 'yyyy-mm-dd' }
+    const edited = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' }) as Buffer
+    const result = await svc.previewImport('0X220', edited, 'BCD')
+    expect(result.changes).toEqual([{ zone: 'Zone-A', mark: 'TC-CO1', field: 'fab_plan_finish_date', old: null, new: '2026-12-15' }])
+  })
+
   it.each([
-    ['a JS Date cell', new Date(Date.UTC(2026, 11, 10))],
     ['an Excel serial number', 46366],
     ['a YYYY-MM-DD string', '2026-12-10'],
   ])('imports %s as the same calendar day', async (_label, cell) => {
