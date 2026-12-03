@@ -141,7 +141,7 @@ describe('ProgressHistoryService.rollback', () => {
       progress_change_entry: { findMany, createMany: jest.fn() },
     })
     const svc = makeService(prisma)
-    await expect(svc.rollback('0X220', 1, 7, false, 'BCD')).rejects.toThrow(ForbiddenException)
+    await expect(svc.rollback('0X220', 1, 7, false, 'BSC')).rejects.toThrow(ForbiddenException)
     expect(findMany).not.toHaveBeenCalled() // conflict detection never ran
   })
 
@@ -154,7 +154,7 @@ describe('ProgressHistoryService.rollback', () => {
       bom_assembly_progress: { findUnique: jest.fn().mockResolvedValue({ cut: 80 }), upsert: jest.fn().mockResolvedValue({}) },
     })
     const svc = makeService(prisma)
-    await expect(svc.rollback('0X220', 1, 7, true, 'BCD')).rejects.toThrow(ForbiddenException)
+    await expect(svc.rollback('0X220', 1, 7, true, 'BSC')).rejects.toThrow(ForbiddenException)
     expect(prisma.bom_assembly_progress.upsert).not.toHaveBeenCalled()
   })
 

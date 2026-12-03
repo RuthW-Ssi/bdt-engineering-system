@@ -12,7 +12,7 @@ describe('PROGRESS_GROUPS', () => {
 describe('editableGroups', () => {
   it.each([
     ['BDP', ['fabrication', 'fab_dates']],
-    ['BCD', ['fab_dates', 'payment', 'transport_dates', 'erection_dates']],
+    ['BCD', ['fabrication', 'fab_dates', 'payment', 'transport', 'transport_dates', 'erection', 'erection_dates']],
     ['BSC', ['transport', 'transport_dates']],
     ['BTC', ['erection', 'erection_dates']],
     [' bdp ', ['fabrication', 'fab_dates']],
@@ -42,10 +42,9 @@ describe('assertDepartmentCanEdit', () => {
     ])).not.toThrow()
   })
 
-  it('does not let BCD edit the owners\' work (%, loaded, erected)', () => {
-    expect(() => assertDepartmentCanEdit('BCD', ['cut'])).toThrow(/Fabrication \(/)
-    expect(() => assertDepartmentCanEdit('BCD', ['loaded_pcs'])).toThrow(/Transport \(/)
-    expect(() => assertDepartmentCanEdit('BCD', ['erected_pcs'])).toThrow(/Erection \(/)
+  // 2026-12-03 — BCD (Project Control) edits every field, owners' work too.
+  it('lets BCD edit every field', () => {
+    expect(() => assertDepartmentCanEdit('BCD', [...AUDITABLE_FIELDS])).not.toThrow()
   })
 
   it('does not let an owner edit another section\'s dates', () => {
