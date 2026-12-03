@@ -7,6 +7,9 @@ import { clampPct, clampPcs, effectiveQty, PAYMENT_STATUSES, buildProgressCreate
 import { ProgressChangeLogService, type AuditableField, type DiffEntry } from './progress-change-log.service'
 import { assertDepartmentCanEdit } from './progress-department'
 
+// Far above any real zone (hundreds of marks); guards memory on a crafted file.
+const MAX_SHEET_ROWS = 20000
+
 const MARK_COL_INDEX = PROGRESS_EXPORT_COLUMNS.findIndex(c => c.kind === 'mark') // 0-indexed
 
 // Structural header checks — {file row, file column} -> expected text.
@@ -82,33 +85,40 @@ export class ProgressImportService {
     const touched = rows.filter(r => r.diff.length > 0)
     if (!touched.length) return { batchId: null, updated: 0 }
 
-    const batchId = await this.prisma.$transaction(async tx => {
-      assertRowsAllowed(role, touched)
+    // The preview diff was computed outside this transaction. Re-read each
+    // row here and decide again — department check and what to write both
+    // use the row as it is now, and only fields whose value changes are
+    // written (2026-12-03 security review).
+    const result = await this.prisma.$transaction(async tx => {
+      const changed: ParsedRow[] = []
       for (const row of touched) {
-        // Cast once here — row.fields is deliberately `unknown`-valued
-        // (built dynamically from mixed-type Excel cells); every value in
-        // it already passed parseCell's per-kind validation before being
-        // set, so handing it to Prisma as `any` is safe, same latitude the
-        // "plain-interface DTO" pattern elsewhere in this module already takes.
+        const current = await tx.bom_assembly_progress.findUnique({ where: { assembly_id: row.assemblyId } })
+        const diff = this.changeLog.computeDiff(current, row.fields)
+        if (diff.length) changed.push({ ...row, diff })
+      }
+      assertRowsAllowed(role, changed)
+      for (const row of changed) {
+        // Every value already passed parseCell's per-kind validation.
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        const fields = row.fields as Record<string, any>
+        const fields = Object.fromEntries(row.diff.map(d => [d.field, row.fields[d.field]])) as Record<string, any>
         await tx.bom_assembly_progress.upsert({
           where: { assembly_id: row.assemblyId },
           create: { assembly_id: row.assemblyId, ...buildProgressCreateDefaults(fields, userId) },
           update: { ...fields, write_uid: userId, write_date: new Date() },
         })
       }
+      if (!changed.length) return { batchId: null, updated: 0 }
       const { batchId } = await this.changeLog.logBatch(tx, {
         projectId: project.id,
         source: 'import',
         fileName,
         userId,
-        rows: touched.map(r => ({ assemblyId: r.assemblyId, diff: r.diff })),
+        rows: changed.map(r => ({ assemblyId: r.assemblyId, diff: r.diff })),
       })
-      return batchId
+      return { batchId, updated: changed.length }
     })
 
-    return { batchId, updated: touched.length }
+    return result
   }
 
   private async findProjectOrThrow(projectCode: string) {
@@ -154,6 +164,18 @@ export class ProgressImportService {
     for (const [sheetName, zone] of zoneBySheetName) {
       const sheet = workbook.Sheets[sheetName]
       if (!sheet) continue // no sheet for this zone in the upload — not an error, just nothing to do
+      // Size gate BEFORE decoding cells — a crafted !ref must not make
+      // sheet_to_json allocate millions of rows/columns.
+      const range = XLSX.utils.decode_range(sheet['!ref'] ?? 'A1')
+      const refWidth = range.e.c - range.s.c + 1
+      if (refWidth > totalCols) {
+        throw new BadRequestException(
+          `Sheet '${sheetName}': expected ${totalCols} columns, found ${refWidth}. This file may be from an older export — export again and edit that copy.`,
+        )
+      }
+      if (range.e.r + 1 > MAX_SHEET_ROWS) {
+        throw new BadRequestException(`Sheet '${sheetName}' has too many rows (max ${MAX_SHEET_ROWS}). Export again and edit that copy.`)
+      }
       const aoa = XLSX.utils.sheet_to_json<unknown[]>(sheet, { header: 1, defval: null })
       const width = Math.max(0, ...aoa.slice(0, HEADER_ROWS).map(r => (r as unknown[])?.length ?? 0))
       if (width !== totalCols) {

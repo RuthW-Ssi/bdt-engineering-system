@@ -352,3 +352,41 @@ describe('ProgressImportService — 2026-12-03 restore', () => {
     expect(prisma.progress_change_batch.create).not.toHaveBeenCalled()
   })
 })
+
+// 2026-12-03 security review — confirm must decide on the row as it is at
+// write time, write only changed fields, and refuse oversized sheets.
+describe('ProgressImportService — confirm safety', () => {
+  const ERECTED_IDX = IDX_OF(c => c.field === 'erected_pcs')
+
+  it('re-checks inside the transaction: a field someone else changed after preview is a new change, department-checked', async () => {
+    const findUnique = jest.fn()
+      .mockResolvedValueOnce({ cut: 3, erected_pcs: 0, payment_status: 'Not Disbursed' }) // parse
+      .mockResolvedValueOnce({ cut: 3, erected_pcs: 2, payment_status: 'Not Disbursed' }) // in transaction
+    const prisma = makePrisma({ bom_assembly_progress: { findUnique, upsert: jest.fn() } })
+    const svc = makeService(prisma)
+    const buffer = buildWorkbookBuffer('0X220', [{ name: 'Zone-A', rows: [baseRow('TC-CO1', { [CUT_IDX]: 80, [ERECTED_IDX]: 0 })] }])
+    await expect(svc.confirmImport('0X220', buffer, 'f.xlsx', 1, 'BDP')).rejects.toThrow(/Erection/)
+    expect(prisma.bom_assembly_progress.upsert).not.toHaveBeenCalled()
+  })
+
+  it('writes only the fields whose value changes', async () => {
+    const prisma = makePrisma()
+    const svc = makeService(prisma)
+    const buffer = buildWorkbookBuffer('0X220', [{ name: 'Zone-A', rows: [baseRow('TC-CO1', { [CUT_IDX]: 80 })] }])
+    await svc.confirmImport('0X220', buffer, 'f.xlsx', 1, 'admin')
+    const { update } = prisma.bom_assembly_progress.upsert.mock.calls[0][0]
+    expect(update.cut).toBe(80)
+    expect(update).not.toHaveProperty('payment_status')
+  })
+
+  it('rejects a sheet whose range is far taller than any export', async () => {
+    const svc = makeService(makePrisma())
+    const wb = XLSX.utils.book_new()
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([['project_code', '0X220']]), META_SHEET_NAME)
+    const sheet = XLSX.utils.aoa_to_sheet([...buildHeaderRows(), baseRow('TC-CO1')])
+    sheet['!ref'] = `A1:${XLSX.utils.encode_col(TOTAL_COLS - 1)}50000`
+    XLSX.utils.book_append_sheet(wb, sheet, 'Zone-A')
+    const buffer = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' }) as Buffer
+    await expect(svc.previewImport('0X220', buffer, 'admin')).rejects.toThrow(/too many rows/)
+  })
+})
