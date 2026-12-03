@@ -318,7 +318,34 @@ export async function getProgressHistoryBatch(projectCode: string, batchId: numb
 }
 
 export async function rollbackProgressBatch(projectCode: string, batchId: number, force: boolean): Promise<ProgressRollbackResult> {
-  return (await apiClient.post(`/projects/${projectCode}/progress/history/${batchId}/rollback`, null, {
+  return (await apiClient.post(`/projects/${projectCode}/progress/history/${batchId}/rollback`, {}, {
     params: force ? { force: 'true' } : undefined,
+  })).data
+}
+
+// Excel import (restored 2026-12-03) — only a file exported from this page.
+export interface ProgressImportSkip { zone: string; mark: string; field: string; rawValue: unknown; reason: string }
+export interface ProgressImportUnmatched { zone: string; mark: string }
+export interface ProgressImportResult {
+  changes: ProgressImportChange[]
+  unmatchedMarks: ProgressImportUnmatched[]
+  skippedCells: ProgressImportSkip[]
+}
+
+function importForm(file: File) {
+  const formData = new FormData()
+  formData.append('file', file)
+  return formData
+}
+
+export async function previewProgressImport(projectCode: string, file: File): Promise<ProgressImportResult> {
+  return (await apiClient.post(`/projects/${projectCode}/progress/import/preview`, importForm(file), {
+    headers: { 'Content-Type': 'multipart/form-data' },
+  })).data
+}
+
+export async function confirmProgressImport(projectCode: string, file: File): Promise<{ batchId: number | null; updated: number }> {
+  return (await apiClient.post(`/projects/${projectCode}/progress/import/confirm`, importForm(file), {
+    headers: { 'Content-Type': 'multipart/form-data' },
   })).data
 }
