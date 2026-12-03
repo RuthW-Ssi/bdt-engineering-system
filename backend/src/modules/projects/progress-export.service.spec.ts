@@ -121,6 +121,32 @@ describe('ProgressExportService.exportProgress', () => {
     expect(row4[PAYMENT_STATUS_COL - 1]).toBe('สถานะการเบิกเงิน')
   })
 
+  // 2026-12-03 — the 3 dates the app tracks but the export never carried.
+  it('exports Fab Plan/Actual Finish and Plan Erection dates in their groups', async () => {
+    const progress = {
+      fab_plan_finish_date: new Date('2026-12-10T00:00:00Z'), fab_actual_finish_date: new Date('2026-12-11T00:00:00Z'),
+      erection_plan_finish_date: new Date('2026-12-20T00:00:00Z'), loaded_pcs: 0, erected_pcs: 0, payment_status: 'Not Disbursed',
+    }
+    const prisma = makePrisma({
+      bom_assembly: {
+        findMany: jest.fn().mockResolvedValue([
+          { assembly_mark: 'TC-CO1', name: 'COLUMN', weight_kg: 100, qty: 2, surface_area_m2: null, length_mm: null, width_mm: null, height_mm: null, progress, dispatch: { zone_id: 10 } },
+        ]),
+      },
+    })
+    const { buffer } = await new ProgressExportService(prisma).exportProgress('0X220')
+    const wb = await readBack(buffer)
+    const row4 = (wb.getWorksheet('Zone-A')!.getRow(4).values as unknown[]).slice(1)
+    const qcFinal = row4.indexOf('QC Final Inspection')
+    expect(row4.slice(qcFinal, qcFinal + 3)).toEqual(['QC Final Inspection', 'Plan Finish', 'Actual Finish'])
+    const erectedPcs = row4.indexOf('Erection by Pcs.')
+    expect(row4.slice(erectedPcs, erectedPcs + 3)).toEqual(['Erection by Pcs.', 'Plan Erection', 'Actual Erection'])
+    const dataRow = (wb.getWorksheet('Zone-A')!.getRow(DATA_START_ROW).values as unknown[]).slice(1)
+    expect(dataRow[qcFinal + 1]).toBe('2026-12-10')
+    expect(dataRow[qcFinal + 2]).toBe('2026-12-11')
+    expect(dataRow[erectedPcs + 1]).toBe('2026-12-20')
+  })
+
   it('data starts at DATA_START_ROW; an assembly with no progress row yet exports blank cells, not zeros', async () => {
     const prisma = makePrisma({
       bom_assembly: {
@@ -166,9 +192,10 @@ describe('ProgressExportService.exportProgress', () => {
     // sole row in its zone -> its weighted contribution equals the zone total (100%)
     expect(dataRow[SUM_PROGRESS_COL]).toBe(100) // 'Progress Overall (%)' is the very next column
     // erected 1 of qty 2 -> 50%
-    expect(dataRow[ERECTED_PCS_COL]).toBeUndefined() // Actual Erection (date), blank here
-    expect(dataRow[ERECTED_PCS_COL + 1]).toBe(50) // 'Erection by Weight (kg.)' = weight*erected/qty = 100*1/2=50
-    expect(dataRow[ERECTED_PCS_COL + 2]).toBe(50) // 'Progress % by Pcs' = erected/qty = 1/2 = 50%
+    expect(dataRow[ERECTED_PCS_COL]).toBeUndefined() // Plan Erection (date), blank here
+    expect(dataRow[ERECTED_PCS_COL + 1]).toBeUndefined() // Actual Erection (date), blank here
+    expect(dataRow[ERECTED_PCS_COL + 2]).toBe(50) // 'Erection by Weight (kg.)' = weight*erected/qty = 100*1/2=50
+    expect(dataRow[ERECTED_PCS_COL + 3]).toBe(50) // 'Progress % by Pcs' = erected/qty = 1/2 = 50%
   })
 
   it('fills match the legacy sheet\'s own colors: gray header, green on hand-tracked cells', async () => {
