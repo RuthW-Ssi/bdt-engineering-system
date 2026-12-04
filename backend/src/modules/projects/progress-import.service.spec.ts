@@ -228,18 +228,42 @@ describe('ProgressImportService.previewImport', () => {
     expect(result.changes).toEqual([]) // the invalid cell itself never became a change
   })
 
-  it('a blank editable cell is a no-op, not written as a change even when the field currently has a value', async () => {
+  // Blank number cell = 0 (2026-12-04): empty, '' and spaces alike; dates and
+  // status stay a no-op when blank.
+  it.each([['empty', null], ['empty string', ''], ['spaces', '   ']])('a blank (%s) number cell is 0 — it overwrites a stored value', async (_label, blank) => {
     const prisma = makePrisma({
-      bom_assembly_progress: { findUnique: jest.fn().mockResolvedValue({ cut: 50 }), upsert: jest.fn() },
+      bom_assembly_progress: { findUnique: jest.fn().mockResolvedValue({ cut: 50, erected_pcs: 2, payment_status: 'Paid', fab_plan_finish_date: new Date('2026-12-10T00:00:00Z') }), upsert: jest.fn() },
     })
     const svc = makeService(prisma)
-    // baseRow's cut cell left as the row's real value 3, but let's explicitly
-    // null it to simulate "blank in the file" against a row that currently
-    // has cut=50 in the DB — must NOT diff to null.
-    const buffer = buildWorkbookBuffer('0X220', [{ name: 'Zone-A', rows: [baseRow('TC-CO1', { [CUT_IDX]: null })] }])
-
+    const ERECTED = PROGRESS_EXPORT_COLUMNS.findIndex(c => c.field === 'erected_pcs')
+    const PLAN = PROGRESS_EXPORT_COLUMNS.findIndex(c => c.field === 'fab_plan_finish_date')
+    const buffer = buildWorkbookBuffer('0X220', [{ name: 'Zone-A', rows: [baseRow('TC-CO1', { [CUT_IDX]: blank, [ERECTED]: blank, [PAYMENT_STATUS_IDX]: blank, [PLAN]: blank })] }])
     const result = await svc.previewImport('0X220', buffer, 'admin')
-    expect(result.changes.find(c => c.field === 'cut')).toBeUndefined()
+    expect(result.changes).toEqual([
+      { zone: 'Zone-A', mark: 'TC-CO1', field: 'cut', old: 50, new: 0 },
+      { zone: 'Zone-A', mark: 'TC-CO1', field: 'erected_pcs', old: 2, new: 0 },
+    ])
+    expect(result.skippedCells).toEqual([])
+  })
+
+  it.each([['empty', null], ['number 0', 0], ['text "0"', '0'], ['empty string', ''], ['spaces', ' ']])('%s over nothing stored yet is not a change', async (_label, cell) => {
+    const prisma = makePrisma({ bom_assembly_progress: { findUnique: jest.fn().mockResolvedValue(null), upsert: jest.fn() } })
+    const svc = makeService(prisma)
+    const buffer = buildWorkbookBuffer('0X220', [{ name: 'Zone-A', rows: [baseRow('TC-CO1', { [CUT_IDX]: cell, [PAYMENT_STATUS_IDX]: null })] }])
+    const result = await svc.previewImport('0X220', buffer, 'admin')
+    expect(result.changes).toEqual([])
+  })
+
+  it('a typed number still writes over nothing stored, as text or number', async () => {
+    const prisma = makePrisma({ bom_assembly_progress: { findUnique: jest.fn().mockResolvedValue(null), upsert: jest.fn() } })
+    const svc = makeService(prisma)
+    const BUILDUP = PROGRESS_EXPORT_COLUMNS.findIndex(c => c.field === 'buildup')
+    const buffer = buildWorkbookBuffer('0X220', [{ name: 'Zone-A', rows: [baseRow('TC-CO1', { [CUT_IDX]: '40', [BUILDUP]: 20, [PAYMENT_STATUS_IDX]: null })] }])
+    const result = await svc.previewImport('0X220', buffer, 'admin')
+    expect(result.changes).toEqual([
+      { zone: 'Zone-A', mark: 'TC-CO1', field: 'cut', old: 0, new: 40 },
+      { zone: 'Zone-A', mark: 'TC-CO1', field: 'buildup', old: 0, new: 20 },
+    ])
   })
 
   it('matches a mark via stripContractPrefix fallback when the exact mark is not found', async () => {
@@ -464,7 +488,10 @@ describe('ProgressImportService — confirm safety', () => {
     const svc = makeService(makePrisma())
     const buffer = buildWorkbookBuffer('0X220', [{ name: 'Zone-A', rows: [baseRow('TC-CO1', { [CUT_IDX]: ' ', [PAYMENT_STATUS_IDX]: 'Paid ' })] }])
     const result = await svc.previewImport('0X220', buffer, 'admin')
-    expect(result.changes).toEqual([{ zone: 'Zone-A', mark: 'TC-CO1', field: 'payment_status', old: 'Not Disbursed', new: 'Paid' }])
+    expect(result.changes).toEqual([
+      { zone: 'Zone-A', mark: 'TC-CO1', field: 'cut', old: 3, new: 0 }, // blank number cell = 0
+      { zone: 'Zone-A', mark: 'TC-CO1', field: 'payment_status', old: 'Not Disbursed', new: 'Paid' },
+    ])
     expect(result.skippedCells).toEqual([])
   })
 
