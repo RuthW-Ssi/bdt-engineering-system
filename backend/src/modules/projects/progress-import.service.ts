@@ -9,6 +9,9 @@ import { assertDepartmentCanEdit } from './progress-department'
 
 // Far above any real zone (hundreds of marks); guards memory on a crafted file.
 const MAX_SHEET_ROWS = 20000
+// Excel keeps formatted-but-empty cells in a sheet's range, so the range can be
+// wider than the 35-column contract; this only caps a crafted/absurd range.
+const MAX_SHEET_COLS = 200
 
 const MARK_COL_INDEX = PROGRESS_EXPORT_COLUMNS.findIndex(c => c.kind === 'mark') // 0-indexed
 const READONLY_COLUMNS = PROGRESS_EXPORT_COLUMNS.flatMap((c, i) => (c.kind === 'readonly' && c.field ? [{ index: i, field: c.field, header: c.header }] : []))
@@ -169,9 +172,10 @@ export class ProgressImportService {
 
     // No cellDates: in Asia/Bangkok it turns 2026-12-15 into Dec 14 23:59:56.
     // Date cells stay serial numbers and parseDateCell decodes them exactly.
+    // cellNF keeps each cell's number format (isPercentCell needs it).
     // sheetRows bounds the parse itself; the per-sheet size gate below reads
     // !fullref, so a taller sheet is still rejected.
-    const workbook = XLSX.read(buffer, { type: 'buffer', sheetRows: MAX_SHEET_ROWS + 1 })
+    const workbook = XLSX.read(buffer, { type: 'buffer', sheetRows: MAX_SHEET_ROWS + 1, cellNF: true })
 
     const metaSheet = workbook.Sheets[META_SHEET_NAME]
     if (!metaSheet) throw new BadRequestException('This file has no _meta sheet — it was not exported from this system.')
@@ -202,22 +206,27 @@ export class ProgressImportService {
       // sheet_to_json allocate millions of rows/columns.
       // !fullref = the declared size before sheetRows truncated the parse.
       const range = XLSX.utils.decode_range(sheet['!fullref'] ?? sheet['!ref'] ?? 'A1')
-      const refWidth = range.e.c - range.s.c + 1
-      if (refWidth > totalCols) {
-        throw new BadRequestException(
-          `Sheet '${sheetName}': expected ${totalCols} columns, found ${refWidth}. This file may be from an older export — export again and edit that copy.`,
-        )
+      if (range.e.c + 1 > MAX_SHEET_COLS) {
+        throw new BadRequestException(`Sheet '${sheetName}' has too many columns (max ${MAX_SHEET_COLS}). Export again and edit that copy.`)
       }
       if (range.e.r + 1 > MAX_SHEET_ROWS) {
         throw new BadRequestException(`Sheet '${sheetName}' has too many rows (max ${MAX_SHEET_ROWS}). Export again and edit that copy.`)
       }
-      const aoa = XLSX.utils.sheet_to_json<unknown[]>(sheet, { header: 1, defval: null })
-      const width = Math.max(0, ...aoa.slice(0, HEADER_ROWS).map(r => (r as unknown[])?.length ?? 0))
+      // Width = last header column that holds text. Blank formatted columns
+      // past it are not part of the file's layout.
+      let width = 0
+      for (let r = 0; r < HEADER_ROWS; r++) {
+        for (let c = range.e.c; c >= width; c--) {
+          const v = sheet[XLSX.utils.encode_cell({ r, c })]?.v
+          if (v != null && String(v).trim() !== '') { width = c + 1; break }
+        }
+      }
       if (width !== totalCols) {
         throw new BadRequestException(
           `Sheet '${sheetName}': expected ${totalCols} columns, found ${width}. This file may be from an older export — export again and edit that copy.`,
         )
       }
+      const aoa = sheetRows(sheet, totalCols)
       for (const check of HEADER_CHECKS) {
         const rowArr = (aoa[check.fileRow - 1] ?? []) as unknown[]
         const found = rowArr[check.col - 1]
@@ -240,7 +249,7 @@ export class ProgressImportService {
 
     for (const { sheetName, zone } of sheetsToParse) {
       const sheet = workbook.Sheets[sheetName]
-      const aoa = XLSX.utils.sheet_to_json<unknown[]>(sheet, { header: 1, defval: null })
+      const aoa = sheetRows(sheet, totalCols)
 
       // Assemblies currently in this zone, keyed by mark — exact match
       // first, then stripContractPrefix fallback (same idiom already used
@@ -255,7 +264,7 @@ export class ProgressImportService {
       const byMark = new Map(assemblies.map(a => [a.assembly_mark, a]))
       const rowsByAssembly = new Map<number, { mark: string; rows: number[] }>()
 
-      for (const [i, dataRow] of aoa.slice(DATA_START_ROW - 1).entries()) {
+      for (const [rowIdx, dataRow] of aoa.slice(DATA_START_ROW - 1).entries()) {
         const mark = dataRow[MARK_COL_INDEX] as string | null
         if (!mark) continue // blank row
         const assembly = byMark.get(mark) ?? byMark.get(stripContractPrefix(mark))
@@ -264,8 +273,8 @@ export class ProgressImportService {
           continue
         }
         const seen = rowsByAssembly.get(assembly.id)
-        if (seen) seen.rows.push(DATA_START_ROW + i)
-        else rowsByAssembly.set(assembly.id, { mark, rows: [DATA_START_ROW + i] })
+        if (seen) seen.rows.push(DATA_START_ROW + rowIdx)
+        else rowsByAssembly.set(assembly.id, { mark, rows: [DATA_START_ROW + rowIdx] })
 
         for (const col of READONLY_COLUMNS) {
           const fileValue = dataRow[col.index]
@@ -280,8 +289,13 @@ export class ProgressImportService {
         const fields: Partial<Record<AuditableField, unknown>> = {}
         PROGRESS_EXPORT_COLUMNS.forEach((col, i) => {
           if (!col.field || col.kind === 'readonly') return
-          const raw = dataRow[i]
+          let raw = dataRow[i]
+          if (typeof raw === 'string') raw = raw.trim() // a stray space typed in Excel
           if (raw === null || raw === undefined || raw === '') return // blank cell = no-op
+          // "50%" typed in Excel is stored as 0.5 with a % format — read it back as 50.
+          if (col.kind === 'fab_stage' && typeof raw === 'number' && isPercentCell(sheet, DATA_START_ROW - 1 + rowIdx, i)) {
+            raw = raw * 100
+          }
           const parsed = this.parseCell(col.kind, raw, qty)
           if (parsed.error) {
             skippedCells.push({ zone: zone.label, mark, field: col.field as AuditableField, rawValue: raw, reason: parsed.error })
@@ -382,4 +396,16 @@ function parseDateCell(raw: unknown): Date | null {
   if (!m) return null
   const d = new Date(Date.UTC(+m[1], +m[2] - 1, +m[3]))
   return d.getUTCMonth() === +m[2] - 1 ? d : null
+}
+
+// Rows as arrays, read only across the contract's columns — anything past
+// them (blank formatted cells Excel kept) never reaches the parser.
+function sheetRows(sheet: XLSX.WorkSheet, totalCols: number): unknown[][] {
+  const range = XLSX.utils.decode_range(sheet['!ref'] ?? 'A1')
+  range.e.c = Math.min(range.e.c, range.s.c + totalCols - 1)
+  return XLSX.utils.sheet_to_json<unknown[]>(sheet, { header: 1, defval: null, range })
+}
+
+function isPercentCell(sheet: XLSX.WorkSheet, r: number, c: number): boolean {
+  return String(sheet[XLSX.utils.encode_cell({ r, c })]?.z ?? '').includes('%')
 }
