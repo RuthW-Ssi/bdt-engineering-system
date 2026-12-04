@@ -102,7 +102,9 @@ export class ProgressExportService {
     // otherwise, before any zone sheet is even looked at).
     const meta = workbook.addWorksheet(META_SHEET_NAME, { state: 'veryHidden' })
     meta.addRow(['project_code', project.project_code])
-    meta.addRow(['exported_at', new Date().toISOString().slice(0, 10)])
+    // Thai time (UTC+7, no DST) — UTC dated a 06:00 export as the day before.
+    const local = new Date(Date.now() + 7 * 3600_000).toISOString() // 2026-12-04T14:30:05.123Z, read as +07:00
+    meta.addRow(['exported_at', `${local.slice(0, 19)}+07:00`])
 
     const paymentColIndex = PROGRESS_EXPORT_COLUMNS.findIndex(c => c.field === 'payment_status') + 1 // 1-indexed
 
@@ -164,7 +166,8 @@ export class ProgressExportService {
     }
 
     const buffer = await workbook.xlsx.writeBuffer()
-    const filename = `${project.project_code}_progress_${new Date().toISOString().slice(0, 10)}.xlsx`
+    // Date + HHmm, so several exports on one day stay apart (no ":" — Windows forbids it).
+    const filename = `${project.project_code}_progress_${local.slice(0, 10)}_${local.slice(11, 13)}${local.slice(14, 16)}.xlsx`
     return { buffer, filename }
   }
 
