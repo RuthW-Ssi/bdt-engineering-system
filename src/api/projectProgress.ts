@@ -326,10 +326,17 @@ export async function rollbackProgressBatch(projectCode: string, batchId: number
 // Excel import (restored 2026-12-03) — only a file exported from this page.
 export interface ProgressImportSkip { zone: string; mark: string; field: string; rawValue: unknown; reason: string }
 export interface ProgressImportUnmatched { zone: string; mark: string }
+export interface ProgressImportDuplicate { zone: string; mark: string; rows: number[] }
+export interface ProgressImportMismatch { zone: string; mark: string; column: string; fileValue: unknown; systemValue: unknown }
 export interface ProgressImportResult {
   changes: ProgressImportChange[]
-  unmatchedMarks: ProgressImportUnmatched[]
   skippedCells: ProgressImportSkip[]
+  // Blocking — Apply stays disabled while any of these is non-empty.
+  unknownSheets: string[] // sheet name matches no zone
+  outOfRangeCells: ProgressImportSkip[] // % or pcs outside its range
+  unmatchedMarks: ProgressImportUnmatched[] // mark not in that zone
+  duplicateMarks: ProgressImportDuplicate[] // same mark on several rows
+  mismatchedCells: ProgressImportMismatch[] // read-only cell differs from the system
 }
 
 function importForm(file: File) {

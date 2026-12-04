@@ -1,9 +1,9 @@
 import { useState } from 'react'
 import { X, ChevronDown, ChevronUp } from 'lucide-react'
 import { FileDropzone } from '../bom/FileDropzone'
-import { ProgressDiffTable } from './ProgressDiffTable'
+import { ProgressDiffTable, FIELD_LABEL } from './ProgressDiffTable'
 import { usePreviewProgressImport, useConfirmProgressImport } from '../../hooks/useProjectProgress'
-import type { ProgressImportUnmatched, ProgressImportSkip } from '../../api/projectProgress'
+import type { ProgressImportSkip, ProgressImportResult } from '../../api/projectProgress'
 
 interface Props {
   projectCode: string
@@ -14,6 +14,25 @@ function extractErrorMessage(err: unknown): string {
   const msg = (err as { response?: { data?: { message?: string | string[] } } })?.response?.data?.message
   if (Array.isArray(msg)) return msg.join(', ')
   return msg ?? 'Import failed — please try again'
+}
+
+const MONO = { fontFamily: 'IBM Plex Mono, ui-monospace, monospace', fontSize: 11.5 } as const
+const show = (v: unknown) => (v === null || v === undefined || v === '' ? '(blank)' : String(v))
+
+// Every issue that keeps Apply disabled, one titled list per kind.
+function blockingSections(res: ProgressImportResult): { title: string; lines: string[] }[] {
+  // Default every list — an older backend (mid-deploy) omits the new keys.
+  const r = {
+    unknownSheets: res.unknownSheets ?? [], outOfRangeCells: res.outOfRangeCells ?? [], unmatchedMarks: res.unmatchedMarks ?? [],
+    duplicateMarks: res.duplicateMarks ?? [], mismatchedCells: res.mismatchedCells ?? [],
+  }
+  return [
+    { title: 'Sheets that match no zone (renamed, or the zone was removed) — rename back to the exported name', lines: r.unknownSheets },
+    { title: 'Values out of range', lines: r.outOfRangeCells.map(c => `${c.zone} / ${c.mark} · ${FIELD_LABEL[c.field] ?? c.field} = ${show(c.rawValue)} (${c.reason})`) },
+    { title: 'Marks not found in this zone', lines: r.unmatchedMarks.map(m => `${m.zone} / ${m.mark}`) },
+    { title: 'Marks on more than one row', lines: r.duplicateMarks.map(d => `${d.zone} / ${d.mark} · rows ${d.rows.join(', ')}`) },
+    { title: 'Read-only cells that differ from the system (row shifted or copied from another row?)', lines: r.mismatchedCells.map(c => `${c.zone} / ${c.mark} · ${c.column}: file ${show(c.fileValue)}, system ${show(c.systemValue)}`) },
+  ].filter(s => s.lines.length > 0)
 }
 
 function CollapsibleMarkList({ label, items, render }: { label: string; items: unknown[]; render: (item: never, i: number) => React.ReactNode }) {
@@ -76,6 +95,10 @@ export function ProgressImportModal({ projectCode, onClose }: Props) {
 
   const result = preview.data
   const busy = preview.isPending || confirm.isPending
+  // Any blocking issue keeps Apply disabled until the file is fixed.
+  const sections = result ? blockingSections(result) : []
+  const blocked = sections.length > 0
+  const canApply = !!result && !blocked && result.changes.length > 0
 
   return (
     <div
@@ -125,18 +148,26 @@ export function ProgressImportModal({ projectCode, onClose }: Props) {
 
             {result && !error && (
               <>
+                {blocked && (
+                  <div style={{ background: '#FCEBEB', border: '1px solid #F3C9CB', borderRadius: 8, padding: '10px 12px', fontSize: 12.5, color: '#C8202A', marginBottom: 12, lineHeight: 1.6 }}>
+                    <div style={{ fontWeight: 700, marginBottom: 4 }}>Fix these in the file, then upload it again — nothing can be applied yet.</div>
+                    {sections.map(sec => (
+                      <div key={sec.title} style={{ marginTop: 6 }}>
+                        <div style={{ fontWeight: 600 }}>{sec.title} ({sec.lines.length}):</div>
+                        <div style={{ maxHeight: 120, overflowY: 'auto' }}>
+                          {sec.lines.map((line, i) => <div key={i} style={MONO}>• {line}</div>)}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
                 <div style={{ border: '1px solid #E0E0E0', borderRadius: 8, overflow: 'hidden', maxHeight: 320, overflowY: 'auto' }}>
                   <ProgressDiffTable changes={result.changes} emptyMessage="No changes — this file matches current progress exactly" />
                 </div>
                 <CollapsibleMarkList
-                  label="Marks not found in this project"
-                  items={result.unmatchedMarks}
-                  render={(item: ProgressImportUnmatched) => <div key={`${item.zone}-${item.mark}`}>{item.zone} / {item.mark}</div>}
-                />
-                <CollapsibleMarkList
                   label="Cells skipped (invalid value)"
                   items={result.skippedCells}
-                  render={(item: ProgressImportSkip) => <div key={`${item.zone}-${item.mark}-${item.field}`}>{item.zone} / {item.mark} · {item.field}: {item.reason}</div>}
+                  render={(item: ProgressImportSkip) => <div key={`${item.zone}-${item.mark}-${item.field}`}>{item.zone} / {item.mark} · {FIELD_LABEL[item.field] ?? item.field}: {item.reason}</div>}
                 />
               </>
             )}
@@ -164,10 +195,10 @@ export function ProgressImportModal({ projectCode, onClose }: Props) {
             {result && !error && (
               <button
                 onClick={handleConfirm}
-                disabled={busy || !result.changes.length}
+                disabled={busy || !canApply}
                 style={{
                   fontSize: 13, fontWeight: 700, color: 'white', padding: '6px 16px', borderRadius: 6, border: 'none',
-                  background: result.changes.length ? '#C8202A' : '#E0A6AA', cursor: busy || !result.changes.length ? 'default' : 'pointer',
+                  background: canApply ? '#C8202A' : '#E0A6AA', cursor: busy || !canApply ? 'default' : 'pointer',
                 }}
               >
                 {confirm.isPending ? 'Applying…' : `Apply ${result.changes.length} change${result.changes.length === 1 ? '' : 's'}`}

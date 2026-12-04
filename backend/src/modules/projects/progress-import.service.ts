@@ -3,7 +3,7 @@ import * as XLSX from 'xlsx'
 import { PrismaService } from '../../prisma/prisma.service'
 import { stripContractPrefix } from '../bom-upload/xlsx-parser.service'
 import { PROGRESS_EXPORT_COLUMNS, META_SHEET_NAME, sanitizeSheetNames, computeColumnGroups, HEADER_ROWS, DATA_START_ROW } from './progress-excel'
-import { clampPct, clampPcs, effectiveQty, PAYMENT_STATUSES, buildProgressCreateDefaults } from './progress-shared'
+import { effectiveQty, PAYMENT_STATUSES, buildProgressCreateDefaults } from './progress-shared'
 import { ProgressChangeLogService, type AuditableField, type DiffEntry } from './progress-change-log.service'
 import { assertDepartmentCanEdit } from './progress-department'
 
@@ -11,6 +11,9 @@ import { assertDepartmentCanEdit } from './progress-department'
 const MAX_SHEET_ROWS = 20000
 
 const MARK_COL_INDEX = PROGRESS_EXPORT_COLUMNS.findIndex(c => c.kind === 'mark') // 0-indexed
+const READONLY_COLUMNS = PROGRESS_EXPORT_COLUMNS.flatMap((c, i) => (c.kind === 'readonly' && c.field ? [{ index: i, field: c.field, header: c.header }] : []))
+// Excel can carry a float a hair off what was written (e.g. 12.299999).
+const NUMBER_TOLERANCE = 0.01
 
 // Structural header checks — {file row, file column} -> expected text.
 // Only rows 2 (group/standalone labels) and 4 (sub-headers) carry real
@@ -42,10 +45,24 @@ const HEADER_CHECKS = buildHeaderChecks()
 export interface ProgressImportChange { zone: string; mark: string; field: AuditableField; old: unknown; new: unknown }
 export interface ProgressImportSkip { zone: string; mark: string; field: AuditableField; rawValue: unknown; reason: string }
 export interface ProgressImportUnmatched { zone: string; mark: string }
+export interface ProgressImportDuplicate { zone: string; mark: string; rows: number[] }
+export interface ProgressImportMismatch { zone: string; mark: string; column: string; fileValue: unknown; systemValue: unknown }
 export interface ProgressImportResult {
   changes: ProgressImportChange[]
-  unmatchedMarks: ProgressImportUnmatched[]
   skippedCells: ProgressImportSkip[]
+  // Blocking: preview shows them, confirm refuses while any exist (2026-12-04).
+  // A mark with no ACTIVE assembly in that sheet's zone.
+  unmatchedMarks: ProgressImportUnmatched[]
+  // The same assembly on more than one row of a sheet (Excel row numbers).
+  duplicateMarks: ProgressImportDuplicate[]
+  // A read-only cell (name, qty, weight, area, L/W/H) that differs from the
+  // system — the row was shifted, pasted from another row, or the BOM
+  // changed after export.
+  mismatchedCells: ProgressImportMismatch[]
+  // A sheet whose name matches no active zone (renamed, or zone removed).
+  unknownSheets: string[]
+  // A % outside 0–100 or a pcs count outside 0–qty — never clamped silently.
+  outOfRangeCells: ProgressImportSkip[]
 }
 
 interface ParsedRow {
@@ -67,12 +84,11 @@ export class ProgressImportService {
   // live DB). Checked at preview too, so a denied section shows up before
   // the user confirms (2026-12-03).
   async previewImport(projectCode: string, buffer: Buffer, role: string | null): Promise<ProgressImportResult> {
-    const { rows, unmatchedMarks, skippedCells } = await this.parseAndValidate(projectCode, buffer)
+    const { rows, ...issues } = await this.parseAndValidate(projectCode, buffer)
     assertRowsAllowed(role, rows)
     return {
       changes: rows.flatMap(r => r.diff.map(d => ({ zone: r.zone, mark: r.mark, field: d.field, old: d.old, new: d.new }))),
-      unmatchedMarks,
-      skippedCells,
+      ...issues,
     }
   }
 
@@ -81,7 +97,9 @@ export class ProgressImportService {
     // client-held preview payload — cheap (small files), and the only way
     // to guarantee what gets written is exactly what was actually reviewed.
     const project = await this.findProjectOrThrow(projectCode)
-    const { rows } = await this.parseAndValidate(projectCode, buffer)
+    const { rows, ...issues } = await this.parseAndValidate(projectCode, buffer)
+    const blocking = blockingIssueSummary(issues)
+    if (blocking) throw new BadRequestException(`Cannot apply: ${blocking}. Fix the file and upload it again.`)
     const touched = rows.filter(r => r.diff.length > 0)
     if (!touched.length) return { batchId: null, updated: 0 }
 
@@ -137,10 +155,13 @@ export class ProgressImportService {
   private async parseAndValidate(
     projectCode: string,
     buffer: Buffer,
-  ): Promise<{ rows: ParsedRow[]; unmatchedMarks: ProgressImportUnmatched[]; skippedCells: ProgressImportSkip[] }> {
+  ): Promise<Omit<ProgressImportResult, 'changes'> & { rows: ParsedRow[] }> {
     const project = await this.findProjectOrThrow(projectCode)
     const zones = await this.prisma.project_zone.findMany({
       where: { project_id: project.id, active: true },
+      // Same order as the export — sanitizeSheetNames' ~1 de-dupe suffix
+      // depends on it, so a different order would map a sheet to the wrong zone.
+      orderBy: [{ erection_sequence: 'asc' }, { id: 'asc' }],
       select: { id: true, label: true },
     })
     const sheetNames = sanitizeSheetNames(zones.map(z => z.label))
@@ -157,6 +178,10 @@ export class ProgressImportService {
     if (metaProjectCode !== project.project_code) {
       throw new BadRequestException(`This file was exported from project "${metaProjectCode ?? '?'}", not "${project.project_code}".`)
     }
+
+    // Any other sheet means the user renamed a zone sheet (or the zone was
+    // removed since export) — its rows would be dropped without a word.
+    const unknownSheets = workbook.SheetNames.filter(n => n !== META_SHEET_NAME && !zoneBySheetName.has(n))
 
     // 1. Validate every matched sheet's header BEFORE parsing any data row
     // — a structural problem on the LAST sheet must still reject sheets
@@ -201,6 +226,9 @@ export class ProgressImportService {
     const rows: ParsedRow[] = []
     const unmatchedMarks: ProgressImportUnmatched[] = []
     const skippedCells: ProgressImportSkip[] = []
+    const outOfRangeCells: ProgressImportSkip[] = []
+    const duplicateMarks: ProgressImportDuplicate[] = []
+    const mismatchedCells: ProgressImportMismatch[] = []
 
     for (const { sheetName, zone } of sheetsToParse) {
       const sheet = workbook.Sheets[sheetName]
@@ -211,17 +239,32 @@ export class ProgressImportService {
       // in project-progress.service.ts's getProjectPositions).
       const assemblies = await this.prisma.bom_assembly.findMany({
         where: { status: 'ACTIVE', dispatch: { project_id: project.id, zone_id: zone.id } },
-        select: { id: true, assembly_mark: true, qty: true },
+        select: {
+          id: true, assembly_mark: true, qty: true,
+          name: true, weight_kg: true, surface_area_m2: true, length_mm: true, width_mm: true, height_mm: true,
+        },
       })
       const byMark = new Map(assemblies.map(a => [a.assembly_mark, a]))
+      const rowsByAssembly = new Map<number, { mark: string; rows: number[] }>()
 
-      for (const dataRow of aoa.slice(DATA_START_ROW - 1)) {
+      for (const [i, dataRow] of aoa.slice(DATA_START_ROW - 1).entries()) {
         const mark = dataRow[MARK_COL_INDEX] as string | null
         if (!mark) continue // blank row
         const assembly = byMark.get(mark) ?? byMark.get(stripContractPrefix(mark))
         if (!assembly) {
           unmatchedMarks.push({ zone: zone.label, mark })
           continue
+        }
+        const seen = rowsByAssembly.get(assembly.id)
+        if (seen) seen.rows.push(DATA_START_ROW + i)
+        else rowsByAssembly.set(assembly.id, { mark, rows: [DATA_START_ROW + i] })
+
+        for (const col of READONLY_COLUMNS) {
+          const fileValue = dataRow[col.index]
+          const systemValue = (assembly as Record<string, unknown>)[col.field]
+          if (!readonlyMatches(col.field, fileValue, systemValue)) {
+            mismatchedCells.push({ zone: zone.label, mark, column: col.header, fileValue, systemValue: systemValue == null ? null : col.field === 'name' ? systemValue : Number(systemValue) })
+          }
         }
         const qty = effectiveQty(assembly.qty)
 
@@ -236,28 +279,41 @@ export class ProgressImportService {
             skippedCells.push({ zone: zone.label, mark, field: col.field as AuditableField, rawValue: raw, reason: parsed.error })
             return
           }
+          // A value already stored that way (e.g. erected_pcs carried over
+          // after a BOM qty cut) was written by the system, not the user —
+          // it diffs to nothing, so it must not block an untouched re-export.
+          if (parsed.outOfRange) {
+            const stored = current?.[col.field as keyof typeof current]
+            if (stored == null || Math.round(Number(raw)) !== Number(stored)) {
+              outOfRangeCells.push({ zone: zone.label, mark, field: col.field as AuditableField, rawValue: raw, reason: parsed.outOfRange })
+            }
+            return
+          }
           fields[col.field as AuditableField] = parsed.value
         })
 
         const diff = this.changeLog.computeDiff(current, fields)
         rows.push({ assemblyId: assembly.id, zone: zone.label, mark, fields, diff })
       }
+      for (const { mark, rows: at } of rowsByAssembly.values()) {
+        if (at.length > 1) duplicateMarks.push({ zone: zone.label, mark, rows: at })
+      }
     }
 
-    return { rows, unmatchedMarks, skippedCells }
+    return { rows, unmatchedMarks, skippedCells, unknownSheets, outOfRangeCells, duplicateMarks, mismatchedCells }
   }
 
-  private parseCell(kind: string, raw: unknown, qty: number): { value?: unknown; error?: string } {
+  private parseCell(kind: string, raw: unknown, qty: number): { value?: unknown; error?: string; outOfRange?: string } {
     switch (kind) {
       case 'fab_stage': {
-        const n = Number(raw)
+        const n = Math.round(Number(raw))
         if (Number.isNaN(n)) return { error: 'not a number' }
-        return { value: clampPct(n) }
+        return n < 0 || n > 100 ? { outOfRange: 'must be 0–100' } : { value: n }
       }
       case 'pcs': {
-        const n = Number(raw)
+        const n = Math.round(Number(raw))
         if (Number.isNaN(n)) return { error: 'not a number' }
-        return { value: clampPcs(n, qty) }
+        return n < 0 || n > qty ? { outOfRange: `must be 0–${qty}` } : { value: n }
       }
       case 'date': {
         const d = parseDateCell(raw)
@@ -281,6 +337,28 @@ export class ProgressImportService {
 // whole import.
 function assertRowsAllowed(role: string | null, rows: ParsedRow[]): void {
   assertDepartmentCanEdit(role, [...new Set(rows.flatMap(r => r.diff.map(d => d.field)))])
+}
+
+// One line naming every blocking issue in the file, or '' when there is none.
+function blockingIssueSummary(r: Omit<ProgressImportResult, 'changes'>): string {
+  return [
+    [r.unknownSheets.length, 'sheet(s) match no zone'],
+    [r.outOfRangeCells.length, 'value(s) out of range'],
+    [r.unmatchedMarks.length, 'mark(s) not found'],
+    [r.duplicateMarks.length, 'mark(s) on more than one row'],
+    [r.mismatchedCells.length, 'read-only cell(s) differ from the system'],
+  ].filter(([n]) => (n as number) > 0).map(([n, what]) => `${n} ${what}`).join(', ')
+}
+
+// The export writes name as text ('' when null) and the rest as plain
+// numbers (blank when null) — compare against the same rendering.
+function readonlyMatches(field: string, fileValue: unknown, systemValue: unknown): boolean {
+  const fileBlank = fileValue === null || fileValue === undefined || fileValue === ''
+  if (field === 'name') return String(fileBlank ? '' : fileValue).trim() === String(systemValue ?? '').trim()
+  if (systemValue == null) return fileBlank
+  if (fileBlank) return false
+  const n = Number(fileValue)
+  return !Number.isNaN(n) && Math.abs(n - Number(systemValue)) <= NUMBER_TOLERANCE
 }
 
 // A date cell comes back as the "YYYY-MM-DD" text the export writes, or as

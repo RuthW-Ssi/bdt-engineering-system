@@ -76,7 +76,7 @@ function baseRow(mark: string, overrides: Record<number, unknown> = {}): unknown
   row[ZONE_IDX] = 'Zone-A'
   row[NAME_IDX] = 'COLUMN'
   row[MARK_IDX] = mark
-  row[QTY_IDX] = 1
+  row[QTY_IDX] = 4
   row[WEIGHT_KG_IDX] = 100
   row[PAINT_AREA_IDX] = 10
   row[LENGTH_IDX] = 1000
@@ -93,7 +93,11 @@ function makePrisma(overrides: Record<string, unknown> = {}) {
     project: { findUnique: jest.fn().mockResolvedValue({ id: 1, project_code: '0X220' }) },
     project_zone: { findMany: jest.fn().mockResolvedValue([{ id: 10, label: 'Zone-A' }]) },
     bom_assembly: {
-      findMany: jest.fn().mockResolvedValue([{ id: 80, assembly_mark: 'TC-CO1', qty: 4 }]),
+      // Read-only fields match baseRow's — a real export of this row.
+      findMany: jest.fn().mockResolvedValue([{
+        id: 80, assembly_mark: 'TC-CO1', qty: 4, name: 'COLUMN', weight_kg: 100,
+        surface_area_m2: 10, length_mm: 1000, width_mm: 300, height_mm: 8000,
+      }]),
     },
     // Matches baseRow's baked-in "current" values (cut: 3, payment_status:
     // 'Not Disbursed') — this is the DB state a real export of that exact
@@ -125,7 +129,7 @@ describe('ProgressImportService.previewImport', () => {
     const buffer = buildWorkbookBuffer('0X220', [{ name: 'Zone-A', rows: [baseRow('TC-CO1')] }])
 
     const result = await svc.previewImport('0X220', buffer, 'admin')
-    expect(result).toEqual({ changes: [], unmatchedMarks: [], skippedCells: [] })
+    expect(result).toEqual({ changes: [], unmatchedMarks: [], skippedCells: [], unknownSheets: [], outOfRangeCells: [], duplicateMarks: [], mismatchedCells: [] })
   })
 
   it('reports a diff only for the cell that actually changed', async () => {
@@ -399,5 +403,148 @@ describe('ProgressImportService — confirm safety', () => {
     XLSX.utils.book_append_sheet(wb, sheet, 'Zone-A')
     const buffer = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' }) as Buffer
     await expect(svc.previewImport('0X220', buffer, 'admin')).rejects.toThrow(/too many rows/)
+  })
+})
+
+// 2026-12-04 — a renamed sheet and an out-of-range value are shown at
+// preview and block confirm (no silent drop, no silent clamp).
+describe('ProgressImportService — blocking warnings', () => {
+  const LOADED_IDX = IDX_OF(c => c.field === 'loaded_pcs')
+
+  it('a sheet whose name matches no zone is listed in unknownSheets', async () => {
+    const svc = makeService(makePrisma())
+    const buffer = buildWorkbookBuffer('0X220', [
+      { name: 'Zone-A', rows: [baseRow('TC-CO1', { [CUT_IDX]: 50 })] },
+      { name: 'Zone-A (edited)', rows: [baseRow('TC-CO1')] },
+    ])
+    const result = await svc.previewImport('0X220', buffer, 'admin')
+    expect(result.unknownSheets).toEqual(['Zone-A (edited)'])
+    expect(result.changes).toHaveLength(1) // the matched sheet still previews
+  })
+
+  it('confirm refuses a file with an unknown sheet and writes nothing', async () => {
+    const prisma = makePrisma()
+    const svc = makeService(prisma)
+    const buffer = buildWorkbookBuffer('0X220', [{ name: 'Zone A renamed', rows: [baseRow('TC-CO1', { [CUT_IDX]: 50 })] }])
+    await expect(svc.confirmImport('0X220', buffer, 'f.xlsx', 1, 'admin')).rejects.toThrow(/match no zone/)
+    expect(prisma.bom_assembly_progress.upsert).not.toHaveBeenCalled()
+    expect(prisma.progress_change_batch.create).not.toHaveBeenCalled()
+  })
+
+  it('a % above 100 or below 0 is out of range, not clamped', async () => {
+    const svc = makeService(makePrisma())
+    const buffer = buildWorkbookBuffer('0X220', [{ name: 'Zone-A', rows: [baseRow('TC-CO1', { [CUT_IDX]: 150 })] }])
+    const result = await svc.previewImport('0X220', buffer, 'admin')
+    expect(result.outOfRangeCells).toEqual([{ zone: 'Zone-A', mark: 'TC-CO1', field: 'cut', rawValue: 150, reason: 'must be 0–100' }])
+    expect(result.changes).toEqual([])
+    const neg = buildWorkbookBuffer('0X220', [{ name: 'Zone-A', rows: [baseRow('TC-CO1', { [CUT_IDX]: -5 })] }])
+    expect((await svc.previewImport('0X220', neg, 'admin')).outOfRangeCells).toHaveLength(1)
+  })
+
+  it('a pcs count above qty is out of range; exactly qty and 100% are accepted', async () => {
+    const svc = makeService(makePrisma()) // TC-CO1 qty 4
+    const over = buildWorkbookBuffer('0X220', [{ name: 'Zone-A', rows: [baseRow('TC-CO1', { [LOADED_IDX]: 5 })] }])
+    expect((await svc.previewImport('0X220', over, 'admin')).outOfRangeCells).toEqual([
+      { zone: 'Zone-A', mark: 'TC-CO1', field: 'loaded_pcs', rawValue: 5, reason: 'must be 0–4' },
+    ])
+    const edge = buildWorkbookBuffer('0X220', [{ name: 'Zone-A', rows: [baseRow('TC-CO1', { [LOADED_IDX]: 4, [CUT_IDX]: 100 })] }])
+    const result = await svc.previewImport('0X220', edge, 'admin')
+    expect(result.outOfRangeCells).toEqual([])
+    expect(result.changes).toHaveLength(2)
+  })
+
+  it('confirm refuses a file with an out-of-range value and writes nothing — even the valid cells', async () => {
+    const prisma = makePrisma()
+    const svc = makeService(prisma)
+    const buffer = buildWorkbookBuffer('0X220', [{ name: 'Zone-A', rows: [baseRow('TC-CO1', { [CUT_IDX]: 150, [LOADED_IDX]: 2 })] }])
+    await expect(svc.confirmImport('0X220', buffer, 'f.xlsx', 1, 'admin')).rejects.toThrow(/out of range/)
+    expect(prisma.bom_assembly_progress.upsert).not.toHaveBeenCalled()
+  })
+})
+
+// 2026-12-04 — unknown marks, a mark on two rows, and read-only cells that
+// differ from the system all block confirm (row shift / bad paste guard).
+describe('ProgressImportService — mark and read-only checks', () => {
+  it('confirm refuses a file with a mark not found, even when other rows are fine', async () => {
+    const prisma = makePrisma()
+    const svc = makeService(prisma)
+    const buffer = buildWorkbookBuffer('0X220', [{ name: 'Zone-A', rows: [baseRow('TC-CO1', { [CUT_IDX]: 50 }), baseRow('TC-GHOST')] }])
+    expect((await svc.previewImport('0X220', buffer, 'admin')).unmatchedMarks).toEqual([{ zone: 'Zone-A', mark: 'TC-GHOST' }])
+    await expect(svc.confirmImport('0X220', buffer, 'f.xlsx', 1, 'admin')).rejects.toThrow(/1 mark\(s\) not found/)
+    expect(prisma.bom_assembly_progress.upsert).not.toHaveBeenCalled()
+  })
+
+  it('a mark on two rows is reported with both Excel row numbers and blocks confirm', async () => {
+    const prisma = makePrisma()
+    const svc = makeService(prisma)
+    const buffer = buildWorkbookBuffer('0X220', [{ name: 'Zone-A', rows: [baseRow('TC-CO1', { [CUT_IDX]: 50 }), baseRow('TC-CO1', { [CUT_IDX]: 60 })] }])
+    const result = await svc.previewImport('0X220', buffer, 'admin')
+    expect(result.duplicateMarks).toEqual([{ zone: 'Zone-A', mark: 'TC-CO1', rows: [5, 6] }])
+    await expect(svc.confirmImport('0X220', buffer, 'f.xlsx', 1, 'admin')).rejects.toThrow(/more than one row/)
+    expect(prisma.bom_assembly_progress.upsert).not.toHaveBeenCalled()
+  })
+
+  it('a prefixed and a bare copy of the same mark count as a duplicate', async () => {
+    const svc = makeService(makePrisma())
+    const buffer = buildWorkbookBuffer('0X220', [{ name: 'Zone-A', rows: [baseRow('TC-CO1'), baseRow('0X220-TC-CO1')] }])
+    const result = await svc.previewImport('0X220', buffer, 'admin')
+    expect(result.unmatchedMarks).toEqual([])
+    expect(result.duplicateMarks).toEqual([{ zone: 'Zone-A', mark: 'TC-CO1', rows: [5, 6] }])
+  })
+
+  it('a shifted row (size and weight from another piece) is reported per cell and blocks confirm', async () => {
+    const prisma = makePrisma()
+    const svc = makeService(prisma)
+    const buffer = buildWorkbookBuffer('0X220', [{ name: 'Zone-A', rows: [baseRow('TC-CO1', { [CUT_IDX]: 50, [LENGTH_IDX]: 1200, [WEIGHT_KG_IDX]: 85.5 })] }])
+    const result = await svc.previewImport('0X220', buffer, 'admin')
+    expect(result.mismatchedCells).toEqual([
+      { zone: 'Zone-A', mark: 'TC-CO1', column: 'Weight (Kg.)', fileValue: 85.5, systemValue: 100 },
+      { zone: 'Zone-A', mark: 'TC-CO1', column: 'LENGTH (mm)', fileValue: 1200, systemValue: 1000 },
+    ])
+    await expect(svc.confirmImport('0X220', buffer, 'f.xlsx', 1, 'admin')).rejects.toThrow(/read-only cell/)
+    expect(prisma.bom_assembly_progress.upsert).not.toHaveBeenCalled()
+  })
+
+  it('name, qty and a cleared cell count as mismatches; float noise and blank-vs-null do not', async () => {
+    const prisma = makePrisma({
+      bom_assembly: { findMany: jest.fn().mockResolvedValue([{
+        id: 80, assembly_mark: 'TC-CO1', qty: 4, name: 'COLUMN', weight_kg: 100.004,
+        surface_area_m2: null, length_mm: 1000, width_mm: 300, height_mm: 8000,
+      }]) },
+    })
+    const svc = makeService(prisma)
+    const ok = buildWorkbookBuffer('0X220', [{ name: 'Zone-A', rows: [baseRow('TC-CO1', { [PAINT_AREA_IDX]: null })] }])
+    expect((await svc.previewImport('0X220', ok, 'admin')).mismatchedCells).toEqual([])
+
+    const bad = buildWorkbookBuffer('0X220', [{ name: 'Zone-A', rows: [baseRow('TC-CO1', { [PAINT_AREA_IDX]: null, [NAME_IDX]: 'BEAM', [QTY_IDX]: 2, [WIDTH_IDX]: null })] }])
+    const cols = (await svc.previewImport('0X220', bad, 'admin')).mismatchedCells.map(c => c.column)
+    expect(cols).toEqual(['ประเภทชิ้นงาน', 'จำนวน (Pcs.)', 'WIDTH (mm)'])
+  })
+})
+
+// 2026-12-04 review — an untouched re-export must not be blocked.
+describe('ProgressImportService — untouched re-export', () => {
+  const ERECTED_IDX = IDX_OF(c => c.field === 'erected_pcs')
+
+  it('a stored pcs value above the current qty (BOM qty cut) does not block when unchanged', async () => {
+    const prisma = makePrisma({
+      bom_assembly_progress: {
+        findUnique: jest.fn().mockResolvedValue({ cut: 3, payment_status: 'Not Disbursed', erected_pcs: 5 }),
+        upsert: jest.fn(),
+      },
+    })
+    const svc = makeService(prisma) // qty 4, stored erected_pcs 5
+    const same = buildWorkbookBuffer('0X220', [{ name: 'Zone-A', rows: [baseRow('TC-CO1', { [ERECTED_IDX]: 5 })] }])
+    const r = await svc.previewImport('0X220', same, 'admin')
+    expect(r.outOfRangeCells).toEqual([])
+    expect(r.changes).toEqual([])
+    const typed = buildWorkbookBuffer('0X220', [{ name: 'Zone-A', rows: [baseRow('TC-CO1', { [ERECTED_IDX]: 6 })] }])
+    expect((await svc.previewImport('0X220', typed, 'admin')).outOfRangeCells).toHaveLength(1)
+  })
+
+  it('reads zones in the export order', async () => {
+    const prisma = makePrisma()
+    await makeService(prisma).previewImport('0X220', buildWorkbookBuffer('0X220', [{ name: 'Zone-A', rows: [baseRow('TC-CO1')] }]), 'admin')
+    expect(prisma.project_zone.findMany).toHaveBeenCalledWith(expect.objectContaining({ orderBy: [{ erection_sequence: 'asc' }, { id: 'asc' }] }))
   })
 })
