@@ -53,7 +53,21 @@ describe('ProgressExportService.exportProgress', () => {
     const prisma = makePrisma()
     const svc = new ProgressExportService(prisma)
     const { filename } = await svc.exportProgress('0X220')
-    expect(filename).toMatch(/^0X220_progress_\d{4}-\d{2}-\d{2}\.xlsx$/)
+    expect(filename).toMatch(/^0X220_progress_\d{4}-\d{2}-\d{2}_\d{4}\.xlsx$/)
+  })
+
+  it('filename and exported_at use Thai time — 00:30 Bangkok is already the next day', async () => {
+    jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'setTimeout', 'setInterval', 'queueMicrotask'] })
+    jest.setSystemTime(new Date('2026-12-04T17:30:05Z')) // = 2026-12-05 00:30:05 +07:00
+    try {
+      const svc = new ProgressExportService(makePrisma())
+      const { buffer, filename } = await svc.exportProgress('0X220')
+      expect(filename).toBe('0X220_progress_2026-12-05_0030.xlsx')
+      const meta = (await readBack(buffer)).getWorksheet('_meta')!
+      expect(meta.getCell(2, 2).value).toBe('2026-12-05T00:30:05+07:00')
+    } finally {
+      jest.useRealTimers()
+    }
   })
 
   it('writes a hidden _meta sheet with project_code + exported_at, added first', async () => {
@@ -65,7 +79,7 @@ describe('ProgressExportService.exportProgress', () => {
     expect(wb.worksheets[0].name).toBe(META_SHEET_NAME)
     expect(wb.worksheets[0].state).toBe('veryHidden')
     const metaRows = wb.getWorksheet(META_SHEET_NAME)!.getRows(1, 2)!.map(r => (r.values as unknown[]).slice(1))
-    expect(metaRows).toEqual([['project_code', '0X220'], ['exported_at', expect.stringMatching(/^\d{4}-\d{2}-\d{2}$/)]])
+    expect(metaRows).toEqual([['project_code', '0X220'], ['exported_at', expect.stringMatching(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+07:00$/)]])
   })
 
   it('row 1 is a title merged across every column, mentioning the project only (not the zone)', async () => {
