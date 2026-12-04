@@ -169,12 +169,19 @@ export class ProgressImportService {
 
     // No cellDates: in Asia/Bangkok it turns 2026-12-15 into Dec 14 23:59:56.
     // Date cells stay serial numbers and parseDateCell decodes them exactly.
-    const workbook = XLSX.read(buffer, { type: 'buffer' })
+    // sheetRows bounds the parse itself; the per-sheet size gate below reads
+    // !fullref, so a taller sheet is still rejected.
+    const workbook = XLSX.read(buffer, { type: 'buffer', sheetRows: MAX_SHEET_ROWS + 1 })
 
     const metaSheet = workbook.Sheets[META_SHEET_NAME]
     if (!metaSheet) throw new BadRequestException('This file has no _meta sheet — it was not exported from this system.')
-    const metaRows = XLSX.utils.sheet_to_json<unknown[]>(metaSheet, { header: 1 })
-    const metaProjectCode = metaRows.find(r => r[0] === 'project_code')?.[1]
+    // Read only the first few cells — never decode the whole _meta sheet.
+    let metaProjectCode: unknown
+    for (let r = 0; r < 10 && metaProjectCode === undefined; r++) {
+      if (metaSheet[XLSX.utils.encode_cell({ r, c: 0 })]?.v === 'project_code') {
+        metaProjectCode = metaSheet[XLSX.utils.encode_cell({ r, c: 1 })]?.v
+      }
+    }
     if (metaProjectCode !== project.project_code) {
       throw new BadRequestException(`This file was exported from project "${metaProjectCode ?? '?'}", not "${project.project_code}".`)
     }
@@ -193,7 +200,8 @@ export class ProgressImportService {
       if (!sheet) continue // no sheet for this zone in the upload — not an error, just nothing to do
       // Size gate BEFORE decoding cells — a crafted !ref must not make
       // sheet_to_json allocate millions of rows/columns.
-      const range = XLSX.utils.decode_range(sheet['!ref'] ?? 'A1')
+      // !fullref = the declared size before sheetRows truncated the parse.
+      const range = XLSX.utils.decode_range(sheet['!fullref'] ?? sheet['!ref'] ?? 'A1')
       const refWidth = range.e.c - range.s.c + 1
       if (refWidth > totalCols) {
         throw new BadRequestException(

@@ -548,3 +548,16 @@ describe('ProgressImportService — untouched re-export', () => {
     expect(prisma.project_zone.findMany).toHaveBeenCalledWith(expect.objectContaining({ orderBy: [{ erection_sequence: 'asc' }, { id: 'asc' }] }))
   })
 })
+
+describe('ProgressImportService — parse bounds', () => {
+  it('a huge _meta range does not get decoded; project_code is still read from the first rows', async () => {
+    const svc = makeService(makePrisma())
+    const wb = XLSX.utils.book_new()
+    const meta = XLSX.utils.aoa_to_sheet([['project_code', '0X220']])
+    meta['!ref'] = 'A1:ZZ900000'
+    XLSX.utils.book_append_sheet(wb, meta, META_SHEET_NAME)
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([...buildHeaderRows(), baseRow('TC-CO1', { [CUT_IDX]: 50 })]), 'Zone-A')
+    const buffer = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' }) as Buffer
+    expect((await svc.previewImport('0X220', buffer, 'admin')).changes).toHaveLength(1)
+  })
+})
