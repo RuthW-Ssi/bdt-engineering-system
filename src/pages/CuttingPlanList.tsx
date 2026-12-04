@@ -11,17 +11,20 @@ import { usePermission } from '../hooks/usePermission'
 import { planLabel } from '../lib/cuttingPlan/planLabel'
 import { CuttingPlanUploadModal } from '../components/cuttingPlan/CuttingPlanUploadModal'
 import { ShapeTestPanel } from '../components/cuttingPlanTest/ShapeTestPanel'
+import { PlateTestPanel } from '../components/cuttingPlanTest/PlateTestPanel'
 import { RemnantRegister } from '../components/cuttingPlan/RemnantRegister'
 
 const LIMIT = 10
 
 // Plate = .txt nesting reports. Shape = CutLogic 1D cutting-layout PDFs for pipe/rod (2026-11-10).
 // CP-Shape-Test (2026-11-11) = our own pipe layouts from a part list; a separate test bench, no uploads, no DB.
+// CP-Plate-Test (2026-11-30, CPP-ST-001) = the same for plates, from Tekla NC1 files.
 export const TABS = [
   { key: 'plate', label: 'Plate' },
   { key: 'shape', label: 'Shape' },
   { key: 'remnants', label: 'Remnants' }, // user report 2026-11-26: remnant database for reuse (Plate + Shape)
   { key: 'shape-test', label: 'CP-Shape-Test' },
+  { key: 'plate-test', label: 'CP-Plate-Test' },
 ] as const
 type TabKey = (typeof TABS)[number]['key']
 export const tabFromParam = (v: string | null): TabKey => TABS.find(t => t.key === v)?.key ?? 'plate'
@@ -34,7 +37,7 @@ export function CuttingPlanList() {
   const navigate = useNavigate()
   const [searchParams, setSearchParams] = useSearchParams()
   const tab = tabFromParam(searchParams.get('tab'))
-  const isTest = tab === 'shape-test'
+  const isTest = tab === 'shape-test' || tab === 'plate-test'
   const noUploads = isTest || tab === 'remnants' // these tabs list no uploads
   const [search, setSearch] = useState('')
   const [uploadOpen, setUploadOpen] = useState(false)
@@ -110,7 +113,7 @@ export function CuttingPlanList() {
       </div>
 
       {isTest ? (
-        <div style={{ flex: 1, overflowY: 'auto', padding: '16px 24px' }}><ShapeTestPanel /></div>
+        <div style={{ flex: 1, overflowY: 'auto', padding: '16px 24px' }}>{tab === 'plate-test' ? <PlateTestPanel /> : <ShapeTestPanel />}</div>
       ) : tab === 'remnants' ? (
         <div style={{ flex: 1, overflowY: 'auto', padding: '16px 24px' }}><RemnantRegister /></div>
       ) : <>

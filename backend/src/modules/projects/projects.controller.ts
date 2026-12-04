@@ -1,12 +1,16 @@
 import {
   Controller, Get, Post, Patch, Delete, Body, Param, ParseIntPipe, Query, UseGuards, Res,
+  UseInterceptors, UploadedFile, BadRequestException,
 } from '@nestjs/common'
+import { FileInterceptor } from '@nestjs/platform-express'
+import { memoryStorage } from 'multer'
 import { Response } from 'express'
-import { ApiTags, ApiOperation, ApiBearerAuth } from '@nestjs/swagger'
+import { ApiTags, ApiOperation, ApiBearerAuth, ApiConsumes, ApiBody } from '@nestjs/swagger'
 import { ProjectsService } from './projects.service'
 import { ProjectProgressService, UpdateAssemblyProgressDto, BulkUpdateAssemblyProgressDto } from './project-progress.service'
 import { ProgressExportService } from './progress-export.service'
 import { ProgressHistoryService } from './progress-history.service'
+import { ProgressImportService } from './progress-import.service'
 import { CreateProjectDto } from './dto/create-project.dto'
 import { UpdateProjectDto } from './dto/update-project.dto'
 import { QueryProjectDto } from './dto/query-project.dto'
@@ -27,6 +31,7 @@ export class ProjectsController {
     private readonly progressSvc: ProjectProgressService,
     private readonly exportSvc: ProgressExportService,
     private readonly historySvc: ProgressHistoryService,
+    private readonly importSvc: ProgressImportService,
   ) {}
 
   @Post()
@@ -152,6 +157,31 @@ export class ProjectsController {
     return this.progressSvc.restorePlaceholderAssembly(code, assemblyId, user.sub)
   }
 
+  // Excel import (restored 2026-12-03) — only a file exported by this
+  // system. Preview never writes; confirm re-parses the same file on the
+  // server. Both apply the department rule to every changed field.
+  @Post(':project_code/progress/import/preview')
+  @RequiresPermission('project-tracking', 'update')
+  @ApiConsumes('multipart/form-data')
+  @ApiBody({ schema: { type: 'object', properties: { file: { type: 'string', format: 'binary' } } } })
+  @ApiOperation({ summary: 'Parse + validate an uploaded progress Excel file, no writes — returns the field-level diff, unmatched marks, and skipped cells' })
+  @UseInterceptors(FileInterceptor('file', { storage: memoryStorage(), limits: { fileSize: 20 * 1024 * 1024 } }))
+  async previewProgressImport(@Param('project_code') code: string, @UploadedFile() file: MulterFile, @CurrentUser() user: JwtPayload) {
+    assertXlsx(file)
+    return this.importSvc.previewImport(code, file.buffer, await this.progressSvc.departmentOf(user.sub))
+  }
+
+  @Post(':project_code/progress/import/confirm')
+  @RequiresPermission('project-tracking', 'update')
+  @ApiConsumes('multipart/form-data')
+  @ApiBody({ schema: { type: 'object', properties: { file: { type: 'string', format: 'binary' } } } })
+  @ApiOperation({ summary: 'Re-parse the same file server-side and apply every changed cell in one transaction, logged as one import batch' })
+  @UseInterceptors(FileInterceptor('file', { storage: memoryStorage(), limits: { fileSize: 20 * 1024 * 1024 } }))
+  async confirmProgressImport(@Param('project_code') code: string, @UploadedFile() file: MulterFile, @CurrentUser() user: JwtPayload) {
+    assertXlsx(file)
+    return this.importSvc.confirmImport(code, file.buffer, file.originalname, user.sub, await this.progressSvc.departmentOf(user.sub))
+  }
+
   // Registered before ':assembly_id' below — same path prefix, and NestJS
   // matches route declarations in order, so 'bulk' must come first or it'd
   // never be reached (ParseIntPipe would 400 on the literal "bulk" first).
@@ -228,4 +258,11 @@ export class ProjectsController {
   actionClose(@Param('project_code') code: string, @CurrentUser() user: JwtPayload) {
     return this.svc.doAction(code, 'action_close', user.sub)
   }
+}
+
+interface MulterFile { originalname: string; size: number; buffer: Buffer }
+
+function assertXlsx(file: MulterFile | undefined): asserts file is MulterFile {
+  if (!file) throw new BadRequestException('No file uploaded')
+  if (!/\.xlsx$/i.test(file.originalname)) throw new BadRequestException('Progress import: .xlsx only (use the file exported from this page)')
 }
