@@ -4,6 +4,7 @@ import { PrismaService } from '../../prisma/prisma.service'
 import {
   PROGRESS_EXPORT_COLUMNS, META_SHEET_NAME, sanitizeSheetNames,
   computeColumnGroups, HEADER_ROWS, DATA_START_ROW, GROUP_RESPONSIBLE_LABELS,
+  EDITABLE_FILL, isEditableColumn, computeProgressMetrics, zoneTotalWeightKg,
   type ProgressComputedKind,
 } from './progress-excel'
 
@@ -53,7 +54,7 @@ function colLetter(n: number): string {
   return s
 }
 
-import { PAYMENT_STATUSES, STAGE_WEIGHTS, effectiveQty, type FabStage, type PaymentStatus } from './progress-shared'
+import { PAYMENT_STATUSES, type PaymentStatus } from './progress-shared'
 
 interface AssemblyRow {
   assembly_mark: string
@@ -67,8 +68,6 @@ interface AssemblyRow {
   progress: Record<string, unknown> | null
   dispatch: { zone_id: number | null }
 }
-
-type ComputedMetrics = Record<ProgressComputedKind, number | null>
 
 @Injectable()
 export class ProgressExportService {
@@ -114,14 +113,17 @@ export class ProgressExportService {
       this.writeHeader(sheet, project.name)
 
       const rows = assemblies.filter(a => a.dispatch.zone_id === zone.id) as unknown as AssemblyRow[]
-      const totalWeightKg = rows.reduce((sum, a) => sum + this.weightOf(a) * effectiveQty(a.qty), 0)
+      const totalWeightKg = zoneTotalWeightKg(rows)
 
       rows.forEach((a, idx) => {
         const row = sheet.addRow(this.buildDataRow(idx, zone.label, a, totalWeightKg))
         PROGRESS_EXPORT_COLUMNS.forEach((col, colIdx) => {
           const cell = row.getCell(colIdx + 1)
           cell.border = FULL_THIN_BORDER
-          if (col.dataFillArgb) cell.fill = solidFill(col.dataFillArgb)
+          if (isEditableColumn(col)) {
+            cell.fill = solidFill(EDITABLE_FILL)
+            cell.protection = { locked: false }
+          }
         })
       })
 
@@ -153,6 +155,13 @@ export class ProgressExportService {
         })
       }
     })
+
+    // Lock everything but the yellow cells. No password — this only stops
+    // accidental typing; import still checks every cell on its own.
+    for (const sheet of workbook.worksheets) {
+      if (sheet.name === META_SHEET_NAME) continue
+      await sheet.protect('', { selectLockedCells: true, selectUnlockedCells: true, formatColumns: true, formatRows: true })
+    }
 
     const buffer = await workbook.xlsx.writeBuffer()
     const filename = `${project.project_code}_progress_${new Date().toISOString().slice(0, 10)}.xlsx`
@@ -220,46 +229,9 @@ export class ProgressExportService {
     })
   }
 
-  private weightOf(a: AssemblyRow): number {
-    return a.weight_kg != null ? Number(a.weight_kg) : 0
-  }
-
-  private computeMetrics(a: AssemblyRow, totalWeightKg: number): ComputedMetrics {
-    const p = a.progress
-    const empty: ComputedMetrics = {
-      fab_overall_pct: null, zone_fab_contribution_pct: null, load_pct: null,
-      erection_weight_kg: null, erection_pcs_pct: null, zone_erection_contribution_pct: null,
-    }
-    if (!p) return empty // no progress row yet — blank, not zero, matches the sheet's own convention
-
-    const qty = effectiveQty(a.qty)
-    const weightKg = this.weightOf(a)
-    const rowWeightShare = totalWeightKg > 0 ? (weightKg * qty) / totalWeightKg : 0
-
-    const fabOverallPct = Math.round(
-      (Object.keys(STAGE_WEIGHTS) as FabStage[]).reduce((sum, stage) => {
-        const pct = Number(p[stage] ?? 0)
-        return sum + pct * STAGE_WEIGHTS[stage]
-      }, 0) / 100,
-    )
-    const loadedPcs = Number(p.loaded_pcs ?? 0)
-    const erectedPcs = Number(p.erected_pcs ?? 0)
-    const loadPct = Math.round((loadedPcs / qty) * 100)
-    const erectionPcsPct = Math.round((erectedPcs / qty) * 100)
-
-    return {
-      fab_overall_pct: fabOverallPct,
-      zone_fab_contribution_pct: Math.round(rowWeightShare * (fabOverallPct / 100) * 10000) / 100,
-      load_pct: loadPct,
-      erection_weight_kg: Math.round(((weightKg * erectedPcs) / qty) * 100) / 100,
-      erection_pcs_pct: erectionPcsPct,
-      zone_erection_contribution_pct: Math.round(rowWeightShare * (erectionPcsPct / 100) * 10000) / 100,
-    }
-  }
-
   private buildDataRow(idx: number, zoneLabel: string, a: AssemblyRow, totalWeightKg: number): unknown[] {
     const p = a.progress
-    const metrics = this.computeMetrics(a, totalWeightKg)
+    const metrics = computeProgressMetrics(a, p, totalWeightKg)
     return PROGRESS_EXPORT_COLUMNS.map(col => {
       switch (col.kind) {
         case 'index': return idx + 1

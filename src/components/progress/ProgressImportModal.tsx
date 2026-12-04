@@ -3,7 +3,7 @@ import { X, ChevronDown, ChevronUp } from 'lucide-react'
 import { FileDropzone } from '../bom/FileDropzone'
 import { ProgressDiffTable, FIELD_LABEL } from './ProgressDiffTable'
 import { usePreviewProgressImport, useConfirmProgressImport } from '../../hooks/useProjectProgress'
-import type { ProgressImportSkip, ProgressImportResult } from '../../api/projectProgress'
+import type { ProgressImportSkip, ProgressImportResult, ProgressImportComputedEdit } from '../../api/projectProgress'
 
 interface Props {
   projectCode: string
@@ -99,6 +99,13 @@ export function ProgressImportModal({ projectCode, onClose }: Props) {
   const sections = result ? blockingSections(result) : []
   const blocked = sections.length > 0
   const canApply = !!result && !blocked && result.changes.length > 0
+  // Grouped by the column the user should edit instead.
+  const computedNotice: [string, ProgressImportComputedEdit[]][] = []
+  for (const c of result?.computedEdits ?? []) {
+    const group = computedNotice.find(([instead]) => instead === c.editInstead)
+    if (group) group[1].push(c)
+    else computedNotice.push([c.editInstead, [c]])
+  }
 
   return (
     <div
@@ -161,8 +168,23 @@ export function ProgressImportModal({ projectCode, onClose }: Props) {
                     ))}
                   </div>
                 )}
+                {computedNotice.length > 0 && (
+                  <div style={{ background: '#FEF3C7', border: '1px solid #FDE68A', borderRadius: 8, padding: '10px 12px', fontSize: 12.5, color: '#92400E', marginBottom: 12, lineHeight: 1.6 }}>
+                    <div style={{ fontWeight: 700, marginBottom: 4 }}>
+                      {computedNotice.length} calculated cell{computedNotice.length === 1 ? ' was' : 's were'} edited — calculated columns are not imported.
+                    </div>
+                    {computedNotice.map(([instead, cells]) => (
+                      <div key={instead} style={{ marginTop: 6 }}>
+                        <div style={{ fontWeight: 600 }}>To change these, edit "{instead}" instead:</div>
+                        <div style={{ maxHeight: 120, overflowY: 'auto' }}>
+                          {cells.map((c, i) => <div key={i} style={MONO}>• {c.zone} / {c.mark} · {c.column}: file {String(c.fileValue)}, system {c.systemValue ?? '(blank)'}</div>)}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
                 <div style={{ border: '1px solid #E0E0E0', borderRadius: 8, overflow: 'hidden', maxHeight: 320, overflowY: 'auto' }}>
-                  <ProgressDiffTable changes={result.changes} emptyMessage="No changes — this file matches current progress exactly" />
+                  <ProgressDiffTable changes={result.changes} emptyMessage={computedNotice.length ? 'No changes to import' : 'No changes — this file matches current progress exactly'} />
                 </div>
                 <CollapsibleMarkList
                   label="Cells skipped (invalid value)"

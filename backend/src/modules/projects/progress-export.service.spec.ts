@@ -198,7 +198,7 @@ describe('ProgressExportService.exportProgress', () => {
     expect(dataRow[ERECTED_PCS_COL + 3]).toBe(50) // 'Progress % by Pcs' = erected/qty = 1/2 = 50%
   })
 
-  it('fills match the legacy sheet\'s own colors: gray header, green on hand-tracked cells', async () => {
+  it('gray header; light yellow on every editable cell, nothing on locked ones', async () => {
     const progress = {
       cut: 100, buildup: 100, weld1: 100, fitup_drill: 100, weld2: 100, qc_inspection: 100, primer: 100, fireproof: 100, top_coat: 100, qc_final: 100,
       plan_load_date: null, actual_load_date: new Date('2026-06-01'), loaded_pcs: 5,
@@ -226,10 +226,36 @@ describe('ProgressExportService.exportProgress', () => {
     expect(fillArgb(2, MARK_COL)).toBe('FFD9D9D9') // header row
 
     const r = DATA_START_ROW
-    expect(fillArgb(r, CUT_COL)).toBe('FFF4FCA6') // fab stage data cell
-    expect(fillArgb(r, ERECTED_PCS_COL)).toBe('FFF4FCA6') // Erection by Pcs.
-    expect(fillArgb(r, MARK_COL)).toBeUndefined() // readonly/reference columns stay unfilled
-    expect(fillArgb(r, PAYMENT_STATUS_COL)).toBeUndefined() // no flat fill — colored via conditional formatting instead
+    PROGRESS_EXPORT_COLUMNS.forEach((col, i) => {
+      const editable = ['fab_stage', 'date', 'pcs', 'status'].includes(col.kind)
+      expect([col.header, fillArgb(r, i + 1)]).toEqual([col.header, editable ? 'FFFFF2CC' : undefined])
+    })
+  })
+
+  it('locks every sheet except the yellow cells (no password); _meta untouched', async () => {
+    const svc = new ProgressExportService(makePrisma({
+      bom_assembly: {
+        findMany: jest.fn().mockResolvedValue([
+          { assembly_mark: 'TC-CO1', name: 'COLUMN', weight_kg: 100, qty: 2, surface_area_m2: null, length_mm: null, width_mm: null, height_mm: null, progress: null, dispatch: { zone_id: 10 } },
+        ]),
+      },
+    }))
+    const { buffer } = await svc.exportProgress('0X220')
+    const wb = await readBack(buffer)
+    const sheet = wb.getWorksheet('Zone-A')!
+    const protection = (sheet as unknown as { sheetProtection: Record<string, unknown> }).sheetProtection // untyped in exceljs
+    // Written as <sheetProtection sheet="1" formatColumns="0" formatRows="0"/> — any cell
+    // can still be selected, columns/rows resized; nothing else changes.
+    expect(protection).toMatchObject({ sheet: true, formatColumns: true, formatRows: true })
+    expect(protection.selectLockedCells).not.toBe(false)
+    expect(protection.hashValue).toBeUndefined()
+    const r = DATA_START_ROW
+    PROGRESS_EXPORT_COLUMNS.forEach((col, i) => {
+      const editable = ['fab_stage', 'date', 'pcs', 'status'].includes(col.kind)
+      // a cell with no protection object inherits Excel's default: locked
+      expect([col.header, sheet.getCell(r, i + 1).protection?.locked !== false]).toEqual([col.header, !editable])
+    })
+    expect(sheet.getCell(2, MARK_COL).protection?.locked).not.toBe(false) // header locked
   })
 
   it('header rows use the legacy sheet\'s own font (Angsana New) at its per-row sizes', async () => {

@@ -328,6 +328,7 @@ export interface ProgressImportSkip { zone: string; mark: string; field: string;
 export interface ProgressImportUnmatched { zone: string; mark: string }
 export interface ProgressImportDuplicate { zone: string; mark: string; rows: number[] }
 export interface ProgressImportMismatch { zone: string; mark: string; column: string; fileValue: unknown; systemValue: unknown }
+export interface ProgressImportComputedEdit { zone: string; mark: string; column: string; fileValue: unknown; systemValue: number | null; editInstead: string }
 export interface ProgressImportResult {
   changes: ProgressImportChange[]
   skippedCells: ProgressImportSkip[]
@@ -337,6 +338,8 @@ export interface ProgressImportResult {
   unmatchedMarks: ProgressImportUnmatched[] // mark not in that zone
   duplicateMarks: ProgressImportDuplicate[] // same mark on several rows
   mismatchedCells: ProgressImportMismatch[] // read-only cell differs from the system
+  // Not blocking — a computed cell typed over; it is never imported.
+  computedEdits?: ProgressImportComputedEdit[]
 }
 
 function importForm(file: File) {
