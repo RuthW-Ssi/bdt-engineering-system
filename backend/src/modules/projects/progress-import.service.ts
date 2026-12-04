@@ -321,7 +321,12 @@ export class ProgressImportService {
           if (!col.field || col.kind === 'readonly') return
           let raw = dataRow[i]
           if (typeof raw === 'string') raw = raw.trim() // a stray space typed in Excel
-          if (raw === null || raw === undefined || raw === '') return // blank cell = no-op
+          const numeric = col.kind === 'fab_stage' || col.kind === 'pcs'
+          // Blank number cell = 0 (2026-12-04); blank date/status = no-op.
+          if (raw === null || raw === undefined || raw === '') {
+            if (!numeric) return
+            raw = 0
+          }
           // "50%" typed in Excel is stored as 0.5 with a % format — read it back as 50.
           if (col.kind === 'fab_stage' && typeof raw === 'number' && isPercentCell(sheet, DATA_START_ROW - 1 + rowIdx, i)) {
             raw = raw * 100
@@ -341,6 +346,9 @@ export class ProgressImportService {
             }
             return
           }
+          // 0 over nothing stored yet means the same thing — not a change, so an
+          // untouched re-export of a mark with no progress stays at zero changes.
+          if (numeric && parsed.value === 0 && current?.[col.field as keyof typeof current] == null) return
           fields[col.field as AuditableField] = parsed.value
         })
 
