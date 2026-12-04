@@ -2,7 +2,7 @@ import { Injectable, NotFoundException, BadRequestException } from '@nestjs/comm
 import * as XLSX from 'xlsx'
 import { PrismaService } from '../../prisma/prisma.service'
 import { stripContractPrefix } from '../bom-upload/xlsx-parser.service'
-import { PROGRESS_EXPORT_COLUMNS, META_SHEET_NAME, sanitizeSheetNames, computeColumnGroups, HEADER_ROWS, DATA_START_ROW } from './progress-excel'
+import { PROGRESS_EXPORT_COLUMNS, META_SHEET_NAME, sanitizeSheetNames, computeColumnGroups, HEADER_ROWS, DATA_START_ROW, computeProgressMetrics, zoneTotalWeightKg, type ProgressComputedKind } from './progress-excel'
 import { effectiveQty, PAYMENT_STATUSES, buildProgressCreateDefaults } from './progress-shared'
 import { ProgressChangeLogService, type AuditableField, type DiffEntry } from './progress-change-log.service'
 import { assertDepartmentCanEdit } from './progress-department'
@@ -15,6 +15,19 @@ const MAX_SHEET_COLS = 200
 
 const MARK_COL_INDEX = PROGRESS_EXPORT_COLUMNS.findIndex(c => c.kind === 'mark') // 0-indexed
 const READONLY_COLUMNS = PROGRESS_EXPORT_COLUMNS.flatMap((c, i) => (c.kind === 'readonly' && c.field ? [{ index: i, field: c.field, header: c.header }] : []))
+// Per-row computed columns, and where the user should type instead. The two
+// zone-share columns are left out: a BOM change in the zone shifts every
+// row's share, which would read as the user editing them all.
+const EDIT_INSTEAD: Partial<Record<ProgressComputedKind, string>> = {
+  fab_overall_pct: 'Cut … QC Final Inspection',
+  load_pct: 'จำนวนที่โหลด (Pcs.)',
+  erection_weight_kg: 'Erection by Pcs.',
+  erection_pcs_pct: 'Erection by Pcs.',
+}
+const COMPUTED_COLUMNS = PROGRESS_EXPORT_COLUMNS.flatMap((c, i) => {
+  const editInstead = c.computed && EDIT_INSTEAD[c.computed]
+  return c.computed && editInstead ? [{ index: i, kind: c.computed, header: c.header, editInstead }] : []
+})
 // Excel can carry a float a hair off what was written (e.g. 12.299999).
 const NUMBER_TOLERANCE = 0.01
 
@@ -50,6 +63,7 @@ export interface ProgressImportSkip { zone: string; mark: string; field: Auditab
 export interface ProgressImportUnmatched { zone: string; mark: string }
 export interface ProgressImportDuplicate { zone: string; mark: string; rows: number[] }
 export interface ProgressImportMismatch { zone: string; mark: string; column: string; fileValue: unknown; systemValue: unknown }
+export interface ProgressImportComputedEdit { zone: string; mark: string; column: string; fileValue: unknown; systemValue: number | null; editInstead: string }
 export interface ProgressImportResult {
   changes: ProgressImportChange[]
   skippedCells: ProgressImportSkip[]
@@ -66,6 +80,9 @@ export interface ProgressImportResult {
   unknownSheets: string[]
   // A % outside 0–100 or a pcs count outside 0–qty — never clamped silently.
   outOfRangeCells: ProgressImportSkip[]
+  // Not blocking: a computed cell typed over (it is never imported) — the
+  // user is told which column to edit instead.
+  computedEdits: ProgressImportComputedEdit[]
 }
 
 interface ParsedRow {
@@ -246,6 +263,7 @@ export class ProgressImportService {
     const outOfRangeCells: ProgressImportSkip[] = []
     const duplicateMarks: ProgressImportDuplicate[] = []
     const mismatchedCells: ProgressImportMismatch[] = []
+    const computedEdits: ProgressImportComputedEdit[] = []
 
     for (const { sheetName, zone } of sheetsToParse) {
       const sheet = workbook.Sheets[sheetName]
@@ -261,6 +279,7 @@ export class ProgressImportService {
           name: true, weight_kg: true, surface_area_m2: true, length_mm: true, width_mm: true, height_mm: true,
         },
       })
+      const totalWeightKg = zoneTotalWeightKg(assemblies)
       const byMark = new Map(assemblies.map(a => [a.assembly_mark, a]))
       const rowsByAssembly = new Map<number, { mark: string; rows: number[] }>()
 
@@ -286,6 +305,17 @@ export class ProgressImportService {
         const qty = effectiveQty(assembly.qty)
 
         const current = await this.prisma.bom_assembly_progress.findUnique({ where: { assembly_id: assembly.id } })
+        // A computed cell that no longer matches the system's own formula was
+        // typed over. Blank = no-op, like every other cell.
+        const metrics = computeProgressMetrics(assembly, current as Record<string, unknown> | null, totalWeightKg)
+        for (const col of COMPUTED_COLUMNS) {
+          const raw = dataRow[col.index]
+          if (raw == null || String(raw).trim() === '') continue
+          const expected = metrics[col.kind]
+          if (expected == null || !(Math.abs(Number(raw) - expected) <= NUMBER_TOLERANCE)) {
+            computedEdits.push({ zone: zone.label, mark, column: col.header, fileValue: raw, systemValue: expected, editInstead: col.editInstead })
+          }
+        }
         const fields: Partial<Record<AuditableField, unknown>> = {}
         PROGRESS_EXPORT_COLUMNS.forEach((col, i) => {
           if (!col.field || col.kind === 'readonly') return
@@ -322,7 +352,7 @@ export class ProgressImportService {
       }
     }
 
-    return { rows, unmatchedMarks, skippedCells, unknownSheets, outOfRangeCells, duplicateMarks, mismatchedCells }
+    return { rows, unmatchedMarks, skippedCells, unknownSheets, outOfRangeCells, duplicateMarks, mismatchedCells, computedEdits }
   }
 
   private parseCell(kind: string, raw: unknown, qty: number): { value?: unknown; error?: string; outOfRange?: string } {
