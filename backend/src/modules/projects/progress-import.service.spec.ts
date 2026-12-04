@@ -2,7 +2,7 @@ import * as XLSX from 'xlsx'
 import { ForbiddenException } from '@nestjs/common'
 import { ProgressImportService } from './progress-import.service'
 import { ProgressChangeLogService } from './progress-change-log.service'
-import { PROGRESS_EXPORT_COLUMNS, META_SHEET_NAME, computeColumnGroups } from './progress-excel'
+import { PROGRESS_EXPORT_COLUMNS, META_SHEET_NAME, computeColumnGroups, computeProgressMetrics } from './progress-excel'
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
@@ -129,7 +129,7 @@ describe('ProgressImportService.previewImport', () => {
     const buffer = buildWorkbookBuffer('0X220', [{ name: 'Zone-A', rows: [baseRow('TC-CO1')] }])
 
     const result = await svc.previewImport('0X220', buffer, 'admin')
-    expect(result).toEqual({ changes: [], unmatchedMarks: [], skippedCells: [], unknownSheets: [], outOfRangeCells: [], duplicateMarks: [], mismatchedCells: [] })
+    expect(result).toEqual({ changes: [], unmatchedMarks: [], skippedCells: [], unknownSheets: [], outOfRangeCells: [], duplicateMarks: [], mismatchedCells: [], computedEdits: [] })
   })
 
   it('reports a diff only for the cell that actually changed', async () => {
@@ -263,6 +263,34 @@ describe('ProgressImportService.previewImport', () => {
     const result = await svc.previewImport('0X220', buffer, 'admin')
     expect(result.changes).toEqual([])
     expect(result.skippedCells).toEqual([])
+    // ...but the user is told it was typed over, and where to edit instead.
+    expect(result.computedEdits).toEqual([{ zone: 'Zone-A', mark: 'TC-CO1', column: 'SUM Progress By PCS.', fileValue: '999%', systemValue: expect.any(Number), editInstead: 'Cut … QC Final Inspection' }])
+  })
+
+  // The system's own values (what export wrote) are not edits, even when the
+  // user changed the source column next to them — Excel keeps no formulas.
+  it('computed cells matching the system formula raise no notice; a typed-over one does, without blocking', async () => {
+    const metrics = computeProgressMetrics({ weight_kg: 100, qty: 4 }, { cut: 3, payment_status: 'Not Disbursed' }, 400)
+    const at = (k: string) => PROGRESS_EXPORT_COLUMNS.findIndex(c => c.computed === k)
+    const asExported = Object.fromEntries(PROGRESS_EXPORT_COLUMNS.flatMap((c, i) => (c.computed ? [[i, metrics[c.computed]]] : [])))
+    const ERECTED = PROGRESS_EXPORT_COLUMNS.findIndex(c => c.field === 'erected_pcs')
+    const prisma = makePrisma()
+    const svc = makeService(prisma)
+
+    const clean = buildWorkbookBuffer('0X220', [{ name: 'Zone-A', rows: [baseRow('TC-CO1', { ...asExported, [ERECTED]: 2 })] }])
+    const ok = await svc.previewImport('0X220', clean, 'admin')
+    expect(ok.computedEdits).toEqual([])
+    expect(ok.changes).toEqual([{ zone: 'Zone-A', mark: 'TC-CO1', field: 'erected_pcs', old: null, new: 2 }])
+
+    const typed = buildWorkbookBuffer('0X220', [{ name: 'Zone-A', rows: [baseRow('TC-CO1', { ...asExported, [at('erection_pcs_pct')]: 100 })] }])
+    const r = await svc.previewImport('0X220', typed, 'admin')
+    expect(r.computedEdits).toEqual([{ zone: 'Zone-A', mark: 'TC-CO1', column: 'Progress % by Pcs', fileValue: 100, systemValue: 0, editInstead: 'Erection by Pcs.' }])
+    expect(r.changes).toEqual([])
+    await expect(svc.confirmImport('0X220', typed, 'f.xlsx', 1, 'admin')).resolves.toEqual({ batchId: null, updated: 0 })
+
+    // Zone-share columns are not checked — a BOM change shifts them all.
+    const shares = buildWorkbookBuffer('0X220', [{ name: 'Zone-A', rows: [baseRow('TC-CO1', { ...asExported, [at('zone_fab_contribution_pct')]: 42, [at('zone_erection_contribution_pct')]: 42 })] }])
+    expect((await svc.previewImport('0X220', shares, 'admin')).computedEdits).toEqual([])
   })
 })
 
