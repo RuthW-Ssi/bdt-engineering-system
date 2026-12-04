@@ -5,6 +5,7 @@ import {
   getProgressPositions, updateAssemblyProgress, bulkUpdateAssemblyProgress, deletePlaceholderAssembly,
   getDeletedPlaceholderAssemblies, restorePlaceholderAssembly,
   getProgressHistory, getProgressHistoryBatch, rollbackProgressBatch,
+  previewProgressImport, confirmProgressImport,
 } from '../api/projectProgress'
 import type { UpdateAssemblyProgressPayload, BulkUpdateAssemblyProgressPayload } from '../api/projectProgress'
 
@@ -165,6 +166,28 @@ export function useRollbackProgressBatch(projectCode: string | undefined) {
     mutationFn: ({ batchId, force }: { batchId: number; force: boolean }) => rollbackProgressBatch(projectCode!, batchId, force),
     onSuccess: (result) => {
       if (result.newBatchId == null && result.conflicts.length) return // conflict-only response, nothing changed yet
+      qc.invalidateQueries({ queryKey: ['project-progress', 'zone', projectCode] })
+      qc.invalidateQueries({ queryKey: ['project-progress', 'overview', projectCode] })
+      qc.invalidateQueries({ queryKey: ['project-progress', 'project-rows', projectCode] })
+      qc.invalidateQueries({ queryKey: ['project-progress', 'history', projectCode] })
+    },
+  })
+}
+
+// No global error toast — a rejected file (wrong project, old export,
+// department not allowed) carries a specific message the import modal shows
+// inline instead.
+export function usePreviewProgressImport(projectCode: string | undefined) {
+  return useMutation({
+    mutationFn: (file: File) => previewProgressImport(projectCode!, file),
+  })
+}
+
+export function useConfirmProgressImport(projectCode: string | undefined) {
+  const qc = useQueryClient()
+  return useMutation({
+    mutationFn: (file: File) => confirmProgressImport(projectCode!, file),
+    onSuccess: () => {
       qc.invalidateQueries({ queryKey: ['project-progress', 'zone', projectCode] })
       qc.invalidateQueries({ queryKey: ['project-progress', 'overview', projectCode] })
       qc.invalidateQueries({ queryKey: ['project-progress', 'project-rows', projectCode] })

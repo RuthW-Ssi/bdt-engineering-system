@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import { toast } from 'sonner'
-import { ArrowLeft, ChevronRight, Cuboid as CuboidIcon, Layers, Loader2, Download, History, Calendar, Info, Pencil, FileText } from 'lucide-react'
+import { ArrowLeft, ChevronRight, Cuboid as CuboidIcon, Layers, Loader2, Download, Upload, History, Calendar, Info, Pencil, FileText } from 'lucide-react'
 import { BimViewport } from '../components/bim/BimViewport'
 import type { BimFocusRequest, BimSelection } from '../components/bim/BimViewport'
 import { ProgressAssemblyTable } from '../components/progress/ProgressAssemblyTable'
@@ -25,6 +25,7 @@ import {
 import { useBimViewerToken } from '../hooks/useBim'
 import type { ProjectZoneDTO } from '../api/types'
 import { exportProgress } from '../api/projectProgress'
+import { ProgressImportModal } from '../components/progress/ProgressImportModal'
 import type { BimMatchResult, ProgressZoneRow, ProgressRollupTotals, PhaseKey, UpdateAssemblyProgressPayload, BulkUpdateAssemblyProgressPayload } from '../api/projectProgress'
 import type { ProjectDTO } from '../api/types'
 import { uploadLabel } from '../lib/bom/markRev'
@@ -446,6 +447,7 @@ export function ProjectProgress() {
   // interceptor means a plain <a href> to the endpoint wouldn't carry auth,
   // so this fetches as a blob first, then triggers the browser download.
   const [exporting, setExporting] = useState(false)
+  const [importOpen, setImportOpen] = useState(false)
   const handleExport = async () => {
     if (!code) return
     setExporting(true)
@@ -550,6 +552,20 @@ export function ProjectProgress() {
             {exporting ? <Loader2 size={13} className="animate-spin" /> : <Download size={13} />}
             Export
           </button>
+          {canUpdateProgress && (
+            <button
+              onClick={() => setImportOpen(true)}
+              title="Upload a progress Excel exported from this page — preview the changes before applying"
+              style={{
+                display: 'inline-flex', alignItems: 'center', gap: 6, font: 'inherit', fontSize: 12.5, fontWeight: 600,
+                color: '#1A1A1A', background: 'white', border: '1px solid #E0E0E0', borderRadius: 8,
+                padding: '6px 12px', cursor: 'pointer',
+              }}
+            >
+              <Upload size={13} />
+              Import
+            </button>
+          )}
           <button
             onClick={() => navigate(`/projects/${code}/progress/history`)}
             title="See every change made to progress data, with rollback"
@@ -796,6 +812,9 @@ export function ProjectProgress() {
           mark={selectedOverviewRow.mark}
           onClose={() => setOverviewDrawingOpen(false)}
         />
+      )}
+      {importOpen && (
+        <ProgressImportModal projectCode={code!} onClose={() => setImportOpen(false)} />
       )}
     </>
   )
