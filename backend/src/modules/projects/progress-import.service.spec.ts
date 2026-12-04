@@ -404,6 +404,52 @@ describe('ProgressImportService — confirm safety', () => {
     const buffer = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' }) as Buffer
     await expect(svc.previewImport('0X220', buffer, 'admin')).rejects.toThrow(/too many rows/)
   })
+
+  // Excel keeps formatted-but-empty cells in the sheet range (here out to AX,
+  // as in a real 0X222 file) — blank columns past the contract are not "extra".
+  it('accepts a sheet whose range has blank formatted columns past the last header', async () => {
+    const svc = makeService(makePrisma())
+    const wb = XLSX.utils.book_new()
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([['project_code', '0X220']]), META_SHEET_NAME)
+    const sheet = XLSX.utils.aoa_to_sheet([...buildHeaderRows(), baseRow('TC-CO1', { [CUT_IDX]: 80 })])
+    sheet['!ref'] = 'A1:AX50'
+    XLSX.utils.book_append_sheet(wb, sheet, 'Zone-A')
+    const buffer = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' }) as Buffer
+    const result = await svc.previewImport('0X220', buffer, 'admin')
+    expect(result.changes).toEqual([{ zone: 'Zone-A', mark: 'TC-CO1', field: 'cut', old: 3, new: 80 }])
+  })
+
+  // Excel stores a typed "50%" as 0.5 with a % number format.
+  it('reads a %-formatted fab cell as the percent the user typed', async () => {
+    const svc = makeService(makePrisma())
+    const wb = XLSX.utils.book_new()
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([['project_code', '0X220']]), META_SHEET_NAME)
+    const sheet = XLSX.utils.aoa_to_sheet([...buildHeaderRows(), baseRow('TC-CO1')])
+    sheet[XLSX.utils.encode_cell({ r: 4, c: CUT_IDX })] = { t: 'n', v: 0.5, z: '0%' }
+    XLSX.utils.book_append_sheet(wb, sheet, 'Zone-A')
+    const buffer = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' }) as Buffer
+    const result = await svc.previewImport('0X220', buffer, 'admin')
+    expect(result.changes).toEqual([{ zone: 'Zone-A', mark: 'TC-CO1', field: 'cut', old: 3, new: 50 }])
+  })
+
+  it('treats a cell holding only spaces as blank and trims typed text', async () => {
+    const svc = makeService(makePrisma())
+    const buffer = buildWorkbookBuffer('0X220', [{ name: 'Zone-A', rows: [baseRow('TC-CO1', { [CUT_IDX]: ' ', [PAYMENT_STATUS_IDX]: 'Paid ' })] }])
+    const result = await svc.previewImport('0X220', buffer, 'admin')
+    expect(result.changes).toEqual([{ zone: 'Zone-A', mark: 'TC-CO1', field: 'payment_status', old: 'Not Disbursed', new: 'Paid' }])
+    expect(result.skippedCells).toEqual([])
+  })
+
+  it('still rejects a sheet range absurdly wider than any export', async () => {
+    const svc = makeService(makePrisma())
+    const wb = XLSX.utils.book_new()
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([['project_code', '0X220']]), META_SHEET_NAME)
+    const sheet = XLSX.utils.aoa_to_sheet([...buildHeaderRows(), baseRow('TC-CO1')])
+    sheet['!ref'] = 'A1:XFD50'
+    XLSX.utils.book_append_sheet(wb, sheet, 'Zone-A')
+    const buffer = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' }) as Buffer
+    await expect(svc.previewImport('0X220', buffer, 'admin')).rejects.toThrow(/too many columns/)
+  })
 })
 
 // 2026-12-04 — a renamed sheet and an out-of-range value are shown at
