@@ -18,6 +18,11 @@ describe('stage keys', () => {
     expect(stageIdOf('stage:42')).toBe(42)
     expect(stageIdOf('cut')).toBeNull()
     expect(stageIdOf('stage:x')).toBeNull()
+    // only the canonical form — a look-alike key must not alias a real stage
+    expect(stageIdOf('stage:01')).toBeNull()
+    expect(stageIdOf('stage: 1')).toBeNull()
+    expect(stageIdOf('stage:1.0')).toBeNull()
+    expect(stageIdOf('stage:0')).toBeNull()
     expect(isStageField('stage:7')).toBe(true)
     expect(isStageField('loaded_pcs')).toBe(false)
   })

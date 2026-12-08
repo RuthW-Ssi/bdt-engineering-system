@@ -10,10 +10,12 @@ type Db = Prisma.TransactionClient | Pick<Prisma.TransactionClient, 'bom_assembl
 
 export const STAGE_KEY_PREFIX = 'stage:'
 export const stageKey = (id: number) => `${STAGE_KEY_PREFIX}${id}`
+// Canonical form only ('stage:12') — a look-alike ('stage:012', 'stage: 12')
+// must not alias a real stage under a different key string.
+const STAGE_KEY_RE = /^stage:([1-9]\d{0,9})$/
 export function stageIdOf(field: string): number | null {
-  if (!field.startsWith(STAGE_KEY_PREFIX)) return null
-  const id = Number(field.slice(STAGE_KEY_PREFIX.length))
-  return Number.isInteger(id) && id > 0 ? id : null
+  const m = STAGE_KEY_RE.exec(field)
+  return m ? Number(m[1]) : null
 }
 export const isStageField = (field: string) => stageIdOf(field) != null
 
