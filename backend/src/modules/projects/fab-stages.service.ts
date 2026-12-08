@@ -7,7 +7,7 @@ import { computeFabPct, loadProjectStages, toView, type StageDef } from './progr
 export interface StageInput { id?: number; name: string; weight: number }
 export interface SaveStagesDto { stages: StageInput[] }
 
-const canEdit = (role: string | null | undefined) => role === 'admin' || (role ?? '').trim().toUpperCase() === 'BCD'
+export const canEditStages = (role: string | null | undefined) => role === 'admin' || (role ?? '').trim().toUpperCase() === 'BCD'
 const norm = (name: string) => name.trim().toLowerCase()
 
 @Injectable()
@@ -16,14 +16,14 @@ export class FabStagesService {
 
   async list(projectCode: string, role: string | null) {
     const project = await this.findProjectOrThrow(projectCode)
-    return { stages: await loadProjectStages(this.prisma, project.id), can_edit: canEdit(role) }
+    return { stages: await loadProjectStages(this.prisma, project.id), can_edit: canEditStages(role) }
   }
 
   // Marks at 100% today that the proposed list would drop below 100 — the
   // modal warns with these before saving (fab % recalculates at once).
   async preview(projectCode: string, dto: SaveStagesDto) {
     const project = await this.findProjectOrThrow(projectCode)
-    const rows = validate(dto)
+    const rows = validateStageList(dto)
     const current = await loadProjectStages(this.prisma, project.id)
     const proposed = resolveIds(rows, current).map((r, i) => ({ id: r.id ?? -(i + 1), name: r.name, weight: r.weight, seq: i + 1, active: true, legacy_key: null }))
     const assemblies = await this.prisma.bom_assembly.findMany({
@@ -42,9 +42,9 @@ export class FabStagesService {
   }
 
   async save(projectCode: string, dto: SaveStagesDto, userId: number, role: string | null): Promise<StageDef[]> {
-    if (!canEdit(role)) throw new ForbiddenException('Only admin / BCD can change the fabrication stages')
+    if (!canEditStages(role)) throw new ForbiddenException('Only admin / BCD can change the fabrication stages')
     const project = await this.findProjectOrThrow(projectCode)
-    const rows = validate(dto)
+    const rows = validateStageList(dto)
 
     return this.prisma.$transaction(async tx => {
       const existing = await loadProjectStages(tx, project.id)
@@ -95,7 +95,7 @@ export class FabStagesService {
 // Shape + rules on the whole list (not row by row, so a swap of two names
 // in one save is fine): names 1–60 chars, unique case-insensitive; weights
 // whole numbers 0–100 adding up to 100.
-function validate(dto: SaveStagesDto): StageInput[] {
+export function validateStageList(dto: SaveStagesDto): StageInput[] {
   const rows = Array.isArray(dto?.stages) ? dto.stages : null
   if (!rows) throw new BadRequestException('stages must be a list')
   const seen = new Map<string, string>()
