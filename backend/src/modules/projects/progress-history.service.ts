@@ -1,6 +1,7 @@
 import { Injectable, NotFoundException, BadRequestException } from '@nestjs/common'
 import { PrismaService } from '../../prisma/prisma.service'
-import { effectiveQty, clampPcs, buildProgressCreateDefaults } from './progress-shared'
+import { effectiveQty, clampPcs } from './progress-shared'
+import { loadProjectStages, readViews, writeView, stageIdOf, type StageDef } from './progress-store'
 import { ProgressChangeLogService, type AuditableField } from './progress-change-log.service'
 import { assertDepartmentCanEdit } from './progress-department'
 
@@ -58,6 +59,7 @@ export class ProgressHistoryService {
     if (!batch) throw new NotFoundException(`Batch ${batchId} not found in project ${projectCode}`)
 
     const { markOf, zoneOf } = await this.buildAssemblyLookup(batch.entries.map(e => e.assembly_id))
+    const stages = await loadProjectStages(this.prisma, project.id)
     return {
       id: batch.id,
       source: batch.source,
@@ -69,6 +71,7 @@ export class ProgressHistoryService {
         zone: zoneOf.get(e.assembly_id) ?? '',
         mark: markOf.get(e.assembly_id) ?? `#${e.assembly_id}`,
         field: e.field,
+        label: stageLabel(e.field, stages),
         old: e.old_value,
         new: e.new_value,
       })),
@@ -125,16 +128,14 @@ export class ProgressHistoryService {
         if ('loaded_pcs' in fields && fields.loaded_pcs != null) fields.loaded_pcs = clampPcs(Number(fields.loaded_pcs), q)
         if ('erected_pcs' in fields && fields.erected_pcs != null) fields.erected_pcs = clampPcs(Number(fields.erected_pcs), q)
 
-        const current = await tx.bom_assembly_progress.findUnique({ where: { assembly_id: assemblyId } })
+        // A removed stage's entry still writes its row — its values are
+        // kept, so the rollback stays all-or-nothing (2026-12-08).
+        const current = (await readViews(tx, [assemblyId])).get(assemblyId) ?? null
         const diff = this.changeLog.computeDiff(current, fields)
         // A rollback is an edit too — same department sections apply; a
         // throw rolls back the whole transaction.
         assertDepartmentCanEdit(role, diff.map(d => d.field))
-        await tx.bom_assembly_progress.upsert({
-          where: { assembly_id: assemblyId },
-          create: { assembly_id: assemblyId, ...buildProgressCreateDefaults(fields, userId) },
-          update: { ...fields, write_uid: userId, write_date: new Date() },
-        })
+        await writeView(tx, assemblyId, fields, userId)
         rows.push({ assemblyId, diff })
       }
       // alwaysCreateBatch: the rollback record's existence IS the "already
@@ -207,4 +208,14 @@ export class ProgressHistoryService {
     if (!project) throw new NotFoundException(`Project ${projectCode} not found`)
     return project
   }
+}
+
+// History shows a stage by its name; a removed stage is marked so. Fixed
+// fields → null (the frontend's own label map covers them).
+function stageLabel(field: string, stages: StageDef[]): string | null {
+  const id = stageIdOf(field)
+  if (id == null) return null
+  const s = stages.find(st => st.id === id)
+  if (!s) return null
+  return s.active ? s.name : `${s.name} (removed)`
 }
