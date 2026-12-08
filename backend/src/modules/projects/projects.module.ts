@@ -5,6 +5,7 @@ import { ProgressChangeLogService } from './progress-change-log.service'
 import { ProgressExportService } from './progress-export.service'
 import { ProgressImportService } from './progress-import.service'
 import { ProgressHistoryService } from './progress-history.service'
+import { FabStagesService } from './fab-stages.service'
 import { ProgressPlaceholderService } from './project-progress-placeholder.service'
 import { ProjectsController } from './projects.controller'
 import { MailModule } from '../mail/mail.module'
@@ -14,7 +15,7 @@ import { MailModule } from '../mail/mail.module'
   controllers: [ProjectsController],
   providers: [
     ProjectsService, ProjectProgressService, ProgressChangeLogService,
-    ProgressExportService, ProgressImportService, ProgressHistoryService, ProgressPlaceholderService,
+    ProgressExportService, ProgressImportService, ProgressHistoryService, ProgressPlaceholderService, FabStagesService,
   ],
   exports: [ProjectsService, ProgressPlaceholderService],
 })

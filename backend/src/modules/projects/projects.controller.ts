@@ -1,5 +1,5 @@
 import {
-  Controller, Get, Post, Patch, Delete, Body, Param, ParseIntPipe, Query, UseGuards, Res,
+  Controller, Get, Post, Put, Patch, Delete, Body, Param, ParseIntPipe, Query, UseGuards, Res,
   UseInterceptors, UploadedFile, BadRequestException,
 } from '@nestjs/common'
 import { FileInterceptor } from '@nestjs/platform-express'
@@ -11,6 +11,7 @@ import { ProjectProgressService, UpdateAssemblyProgressDto, BulkUpdateAssemblyPr
 import { ProgressExportService } from './progress-export.service'
 import { ProgressHistoryService } from './progress-history.service'
 import { ProgressImportService } from './progress-import.service'
+import { FabStagesService, type SaveStagesDto } from './fab-stages.service'
 import { CreateProjectDto } from './dto/create-project.dto'
 import { UpdateProjectDto } from './dto/update-project.dto'
 import { QueryProjectDto } from './dto/query-project.dto'
@@ -32,6 +33,7 @@ export class ProjectsController {
     private readonly exportSvc: ProgressExportService,
     private readonly historySvc: ProgressHistoryService,
     private readonly importSvc: ProgressImportService,
+    private readonly fabStagesSvc: FabStagesService,
   ) {}
 
   @Post()
@@ -52,6 +54,30 @@ export class ProjectsController {
   // ── Sprint 24: Project Progress Overview ──────────────────────
   // Registered before the ':project_code' catch-alls out of caution;
   // segment counts differ so there is no actual conflict either way.
+
+  // Per-project fabrication stages (2026-12-08) — read by everyone who can
+  // see progress, saved by admin / BCD (checked in the service).
+  @Get(':project_code/fab-stages')
+  @CustomerAccessible()
+  @RequiresPermission('project-tracking', 'view')
+  @ApiOperation({ summary: "The project's fabrication stages (removed ones included) and whether the caller may edit them" })
+  async getFabStages(@Param('project_code') code: string, @CurrentUser() user: JwtPayload) {
+    return this.fabStagesSvc.list(code, await this.progressSvc.departmentOf(user.sub))
+  }
+
+  @Post(':project_code/fab-stages/preview')
+  @RequiresPermission('project-tracking', 'view')
+  @ApiOperation({ summary: 'Marks at 100% today that a proposed stage list would drop below 100 — no writes' })
+  previewFabStages(@Param('project_code') code: string, @Body() dto: SaveStagesDto) {
+    return this.fabStagesSvc.preview(code, dto)
+  }
+
+  @Put(':project_code/fab-stages')
+  @RequiresPermission('project-tracking', 'update')
+  @ApiOperation({ summary: 'Replace the project stage list (rename / weight / reorder / add / remove / restore by name); weights must total 100' })
+  async saveFabStages(@Param('project_code') code: string, @Body() dto: SaveStagesDto, @CurrentUser() user: JwtPayload) {
+    return this.fabStagesSvc.save(code, dto, user.sub, await this.progressSvc.departmentOf(user.sub))
+  }
 
   @Get(':project_code/progress/overview')
   @CustomerAccessible()
