@@ -13,7 +13,7 @@ export const stageLabelsVersion = () => version
 
 export function setStageLabels(stages: FabStageDef[]): void {
   stageNames.clear()
-  for (const s of stages) stageNames.set(`stage:${s.id}`, s.active ? s.name : `${s.name} (removed)`)
+  for (const s of stages) stageNames.set(`stage:${s.id}`, s.active ? s.name : `${s.name} (hidden)`)
   version++
   listeners.forEach(fn => fn())
 }

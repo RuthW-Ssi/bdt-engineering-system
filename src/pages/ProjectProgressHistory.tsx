@@ -124,7 +124,7 @@ function describeStageChange(c: FabStageChange): string {
     case 'apply_preset': return `Used preset ${q(c.new)}${c.old && c.old !== c.new ? ` (was ${q(c.old)})` : ''}`
     case 'preset_update': return `Preset ${q(c.new)} was edited — stages updated`
     case 'add': return `Added stage ${q(c.new)}`
-    case 'remove': return `Removed stage ${q(c.old)}`
+    case 'remove': return `Hid stage ${q(c.old)} (values kept)`
     case 'restore': return `Brought back stage ${q(c.new)}`
     case 'rename': return `Renamed ${q(c.old)} → ${q(c.new)}`
     case 'weight': return `${q(c.stage)} weight ${c.old}% → ${c.new}%`

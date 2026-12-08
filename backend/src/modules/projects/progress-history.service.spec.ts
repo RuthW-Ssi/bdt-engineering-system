@@ -230,7 +230,7 @@ describe('ProgressHistoryService.rollback', () => {
 })
 
 describe('ProgressHistoryService — removed stages', () => {
-  it('labels an entry of a removed stage with "(removed)"; a fixed field gets no label', async () => {
+  it('labels an entry of a hidden stage with "(hidden)"; a fixed field gets no label', async () => {
     const prisma = makePrisma({
       progress_change_batch: {
         findFirst: jest.fn().mockResolvedValue({
@@ -243,7 +243,7 @@ describe('ProgressHistoryService — removed stages', () => {
       },
     })
     const detail = await makeService(prisma).getBatchDetail('0X220', 5)
-    expect(detail.changes.map((c: any) => c.label)).toEqual(['Galvanize (removed)', null])
+    expect(detail.changes.map((c: any) => c.label)).toEqual(['Galvanize (hidden)', null])
   })
 
   it('rolling back an entry of a removed stage still writes that stage row, all-or-nothing', async () => {

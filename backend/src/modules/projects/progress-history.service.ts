@@ -217,5 +217,5 @@ function stageLabel(field: string, stages: StageDef[]): string | null {
   if (id == null) return null
   const s = stages.find(st => st.id === id)
   if (!s) return null
-  return s.active ? s.name : `${s.name} (removed)`
+  return s.active ? s.name : `${s.name} (hidden)`
 }
