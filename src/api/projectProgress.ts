@@ -16,17 +16,29 @@ interface PhaseState { passed: boolean; shade: ProgressShade }
 export const PAYMENT_STATUSES = ['Not Disbursed', 'Disbursed', 'Paid'] as const
 export type PaymentStatus = (typeof PAYMENT_STATUSES)[number]
 
-// Fabrication stage keys, workflow order — weights live server-side
-// (STAGE_WEIGHTS, from the site team's Excel weight row verbatim).
-export const FAB_STAGES = [
-  'cut', 'buildup', 'weld1', 'fitup_drill', 'weld2',
-  'qc_inspection', 'primer', 'fireproof', 'top_coat', 'qc_final',
-] as const
-export type FabStage = (typeof FAB_STAGES)[number]
+// Fabrication stages are per project (2026-12-08): each value travels as a
+// `stage:<id>` key. Rows carry every ACTIVE stage of the project, in the
+// project's stage order; names/weights come from getFabStages.
+export type StageKey = `stage:${number}`
+export const isStageKey = (k: string): k is StageKey => /^stage:[1-9]\d*$/.test(k)
+type StageFields = { [stage: StageKey]: number }
 
-type FabStageFields = Record<FabStage, number>
+export interface FabStageDef { id: number; name: string; weight: number; seq: number; active: boolean; legacy_key: string | null }
+export interface FabStagesResponse { stages: FabStageDef[]; can_edit: boolean }
+export interface FabStageInput { id?: number; name: string; weight: number }
+export interface FabStagesPreview { dropping: { mark: string; zone: string; from: number; to: number }[] }
 
-export interface ProgressZoneRow extends FabStageFields {
+export async function getFabStages(projectCode: string): Promise<FabStagesResponse> {
+  return (await apiClient.get(`/projects/${projectCode}/fab-stages`)).data
+}
+export async function previewFabStages(projectCode: string, stages: FabStageInput[]): Promise<FabStagesPreview> {
+  return (await apiClient.post(`/projects/${projectCode}/fab-stages/preview`, { stages })).data
+}
+export async function saveFabStages(projectCode: string, stages: FabStageInput[]): Promise<FabStageDef[]> {
+  return (await apiClient.put(`/projects/${projectCode}/fab-stages`, { stages })).data
+}
+
+export interface ProgressZoneRow extends StageFields {
   assembly_id: number
   mark: string
   // Only present on project-wide rows (getProgressProjectRows) — a
@@ -186,7 +198,7 @@ export interface BimMatchResult {
 
 // Partial update — omitted fields stay unchanged, explicit null clears a
 // date. Percents clamp server-side to 0..100, pcs to the assembly's qty.
-export interface UpdateAssemblyProgressPayload extends Partial<FabStageFields> {
+export interface UpdateAssemblyProgressPayload extends Partial<StageFields> {
   fab_plan_finish_date?: string | null
   fab_actual_finish_date?: string | null
   plan_load_date?: string | null

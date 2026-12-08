@@ -2,9 +2,9 @@ import { useState } from 'react'
 import { render, fireEvent } from '@testing-library/react'
 import { toast } from 'sonner'
 import { ProgressEditFields } from './ProgressEditForm'
-import { rowToDraft } from './progressEditShared'
+import { rowToDraft, diffDraft } from './progressEditShared'
 import type { ProgressZoneRow, UpdateAssemblyProgressPayload } from '../../api/projectProgress'
-import { FAB_STAGES } from '../../api/projectProgress'
+import { setStageLabels } from '../../lib/fabStageLabels'
 
 vi.mock('sonner', () => ({ toast: { success: vi.fn(), error: vi.fn() } }))
 vi.mock('../../context/AuthContext', () => ({
@@ -18,7 +18,7 @@ afterEach(() => vi.clearAllMocks())
 // — DATE_GUARD_LABEL in progressEditShared.ts exists specifically to keep
 // their guard toasts distinguishable. This covers that disambiguation,
 // not just "the guard fires somewhere".
-function makeRow(): ProgressZoneRow {
+function makeRow(stages: Record<string, number> = { 'stage:1': 0, 'stage:2': 0 }): ProgressZoneRow {
   return {
     assembly_id: 1,
     mark: 'M1',
@@ -38,7 +38,7 @@ function makeRow(): ProgressZoneRow {
     fab_pct: 0,
     load_pct: 0,
     erect_pct: 0,
-    ...Object.fromEntries(FAB_STAGES.map(s => [s, 0])),
+    ...stages,
   } as ProgressZoneRow
 }
 
@@ -89,5 +89,34 @@ describe('ProgressEditFields date inputs', () => {
 
     expect(toast.error).not.toHaveBeenCalled()
     expect(planLoad.value).toBe('2026-10-22')
+  })
+})
+
+// Per-project fabrication stages (2026-12-08): the form shows exactly the
+// stages the row carries, named from the project's stage list.
+describe('ProgressEditFields fabrication stages', () => {
+  beforeEach(() => setStageLabels([
+    { id: 11, name: 'Cut', weight: 40, seq: 1, active: true, legacy_key: null },
+    { id: 12, name: 'Galvanize', weight: 60, seq: 2, active: true, legacy_key: null },
+  ]))
+
+  it('renders one % input per project stage, in order, with the stage names', () => {
+    const { container, getByText } = render(<Harness row={makeRow({ 'stage:11': 100, 'stage:12': 30 })} />)
+    const pct = [...container.querySelectorAll('input[type="number"][max="100"]')] as HTMLInputElement[]
+    expect(pct.map(i => i.value)).toEqual(['100', '30'])
+    expect(getByText('Cut')).toBeTruthy()
+    expect(getByText('Galvanize')).toBeTruthy()
+  })
+
+  it('a project with no stages yet shows the setup message instead of % inputs', () => {
+    const { container, getByText } = render(<Harness row={makeRow({})} />)
+    expect(container.querySelectorAll('input[type="number"][max="100"]')).toHaveLength(0)
+    expect(getByText(/ยังไม่ได้ตั้งค่าขั้นตอนการผลิตของโครงการ/)).toBeTruthy()
+  })
+
+  it('the save payload carries only the stage keys that changed', () => {
+    const row = makeRow({ 'stage:11': 100, 'stage:12': 30 })
+    const draft = { ...rowToDraft(row), 'stage:12': 50 }
+    expect(diffDraft(draft, row)).toEqual({ 'stage:12': 50 })
   })
 })

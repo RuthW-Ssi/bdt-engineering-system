@@ -1,15 +1,16 @@
 import { Fragment, useEffect, useRef, useState } from 'react'
 import { Search, Pencil, ChevronUp, ChevronDown, X, Trash2, RotateCcw } from 'lucide-react'
 import type { ProgressZoneRow, UpdateAssemblyProgressPayload, BulkUpdateAssemblyProgressPayload, DeletedPlaceholderAssembly, PaymentStatus } from '../../api/projectProgress'
-import { FAB_STAGES, PAYMENT_STATUSES } from '../../api/projectProgress'
+import { PAYMENT_STATUSES } from '../../api/projectProgress'
+import { fieldLabel, stageKeysOf } from '../../lib/fabStageLabels'
 import { STATUS_META, PHASE_META } from './statusMeta'
 import { usePermission } from '../../hooks/usePermission'
 import { useConfirm } from '../ui/ConfirmDialog'
-import { PctInput, FieldGroup, ProgressEditFields, SectionHeader } from './ProgressEditForm'
+import { PctInput, FieldGroup, ProgressEditFields, SectionHeader, NoStagesNotice } from './ProgressEditForm'
 import { useAuth } from '../../context/AuthContext'
 import { editableGroups, lockedNotes } from '../../lib/progressDepartments'
 import {
-  dateInput, numInput, toInputDate, STAGE_LABEL,
+  dateInput, numInput, toInputDate,
   DATE_FIELDS, DATE_LABEL, FAB_DATE_FIELDS, FAB_DATE_LABEL, ERECTION_DATE_FIELDS, ERECTION_DATE_LABEL, DATE_GUARD_LABEL,
   clampPct, rowToDraft, diffDraft,
 } from './progressEditShared'
@@ -282,9 +283,11 @@ export function ProgressAssemblyTable({
               grid layout) — this used to be one undifferentiated flex-wrap
               of every field, which drifted from that panel's structure. */}
           <SectionHeader label="Fabrication" notes={lockedNotes(canBulk, 'fabrication', 'fab_dates')} dim={!canBulk.has('fabrication')} />
+          {/* Every row of a project carries the same stages (its active ones, in order). */}
+          {!stageKeysOf(rows[0] ?? {}).length && <NoStagesNotice />}
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(5, 1fr)', gap: '10px 12px', marginBottom: 12 }}>
-            {FAB_STAGES.map(stage => (
-              <FieldGroup key={stage} label={STAGE_LABEL[stage]}>
+            {stageKeysOf(rows[0] ?? {}).map(stage => (
+              <FieldGroup key={stage} label={fieldLabel(stage)}>
                 <PctInput
                   placeholder="—"
                   value={bulkTouched.has(stage) ? bulkDraft[stage] ?? '' : ''}

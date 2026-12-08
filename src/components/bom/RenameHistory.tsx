@@ -1,5 +1,5 @@
 import type { RenameEventDto } from '../../api/dispatches'
-import { FIELD_LABEL } from '../progress/ProgressDiffTable'
+import { fieldLabel } from '../../lib/fabStageLabels'
 
 // Pair / undo History on a BOM version (2026-10-21) — History standard:
 // newest first (caller already sorts), type badge, who/when, field-level
@@ -26,7 +26,7 @@ export function RenameHistory({ history }: { history: RenameEventDto[] }) {
             <table style={{ fontSize: 12, marginTop: 6 }}><tbody>
               {e.changes.map((c, i) => (
                 <tr key={i}>
-                  <td style={{ paddingRight: 12, color: '#555' }}>{FIELD_LABEL[c.field] ?? c.field}</td>
+                  <td style={{ paddingRight: 12, color: '#555' }}>{fieldLabel(c.field)}</td>
                   <td><s style={{ color: '#C8202A' }}>{text(c.old)}</s>{' → '}<b style={{ color: '#1E6B36' }}>{text(c.new)}</b></td>
                 </tr>
               ))}

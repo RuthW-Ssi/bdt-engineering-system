@@ -6,8 +6,11 @@ import {
   getDeletedPlaceholderAssemblies, restorePlaceholderAssembly,
   getProgressHistory, getProgressHistoryBatch, rollbackProgressBatch,
   previewProgressImport, confirmProgressImport,
+  getFabStages, previewFabStages, saveFabStages,
 } from '../api/projectProgress'
-import type { UpdateAssemblyProgressPayload, BulkUpdateAssemblyProgressPayload } from '../api/projectProgress'
+import type { UpdateAssemblyProgressPayload, BulkUpdateAssemblyProgressPayload, FabStageInput } from '../api/projectProgress'
+import { useEffect } from 'react'
+import { setStageLabels } from '../lib/fabStageLabels'
 
 export function useProgressOverview(projectCode: string | undefined) {
   return useQuery({
@@ -193,5 +196,34 @@ export function useConfirmProgressImport(projectCode: string | undefined) {
       qc.invalidateQueries({ queryKey: ['project-progress', 'project-rows', projectCode] })
       qc.invalidateQueries({ queryKey: ['project-progress', 'history', projectCode] })
     },
+  })
+}
+
+// The project's fabrication stages — also fills the label registry that
+// forms, the diff table, History and the import preview read stage names from.
+export function useFabStages(projectCode: string | undefined) {
+  const q = useQuery({
+    queryKey: ['fab-stages', projectCode],
+    queryFn: () => getFabStages(projectCode!),
+    enabled: !!projectCode,
+  })
+  useEffect(() => { if (q.data) setStageLabels(q.data.stages) }, [q.data])
+  return q
+}
+
+export function usePreviewFabStages(projectCode: string | undefined) {
+  return useMutation({ mutationFn: (stages: FabStageInput[]) => previewFabStages(projectCode!, stages) })
+}
+
+export function useSaveFabStages(projectCode: string | undefined) {
+  const qc = useQueryClient()
+  return useMutation({
+    mutationFn: (stages: FabStageInput[]) => saveFabStages(projectCode!, stages),
+    onSuccess: () => {
+      // Stage names, weights and every fab % change with the list.
+      qc.invalidateQueries({ queryKey: ['fab-stages', projectCode] })
+      qc.invalidateQueries({ queryKey: ['project-progress'] })
+    },
+    meta: { showGlobalErrorToast: true },
   })
 }

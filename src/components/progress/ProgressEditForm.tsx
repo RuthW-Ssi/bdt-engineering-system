@@ -1,9 +1,10 @@
 import type { ProgressZoneRow, UpdateAssemblyProgressPayload, PaymentStatus } from '../../api/projectProgress'
-import { FAB_STAGES, PAYMENT_STATUSES } from '../../api/projectProgress'
+import { PAYMENT_STATUSES } from '../../api/projectProgress'
 import {
-  dateInput, numInput, toInputDate, STAGE_LABEL, DATE_FIELDS, DATE_LABEL, FAB_DATE_FIELDS, FAB_DATE_LABEL,
-  ERECTION_DATE_FIELDS, ERECTION_DATE_LABEL, DATE_GUARD_LABEL, PCS_LABEL, EDIT_FIELDS, clampPct, clampPcs, groupHeader,
+  dateInput, numInput, toInputDate, DATE_FIELDS, DATE_LABEL, FAB_DATE_FIELDS, FAB_DATE_LABEL,
+  ERECTION_DATE_FIELDS, ERECTION_DATE_LABEL, DATE_GUARD_LABEL, PCS_LABEL, editFieldsOf, clampPct, clampPcs, groupHeader, NO_STAGES_MESSAGE,
 } from './progressEditShared'
+import { fieldLabel, stageKeysOf } from '../../lib/fabStageLabels'
 import { useAuth } from '../../context/AuthContext'
 import { editableGroups, lockedNotes, type ProgressGroupKey } from '../../lib/progressDepartments'
 import { dateInputGuardHandlers } from '../../lib/dateInputGuard'
@@ -40,6 +41,15 @@ export function SectionHeader({ label, notes, dim }: { label: string; notes: str
   )
 }
 
+// Shown in place of the stage inputs while the project has no stages yet.
+export function NoStagesNotice() {
+  return (
+    <div style={{ background: '#F7F7F7', border: '1px dashed #C8C8C8', borderRadius: 8, padding: '10px 12px', fontSize: 12, color: '#555', marginBottom: 12, lineHeight: 1.6 }}>
+      {NO_STAGES_MESSAGE}
+    </div>
+  )
+}
+
 export function FieldGroup({ label, children }: { label: string; children: React.ReactNode }) {
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
@@ -71,15 +81,18 @@ export function ProgressEditFields({
   const { user } = useAuth()
   const can = editableGroups(user?.role)
   const off = (group: ProgressGroupKey) => saving || !can.has(group)
-  const dirty = EDIT_FIELDS.some(f => draft[f] !== row[f])
+  const stages = stageKeysOf(row)
+  const d = draft as Record<string, unknown>
+  const dirty = editFieldsOf(row).some(f => d[f] !== (row as unknown as Record<string, unknown>)[f])
 
   return (
     <>
-      {/* Fabrication — 10 weighted stages (percent each) first, then phase-level Plan/Actual Finish */}
+      {/* Fabrication — the project's own weighted stages (percent each), then phase-level Plan/Actual Finish */}
       <SectionHeader label="Fabrication" notes={lockedNotes(can, 'fabrication', 'fab_dates')} dim={!can.has('fabrication')} />
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(5, 1fr)', gap: '10px 14px', marginBottom: 12 }}>
-        {FAB_STAGES.map(stage => (
-          <FieldGroup key={stage} label={STAGE_LABEL[stage]}>
+      {!stages.length && <NoStagesNotice />}
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(5, 1fr)', gap: '10px 14px', marginBottom: stages.length ? 12 : 0 }}>
+        {stages.map(stage => (
+          <FieldGroup key={stage} label={fieldLabel(stage)}>
             <PctInput
               value={draft[stage] ?? 0}
               disabled={off('fabrication')}
