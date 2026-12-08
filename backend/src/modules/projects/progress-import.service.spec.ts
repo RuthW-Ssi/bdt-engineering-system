@@ -1,8 +1,8 @@
 import * as XLSX from 'xlsx'
 import { ForbiddenException } from '@nestjs/common'
-import { ProgressImportService } from './progress-import.service'
+import { ProgressImportService, STAGES_CHANGED_MESSAGE } from './progress-import.service'
 import { ProgressChangeLogService } from './progress-change-log.service'
-import { PROGRESS_EXPORT_COLUMNS, META_SHEET_NAME, computeColumnGroups, computeProgressMetrics } from './progress-excel'
+import { PROGRESS_EXPORT_COLUMNS, META_SHEET_NAME, computeColumnGroups, computeProgressMetrics, buildProgressColumns } from './progress-excel'
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
@@ -695,16 +695,57 @@ describe('ProgressImportService — parse bounds', () => {
   })
 })
 
-// Review Focus 4 — until the per-project Excel ships, a project whose stages
-// changed can't use the fixed-column file at all (never mapped by position).
-describe('ProgressImportService — custom stages (interim)', () => {
-  it('refuses preview and confirm when the project is not on the 10 default stages', async () => {
-    const renamed = LEGACY_STAGES.map(st => (st.id === 3 ? { ...st, name: 'Welding', legacy_key: null } : st))
-    const prisma = makePrisma({ project_fab_stage: { findMany: jest.fn().mockResolvedValue(renamed) } })
+// Per-project stages (2026-12-08): a file carries the stage ids it was made
+// with; its Fabrication columns are those stages. Never mapped by position
+// onto a different list.
+describe('ProgressImportService — per-project stages', () => {
+  const CUSTOM = [
+    { id: 4, name: 'Cut', weight: 30, seq: 1, active: true, legacy_key: null },
+    { id: 5, name: 'Galvanize', weight: 70, seq: 2, active: true, legacy_key: null },
+  ]
+  const columns = buildProgressColumns(CUSTOM)
+  function customFile(fabStages: string | null, values: Record<string, unknown>): Buffer {
+    const groups = computeColumnGroups(columns)
+    const rows = [0, 1, 2, 3].map(() => new Array(columns.length).fill(null) as unknown[])
+    rows[0][0] = 'title'
+    columns.forEach((col, i) => {
+      const g = groups.find(gr => i + 1 >= gr.startCol && i + 1 <= gr.endCol)
+      if (g) { if (i + 1 === g.startCol) rows[1][i] = g.label; rows[3][i] = col.header } else rows[1][i] = col.header
+    })
+    const base: Record<string, unknown> = { name: 'COLUMN', qty: 4, weight_kg: 100, surface_area_m2: 10, length_mm: 1000, width_mm: 300, height_mm: 8000, payment_status: 'Not Disbursed' }
+    const data = columns.map(c => (c.kind === 'index' ? 1 : c.kind === 'zone' ? 'Zone-A' : c.kind === 'mark' ? 'TC-CO1' : c.field ? ({ ...base, ...values })[c.field] ?? null : null))
+    const wb = XLSX.utils.book_new()
+    const meta: unknown[][] = [['project_code', '0X220'], ['exported_at', '2026-12-08']]
+    if (fabStages !== null) meta.push(['fab_stages', fabStages])
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(meta), META_SHEET_NAME)
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([...rows, data]), 'Zone-A')
+    return XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' }) as Buffer
+  }
+  const custom = () => makePrisma({ project_fab_stage: { findMany: jest.fn().mockResolvedValue(CUSTOM) } })
+
+  it("reads each stage column into that stage's key", async () => {
+    const svc = makeService(custom())
+    const r = await svc.previewImport('0X220', customFile('4,5', { 'stage:4': 100, 'stage:5': 40 }), 'admin')
+    expect(r.changes.map((c: any) => [c.field, c.new])).toEqual(expect.arrayContaining([['stage:4', 100], ['stage:5', 40]]))
+  })
+
+  it('refuses a file made with a different stage list (stages changed since export)', async () => {
+    const svc = makeService(custom())
+    await expect(svc.previewImport('0X220', customFile('4', { 'stage:4': 100 }), 'admin')).rejects.toThrow(STAGES_CHANGED_MESSAGE)
+    await expect(svc.previewImport('0X220', customFile('5,4', { 'stage:4': 100 }), 'admin')).rejects.toThrow(STAGES_CHANGED_MESSAGE)
+  })
+
+  it('refuses an old fixed-column file once the project is off the ten migrated stages, and writes nothing', async () => {
+    const prisma = custom()
     const svc = makeService(prisma)
-    const buffer = buildWorkbookBuffer('0X220', [{ name: 'Zone-A', rows: [baseRow('TC-CO1', { [CUT_IDX]: 80 })] }])
-    await expect(svc.previewImport('0X220', buffer, 'admin')).rejects.toThrow('โครงการนี้ใช้ขั้นตอนการผลิตที่ปรับเอง — Excel ยังไม่รองรับ')
-    await expect(svc.confirmImport('0X220', buffer, 'f.xlsx', 1, 'admin')).rejects.toThrow('Excel ยังไม่รองรับ')
+    const old = buildWorkbookBuffer('0X220', [{ name: 'Zone-A', rows: [baseRow('TC-CO1', { [CUT_IDX]: 80 })] }])
+    await expect(svc.previewImport('0X220', old, 'admin')).rejects.toThrow(STAGES_CHANGED_MESSAGE)
+    await expect(svc.confirmImport('0X220', old, 'f.xlsx', 1, 'admin')).rejects.toThrow(STAGES_CHANGED_MESSAGE)
     expect(prisma.bom_assembly_stage_progress.upsert).not.toHaveBeenCalled()
+  })
+
+  it('refuses when the project has no stages yet', async () => {
+    const svc = makeService(makePrisma({ project_fab_stage: { findMany: jest.fn().mockResolvedValue([]) } }))
+    await expect(svc.previewImport('0X220', customFile('', {}), 'admin')).rejects.toThrow('ยังไม่ได้ตั้งค่าขั้นตอนการผลิตของโครงการ')
   })
 })

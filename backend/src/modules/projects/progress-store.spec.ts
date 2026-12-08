@@ -1,4 +1,4 @@
-import { computeFabPct, stageKey, stageIdOf, isStageField, toView, writeView, readViews, translateLegacyKeys, isLegacyDefault, legacyViewOf, type StageDef } from './progress-store'
+import { computeFabPct, stageKey, stageIdOf, isStageField, toView, writeView, readViews, translateLegacyKeys, isLegacyDefault, type StageDef } from './progress-store'
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
@@ -109,8 +109,4 @@ describe('legacy Excel bridge (until the per-project Excel ships)', () => {
     expect(isLegacyDefault(DEFAULTS.map(s => (s.id === 1 ? { ...s, weight: 20 } : s.id === 2 ? { ...s, weight: 0 } : s)))).toBe(false)
   })
 
-  it('legacyViewOf names stage values by their old column (missing = 0), null stays null', () => {
-    expect(legacyViewOf(null, DEFAULTS)).toBeNull()
-    expect(legacyViewOf({ loaded_pcs: 1, 'stage:3': 40 }, DEFAULTS)).toMatchObject({ loaded_pcs: 1, cut: 0, weld1: 40, qc_final: 0 })
-  })
 })
