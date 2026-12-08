@@ -5,7 +5,7 @@ const applyPreset = { mutate: vi.fn(), isPending: false }
 const savePreset = { mutate: vi.fn(), isPending: false }
 const deletePreset = { mutate: vi.fn(), isPending: false }
 const preview = { mutate: vi.fn(), reset: vi.fn(), data: undefined as unknown, isPending: false, isSuccess: false }
-const previewUpdate = { mutate: vi.fn(), data: undefined as unknown, isPending: false }
+const previewUpdate = { mutate: vi.fn(), reset: vi.fn(), data: undefined as unknown, isPending: false, isError: false, error: null as unknown }
 let fabStages: unknown
 let presets: unknown
 
@@ -146,5 +146,28 @@ describe('FabStagesModal — the preset this project already uses', () => {
     expect(screen.getByText(/Added: Paint/)).toBeTruthy()
     fireEvent.click(screen.getByRole('button', { name: 'Save and update 1 project' }))
     expect(savePreset.mutate.mock.calls[0][0].body.items).toEqual([{ name: 'Cutting', weight: 30, from: 'cut' }, { name: 'Galvanize', weight: 70 }])
+  })
+
+  // Review M5: a confirm never shows an older draft's result, and a failed check blocks the save.
+  it('Back clears the previous check; a failed check shows its reason and blocks the save', () => {
+    presets = { presets: [{ ...GALV, projects: ['0X999'] }], can_edit: true }
+    fabStages = { stages: STAGES, can_edit: true, preset: { id: 9, name: 'Warehouse — galvanized', changed_since_applied: false } }
+    previewUpdate.data = undefined
+    render(<FabStagesModal projectCode="0X999" onClose={() => {}} />)
+    fireEvent.click(screen.getByRole('button', { name: /^Warehouse — galvanized/ }))
+    previewUpdate.reset.mockClear() // opening a preset clears too; count from here
+    fireEvent.change(weights()[0], { target: { value: '20' } })
+    fireEvent.change(weights()[1], { target: { value: '80' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Save preset' }))
+    expect(previewUpdate.reset).toHaveBeenCalledTimes(1) // cleared before the new check
+    fireEvent.click(screen.getByRole('button', { name: 'Back', exact: true } as never))
+    expect(previewUpdate.reset).toHaveBeenCalledTimes(2)
+    previewUpdate.isError = true
+    previewUpdate.error = { response: { data: { message: 'Preset 9 not found' } } }
+    fireEvent.click(screen.getByRole('button', { name: 'Save preset' }))
+    expect(screen.getByText(/Preset 9 not found/)).toBeTruthy()
+    expect((screen.getByRole('button', { name: /Save and update/ }) as HTMLButtonElement).disabled).toBe(true)
+    previewUpdate.isError = false
+    previewUpdate.error = null
   })
 })

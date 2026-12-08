@@ -4,7 +4,7 @@ import { useState } from 'react'
 import { useNavigate, useParams } from 'react-router-dom'
 import { ArrowLeft, ChevronRight, ChevronDown, ChevronUp, Loader2, RotateCcw } from 'lucide-react'
 import { useProject } from '../hooks/useProjects'
-import { useProgressHistory, useProgressHistoryBatch, useRollbackProgressBatch, useFabStageHistory } from '../hooks/useProjectProgress'
+import { useProgressHistory, useProgressHistoryBatch, useRollbackProgressBatch, useFabStageHistory, useFabStages } from '../hooks/useProjectProgress'
 import type { FabStageChange } from '../api/projectProgress'
 import { ProgressDiffTable } from '../components/progress/ProgressDiffTable'
 import { usePermission } from '../hooks/usePermission'
@@ -133,8 +133,12 @@ function describeStageChange(c: FabStageChange): string {
   }
 }
 
-function FabStageHistoryCard({ code }: { code: string }) {
+const HISTORY_FIRST = 20
+
+export function FabStageHistoryCard({ code }: { code: string }) {
   const { data: changes, isLoading } = useFabStageHistory(code)
+  const [showAll, setShowAll] = useState(false)
+  const shown = showAll ? changes : changes?.slice(0, HISTORY_FIRST)
   return (
     <div style={{ background: 'white', border: '1px solid #E0E0E0', borderRadius: 12, overflow: 'hidden', marginTop: 16 }}>
       <div style={{ padding: '12px 14px', fontSize: 12, fontWeight: 700, letterSpacing: '0.06em', color: '#6E6E6E', borderBottom: '1px solid #E0E0E0' }}>
@@ -145,7 +149,7 @@ function FabStageHistoryCard({ code }: { code: string }) {
           <tr><th style={th}>Date</th><th style={th}>User</th><th style={th}>Change</th></tr>
         </thead>
         <tbody>
-          {changes?.map(c => (
+          {shown?.map(c => (
             <tr key={c.id}>
               <td style={{ ...td, whiteSpace: 'nowrap' }}>{new Date(c.at).toLocaleString('en-GB', { dateStyle: 'medium', timeStyle: 'short' })}</td>
               <td style={td}>{c.by}</td>
@@ -157,6 +161,13 @@ function FabStageHistoryCard({ code }: { code: string }) {
           )}
         </tbody>
       </table>
+      {!showAll && (changes?.length ?? 0) > HISTORY_FIRST && (
+        <div style={{ padding: 10, textAlign: 'center', borderTop: '1px solid #F2F2F2' }}>
+          <button onClick={() => setShowAll(true)} style={{ background: 'none', border: '1px solid #DCDCDC', borderRadius: 7, padding: '5px 12px', cursor: 'pointer', font: 'inherit', fontSize: 12.5 }}>
+            Show all {changes!.length}
+          </button>
+        </div>
+      )}
     </div>
   )
 }
@@ -164,6 +175,7 @@ function FabStageHistoryCard({ code }: { code: string }) {
 export function ProjectProgressHistory() {
   const { code } = useParams<{ code: string }>()
   const navigate = useNavigate()
+  useFabStages(code) // stage names in the change tables below
   const { data: project, isLoading: projectLoading } = useProject(code)
   const { data: batches, isLoading: batchesLoading } = useProgressHistory(code)
   const canUpdate = usePermission('project-tracking', 'update')

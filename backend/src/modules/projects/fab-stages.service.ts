@@ -94,6 +94,8 @@ export class FabStagesService {
   // also links the project to that preset (a preset edit re-applies through here).
   async writeList(tx: Prisma.TransactionClient, projectId: number, rows: StageInput[], userId: number,
     applied?: { id: number; name: string; before: string | null; action?: 'apply_preset' | 'preset_update' }): Promise<StageDef[]> {
+    // Same lock an Excel import takes before writing (review M6).
+    await tx.$queryRaw`SELECT id FROM project WHERE id = ${projectId} FOR UPDATE`
     const existing = await loadProjectStages(tx, projectId)
     const resolved = resolveIds(rows, existing)
     const changes: { stage_id: number | null; action: string; old_value: string | null; new_value: string | null }[] = []

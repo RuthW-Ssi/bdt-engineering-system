@@ -29,6 +29,7 @@ function makePrisma(stages: any[], assemblies: any[] = [], presets: any[] = [], 
     bom_assembly: { findMany: jest.fn().mockResolvedValue(assemblies) },
   }
   prisma.$transaction = jest.fn((fn: any) => fn(prisma))
+  prisma.$queryRaw = jest.fn().mockResolvedValue([])
   return { prisma, db, svc: new FabStagesService(prisma) }
 }
 

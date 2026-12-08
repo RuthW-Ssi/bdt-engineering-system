@@ -21,7 +21,8 @@ const NUMBER_TOLERANCE = 0.01
 // project's own stages since 2026-12-08). Structural header checks:
 // rows 2 (group/standalone labels) and 4 (sub-headers) carry real contract
 // text; rows 1 and 3 are decorative and deliberately not validated.
-interface HeaderCheck { fileRow: number; col: number; expected: string }
+// `stage`: a Fabrication stage's own header — a mismatch there means the stage was renamed since export.
+interface HeaderCheck { fileRow: number; col: number; expected: string; stage?: boolean }
 function buildContract(columns: ProgressColumnSpec[]) {
   const fab = columns.filter(c => c.kind === 'fab_stage').map(c => c.header)
   // Per-row computed columns, and where the user should type instead. The two
@@ -42,7 +43,7 @@ function buildContract(columns: ProgressColumnSpec[]) {
     const group = groupAtCol.get(colNum)
     if (group) {
       if (colNum === group.startCol) headerChecks.push({ fileRow: 2, col: colNum, expected: group.label })
-      headerChecks.push({ fileRow: 4, col: colNum, expected: col.header })
+      headerChecks.push({ fileRow: 4, col: colNum, expected: col.header, ...(col.kind === 'fab_stage' ? { stage: true } : {}) })
     } else {
       headerChecks.push({ fileRow: 2, col: colNum, expected: col.header })
     }
@@ -107,7 +108,8 @@ export class ProgressImportService {
   // live DB). Checked at preview too, so a denied section shows up before
   // the user confirms (2026-12-03).
   async previewImport(projectCode: string, buffer: Buffer, role: string | null): Promise<ProgressImportResult> {
-    const { rows, ...issues } = await this.parseAndValidate(projectCode, buffer)
+    // eslint-disable-next-line @typescript-eslint/no-unused-vars
+    const { rows, stageIds: _ids, ...issues } = await this.parseAndValidate(projectCode, buffer)
     assertRowsAllowed(role, rows)
     return {
       changes: rows.flatMap(r => r.diff.map(d => ({ zone: r.zone, mark: r.mark, field: d.field, old: d.old, new: d.new }))),
@@ -120,7 +122,7 @@ export class ProgressImportService {
     // client-held preview payload — cheap (small files), and the only way
     // to guarantee what gets written is exactly what was actually reviewed.
     const project = await this.findProjectOrThrow(projectCode)
-    const { rows, ...issues } = await this.parseAndValidate(projectCode, buffer)
+    const { rows, stageIds, ...issues } = await this.parseAndValidate(projectCode, buffer)
     const blocking = blockingIssueSummary(issues)
     if (blocking) throw new BadRequestException(`Cannot apply: ${blocking}. Fix the file and upload it again.`)
     const touched = rows.filter(r => r.diff.length > 0)
@@ -131,6 +133,11 @@ export class ProgressImportService {
     // use the row as it is now, and only fields whose value changes are
     // written (2026-12-03 security review).
     const result = await this.prisma.$transaction(async tx => {
+      // Lock the project (preset apply/save takes the same lock), then check
+      // the stages again: one saved since the parse would hide what we write.
+      await tx.$queryRaw`SELECT id FROM project WHERE id = ${project.id} FOR UPDATE`
+      const now = (await loadProjectStages(tx, project.id)).filter(s => s.active).sort((a, b) => a.seq - b.seq || a.id - b.id).map(s => s.id).join(',')
+      if (now !== stageIds) throw new BadRequestException(STAGES_CHANGED_MESSAGE)
       const changed: ParsedRow[] = []
       for (const row of touched) {
         const current = (await readViews(tx, [row.assemblyId])).get(row.assemblyId) ?? null
@@ -174,7 +181,7 @@ export class ProgressImportService {
   private async parseAndValidate(
     projectCode: string,
     buffer: Buffer,
-  ): Promise<Omit<ProgressImportResult, 'changes'> & { rows: ParsedRow[] }> {
+  ): Promise<Omit<ProgressImportResult, 'changes'> & { rows: ParsedRow[]; stageIds: string }> {
     const project = await this.findProjectOrThrow(projectCode)
     const stages = await loadProjectStages(this.prisma, project.id)
     if (!stages.some(s => s.active)) throw new BadRequestException(NO_STAGES_MESSAGE)
@@ -212,12 +219,13 @@ export class ProgressImportService {
     // otherwise a column would land on the wrong stage. A file from before
     // per-project stages has no fab_stages: its old fixed columns fit only a
     // project still on the ten migrated stages.
-    let metaStages: unknown
-    for (let r = 0; r < 10 && metaStages === undefined; r++) {
-      if (metaSheet[XLSX.utils.encode_cell({ r, c: 0 })]?.v === 'fab_stages') {
-        metaStages = metaSheet[XLSX.utils.encode_cell({ r, c: 1 })]?.v ?? ''
+    const metaValue = (key: string): unknown => {
+      for (let r = 0; r < 10; r++) {
+        if (metaSheet[XLSX.utils.encode_cell({ r, c: 0 })]?.v === key) return metaSheet[XLSX.utils.encode_cell({ r, c: 1 })]?.v ?? ''
       }
+      return undefined
     }
+    const metaStages = metaValue('fab_stages')
     const activeIds = stages.filter(s => s.active).sort((a, b) => a.seq - b.seq || a.id - b.id).map(s => s.id).join(',')
     let columns: ProgressColumnSpec[]
     if (metaStages === undefined) {
@@ -228,6 +236,13 @@ export class ProgressImportService {
       columns = buildProgressColumns(stages)
     }
     const contract = buildContract(columns)
+    // Weights changed since export (same stages): the file's fab % was right
+    // for the old weights — not something the user typed over.
+    const metaWeights = metaValue('fab_weights')
+    const activeWeights = stages.filter(s => s.active).sort((a, b) => a.seq - b.seq || a.id - b.id).map(s => s.weight).join(',')
+    if (metaWeights !== undefined && String(metaWeights) !== activeWeights) {
+      contract.computed = contract.computed.filter(c => c.kind !== 'fab_overall_pct')
+    }
 
     // Any other sheet means the user renamed a zone sheet (or the zone was
     // removed since export) — its rows would be dropped without a word.
@@ -269,6 +284,7 @@ export class ProgressImportService {
       for (const check of contract.headerChecks) {
         const rowArr = (aoa[check.fileRow - 1] ?? []) as unknown[]
         const found = rowArr[check.col - 1]
+        if (found !== check.expected && check.stage && metaStages !== undefined) throw new BadRequestException(STAGES_CHANGED_MESSAGE)
         if (found !== check.expected) {
           throw new BadRequestException(
             `Sheet '${sheetName}', row ${check.fileRow} column ${check.col}: expected '${check.expected}', found '${found ?? ''}'. Re-export and edit that copy instead of changing column names/order.`,
@@ -383,7 +399,7 @@ export class ProgressImportService {
       }
     }
 
-    return { rows, unmatchedMarks, skippedCells, unknownSheets, outOfRangeCells, duplicateMarks, mismatchedCells, computedEdits }
+    return { rows, unmatchedMarks, skippedCells, unknownSheets, outOfRangeCells, duplicateMarks, mismatchedCells, computedEdits, stageIds: activeIds }
   }
 
   private parseCell(kind: string, raw: unknown, qty: number): { value?: unknown; error?: string; outOfRange?: string } {

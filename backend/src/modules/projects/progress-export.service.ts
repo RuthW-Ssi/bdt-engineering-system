@@ -116,7 +116,9 @@ export class ProgressExportService {
     const local = new Date(Date.now() + 7 * 3600_000).toISOString() // 2026-12-04T14:30:05.123Z, read as +07:00
     meta.addRow(['exported_at', `${local.slice(0, 19)}+07:00`])
     // Which stages the file was made with — import refuses it once they change.
-    meta.addRow(['fab_stages', stages.filter(s => s.active).sort((a, b) => a.seq - b.seq || a.id - b.id).map(s => s.id).join(',')])
+    const activeStages = stages.filter(s => s.active).sort((a, b) => a.seq - b.seq || a.id - b.id)
+    meta.addRow(['fab_stages', activeStages.map(s => s.id).join(',')])
+    meta.addRow(['fab_weights', activeStages.map(s => s.weight).join(',')]) // a weight change alone doesn't block the import
 
     const paymentColIndex = columns.findIndex(c => c.field === 'payment_status') + 1 // 1-indexed
 

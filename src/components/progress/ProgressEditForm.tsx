@@ -8,6 +8,7 @@ import { fieldLabel, stageKeysOf } from '../../lib/fabStageLabels'
 import { useAuth } from '../../context/AuthContext'
 import { editableGroups, lockedNotes, type ProgressGroupKey } from '../../lib/progressDepartments'
 import { dateInputGuardHandlers } from '../../lib/dateInputGuard'
+import { useStageLabels } from '../../hooks/useProjectProgress'
 
 // Components only in this file (react-refresh/only-export-components wants
 // a components-only file for Fast Refresh — the constants/helpers these use
@@ -79,6 +80,7 @@ export function ProgressEditFields({
   // Each field group is editable by specific departments (2026-09-29/30) —
   // the backend enforces it; this just locks the inputs so it's obvious why.
   const { user } = useAuth()
+  useStageLabels() // re-render when stage names arrive
   const can = editableGroups(user?.role)
   const off = (group: ProgressGroupKey) => saving || !can.has(group)
   const stages = stageKeysOf(row)

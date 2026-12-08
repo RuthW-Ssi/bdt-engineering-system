@@ -5,6 +5,7 @@ import { PAYMENT_STATUSES } from '../../api/projectProgress'
 import { fieldLabel, stageKeysOf } from '../../lib/fabStageLabels'
 import { STATUS_META, PHASE_META } from './statusMeta'
 import { usePermission } from '../../hooks/usePermission'
+import { useStageLabels } from '../../hooks/useProjectProgress'
 import { useConfirm } from '../ui/ConfirmDialog'
 import { PctInput, FieldGroup, ProgressEditFields, SectionHeader, NoStagesNotice } from './ProgressEditForm'
 import { useAuth } from '../../context/AuthContext'
@@ -129,6 +130,7 @@ export function ProgressAssemblyTable({
   showDeleted, onToggleShowDeleted, deletedAssemblies, deletedLoading, onRestore, restoring,
   rightPanelView, onSetRightPanelView, customer,
 }: Props) {
+  useStageLabels() // re-render when stage names arrive
   const canUpdate = usePermission('project-tracking', 'update') && !customer
   // Delete/restore of a placeholder assembly is gated on its own permission
   // tier, separate from ordinary progress-entry 'update' — see the design

@@ -1,5 +1,6 @@
 import type { ProgressImportChange } from '../../api/projectProgress'
 import { fieldLabel } from '../../lib/fabStageLabels'
+import { useStageLabels } from '../../hooks/useProjectProgress'
 
 
 const th: React.CSSProperties = {
@@ -20,6 +21,7 @@ function formatValue(v: unknown): string {
 // what WILL change) and the History detail view (what DID change) — same
 // shape, same rendering, so the two never read inconsistently.
 export function ProgressDiffTable({ changes, emptyMessage = 'No changes' }: { changes: ProgressImportChange[]; emptyMessage?: string }) {
+  useStageLabels() // re-render when stage names arrive
   if (!changes.length) {
     return <div style={{ padding: 16, textAlign: 'center', color: '#8E8E8E', fontSize: 12.5 }}>{emptyMessage}</div>
   }

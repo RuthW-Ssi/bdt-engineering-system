@@ -102,14 +102,15 @@ export class FabPresetsService {
     const name = typeof dto?.name === 'string' ? dto.name.trim() : ''
     if (!name) throw new BadRequestException('A preset needs a name')
     if (name.length > 80) throw new BadRequestException('Preset name is too long (max 80)')
-    const rows = validateStageList({ stages: (dto.items ?? []).map(i => ({ name: i?.name, weight: i?.weight })) })
+    if (!Array.isArray(dto?.items)) throw new BadRequestException('A preset needs a list of stages')
+    const rows = validateStageList({ stages: dto.items.map(i => ({ name: i?.name, weight: i?.weight })) })
     const others = await this.prisma.fab_stage_preset.findMany({ select: { id: true, name: true } })
     if (others.some(p => p.id !== selfId && p.name.trim().toLowerCase() === name.toLowerCase())) {
       throw new ConflictException('A preset with this name already exists')
     }
     // Renames in this edit: old name → new name (the item's `from`).
     const renames = new Map<string, string>()
-    for (const it of dto.items ?? []) {
+    for (const it of dto.items) {
       const from = typeof it?.from === 'string' ? it.from.trim() : ''
       const to = typeof it?.name === 'string' ? it.name.trim() : ''
       if (from && to && from.toLowerCase() !== to.toLowerCase()) renames.set(from, to)

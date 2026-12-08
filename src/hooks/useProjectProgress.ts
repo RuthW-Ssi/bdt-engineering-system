@@ -10,8 +10,8 @@ import {
   getFabPresets, createFabPreset, updateFabPreset, deleteFabPreset, previewFabPresetUpdate,
 } from '../api/projectProgress'
 import type { UpdateAssemblyProgressPayload, BulkUpdateAssemblyProgressPayload, FabPresetInput } from '../api/projectProgress'
-import { useEffect } from 'react'
-import { setStageLabels } from '../lib/fabStageLabels'
+import { useEffect, useSyncExternalStore } from 'react'
+import { setStageLabels, subscribeStageLabels, stageLabelsVersion } from '../lib/fabStageLabels'
 
 export function useProgressOverview(projectCode: string | undefined) {
   return useQuery({
@@ -212,6 +212,12 @@ export function useFabStages(projectCode: string | undefined) {
   return q
 }
 
+// For any component that shows progress field names: re-renders once the
+// stage names arrive (the page loads them with useFabStages).
+export function useStageLabels() {
+  useSyncExternalStore(subscribeStageLabels, stageLabelsVersion)
+}
+
 export function usePreviewFabPreset(projectCode: string | undefined) {
   return useMutation({ mutationFn: (presetId: number) => previewFabPreset(projectCode!, presetId) })
 }
@@ -260,10 +266,14 @@ export function usePreviewFabPresetUpdate() {
 }
 
 export function useDeleteFabPreset() {
+  // Deleting a preset unlinks its projects — their "From preset …" line too.
   const qc = useQueryClient()
   return useMutation({
     mutationFn: (id: number) => deleteFabPreset(id),
-    onSuccess: () => { qc.invalidateQueries({ queryKey: ['fab-presets'] }) },
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ['fab-presets'] })
+      qc.invalidateQueries({ queryKey: ['fab-stages'] })
+    },
     meta: { showGlobalErrorToast: true },
   })
 }

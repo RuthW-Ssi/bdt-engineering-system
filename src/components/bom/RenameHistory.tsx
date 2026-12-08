@@ -1,5 +1,6 @@
 import type { RenameEventDto } from '../../api/dispatches'
 import { fieldLabel } from '../../lib/fabStageLabels'
+import { useStageLabels } from '../../hooks/useProjectProgress'
 
 // Pair / undo History on a BOM version (2026-10-21) — History standard:
 // newest first (caller already sorts), type badge, who/when, field-level
@@ -8,6 +9,7 @@ const when = (iso: string) => new Date(iso).toLocaleString('en-GB', { day: '2-di
 const text = (v: string | number | null) => (v == null || v === '' ? '—' : String(v))
 
 export function RenameHistory({ history }: { history: RenameEventDto[] }) {
+  useStageLabels() // re-render when the page's stage names arrive
   if (!history.length) return null
   return (
     <div style={{ background: 'white', border: '1px solid #E5E7EB', borderRadius: 12, padding: '14px 20px', display: 'flex', flexDirection: 'column', gap: 10 }}>

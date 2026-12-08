@@ -58,6 +58,12 @@ describe('FabPresetsService.list', () => {
 })
 
 describe('FabPresetsService create / update / delete', () => {
+  it('items that are not a list are a 400, not a 500', async () => {
+    const { svc } = makePrisma([])
+    await expect(svc.create({ name: 'X', items: 'Cut' as any }, 5, 'BCD')).rejects.toThrow(BadRequestException)
+    await expect(svc.create({ name: 'X', items: { 0: { name: 'Cut', weight: 100 } } as any }, 5, 'BCD')).rejects.toThrow(BadRequestException)
+  })
+
   it('only admin / BCD may change presets', async () => {
     const { svc } = makePrisma([STD])
     await expect(svc.create(BODY('Plate', [['Cut', 100]]), 7, 'BSC')).rejects.toThrow(ForbiddenException)

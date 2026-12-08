@@ -170,7 +170,7 @@ export function FabStagesModal({ projectCode, onClose }: Props) {
   const dropping = preview.data?.dropping ?? []
   useEffect(() => { if (!pendingApply) preview.reset() }, [pendingApply]) // eslint-disable-line react-hooks/exhaustive-deps
 
-  const select = (next: Sel) => { setSel(next); setPresetDraft(null); setConfirmDelete(false); setPendingApply(null); setPendingSave(false) }
+  const select = (next: Sel) => { setSel(next); setPresetDraft(null); setConfirmDelete(false); setPendingApply(null); setPendingSave(false); previewUpdate.reset() }
   const startApply = (p: FabPreset) => { setPendingApply(p); preview.mutate(p.id) }
   const confirmApply = () => {
     if (!pendingApply) return
@@ -192,6 +192,7 @@ export function FabStagesModal({ projectCode, onClose }: Props) {
   const savePresetDraft = () => {
     if (selPreset && selPreset.projects.length) {
       setPendingSave(true)
+      previewUpdate.reset() // never show an earlier draft's result
       previewUpdate.mutate({ id: selPreset.id, body: draftBody() })
     } else writePreset()
   }
@@ -271,6 +272,11 @@ export function FabStagesModal({ projectCode, onClose }: Props) {
                   Every project using this preset takes the new list at once. A stage with the same name keeps its progress; stages the preset no longer has are hidden (values kept).
                 </div>
                 {previewUpdate.isPending && <div style={{ fontSize: 12.5, color: '#8E8E8E' }}>Checking which marks change…</div>}
+                {previewUpdate.isError && (
+                  <div style={{ fontSize: 12.5, color: '#C8202A', background: '#FDECEC', borderRadius: 8, padding: '8px 12px' }}>
+                    Could not check this change: {(previewUpdate.error as { response?: { data?: { message?: string } } } | null)?.response?.data?.message ?? 'please try again'}
+                  </div>
+                )}
                 {previewUpdate.data?.projects.map(pr => (
                   <div key={pr.code} style={{ border: '1px solid #EFEFEF', borderRadius: 8, padding: '9px 12px', fontSize: 12.5 }}>
                     <b>{pr.code}</b>{' '}
@@ -354,8 +360,8 @@ export function FabStagesModal({ projectCode, onClose }: Props) {
           <span style={{ flexGrow: 1 }} />
           {pendingSave ? (
             <>
-              <button onClick={() => setPendingSave(false)} disabled={busy} style={btn}>Back</button>
-              <button onClick={writePreset} disabled={busy || previewUpdate.isPending} style={primary(!busy && !previewUpdate.isPending)}>
+              <button onClick={() => { setPendingSave(false); previewUpdate.reset() }} disabled={busy} style={btn}>Back</button>
+              <button onClick={writePreset} disabled={busy || previewUpdate.isPending || previewUpdate.isError} style={primary(!busy && !previewUpdate.isPending && !previewUpdate.isError)}>
                 {savePreset.isPending ? 'Saving…' : `Save and update ${selPreset?.projects.length ?? 0} project${selPreset?.projects.length === 1 ? '' : 's'}`}
               </button>
             </>

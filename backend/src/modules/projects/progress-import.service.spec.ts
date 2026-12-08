@@ -138,6 +138,7 @@ function makePrisma(overrides: Record<string, unknown> = {}) {
     upsert: jest.fn().mockResolvedValue({}),
   }
   prisma.$transaction = jest.fn((fn: unknown) => (typeof fn === 'function' ? (fn as any)(prisma) : Promise.all(fn as any)))
+  prisma.$queryRaw ??= jest.fn().mockResolvedValue([])
   return prisma
 }
 
@@ -704,19 +705,21 @@ describe('ProgressImportService — per-project stages', () => {
     { id: 5, name: 'Galvanize', weight: 70, seq: 2, active: true, legacy_key: null },
   ]
   const columns = buildProgressColumns(CUSTOM)
-  function customFile(fabStages: string | null, values: Record<string, unknown>): Buffer {
+  function customFile(fabStages: string | null, values: Record<string, unknown>, opts: { headers?: Record<string, string>; weights?: string } = {}): Buffer {
     const groups = computeColumnGroups(columns)
     const rows = [0, 1, 2, 3].map(() => new Array(columns.length).fill(null) as unknown[])
     rows[0][0] = 'title'
     columns.forEach((col, i) => {
       const g = groups.find(gr => i + 1 >= gr.startCol && i + 1 <= gr.endCol)
-      if (g) { if (i + 1 === g.startCol) rows[1][i] = g.label; rows[3][i] = col.header } else rows[1][i] = col.header
+      const header = opts.headers?.[col.header] ?? col.header
+      if (g) { if (i + 1 === g.startCol) rows[1][i] = g.label; rows[3][i] = header } else rows[1][i] = header
     })
     const base: Record<string, unknown> = { name: 'COLUMN', qty: 4, weight_kg: 100, surface_area_m2: 10, length_mm: 1000, width_mm: 300, height_mm: 8000, payment_status: 'Not Disbursed' }
-    const data = columns.map(c => (c.kind === 'index' ? 1 : c.kind === 'zone' ? 'Zone-A' : c.kind === 'mark' ? 'TC-CO1' : c.field ? ({ ...base, ...values })[c.field] ?? null : null))
+    const data = columns.map(c => (c.kind === 'index' ? 1 : c.kind === 'zone' ? 'Zone-A' : c.kind === 'mark' ? 'TC-CO1' : c.field ? ({ ...base, ...values })[c.field] ?? null : c.computed ? values[`computed:${c.computed}`] ?? null : null))
     const wb = XLSX.utils.book_new()
     const meta: unknown[][] = [['project_code', '0X220'], ['exported_at', '2026-12-08']]
     if (fabStages !== null) meta.push(['fab_stages', fabStages])
+    if (opts.weights) meta.push(['fab_weights', opts.weights])
     XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(meta), META_SHEET_NAME)
     XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([...rows, data]), 'Zone-A')
     return XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' }) as Buffer
@@ -742,6 +745,34 @@ describe('ProgressImportService — per-project stages', () => {
     await expect(svc.previewImport('0X220', old, 'admin')).rejects.toThrow(STAGES_CHANGED_MESSAGE)
     await expect(svc.confirmImport('0X220', old, 'f.xlsx', 1, 'admin')).rejects.toThrow(STAGES_CHANGED_MESSAGE)
     expect(prisma.bom_assembly_stage_progress.upsert).not.toHaveBeenCalled()
+  })
+
+  // Review M6: the stage check runs again inside the write transaction, after
+  // locking the project, so a preset saved meanwhile can't hide what is written.
+  it('confirm re-checks the stages inside the transaction and writes nothing if they changed', async () => {
+    const prisma = custom()
+    prisma.project_fab_stage.findMany = jest.fn()
+      .mockResolvedValueOnce(CUSTOM)
+      .mockResolvedValue([CUSTOM[0], { ...CUSTOM[1], active: false }, { id: 6, name: 'Paint', weight: 70, seq: 2, active: true, legacy_key: null }])
+    const svc = makeService(prisma)
+    await expect(svc.confirmImport('0X220', customFile('4,5', { 'stage:4': 100 }), 'f.xlsx', 1, 'admin')).rejects.toThrow(STAGES_CHANGED_MESSAGE)
+    expect(prisma.$queryRaw).toHaveBeenCalled()
+    expect(prisma.bom_assembly_stage_progress.upsert).not.toHaveBeenCalled()
+  })
+
+  // Review M7: a renamed stage keeps its id (so _meta still matches) — the
+  // header then names the old stage, which is the same "stages changed" case.
+  it('a stage renamed since export (same id) is reported as stages changed, not a generic header error', async () => {
+    const svc = makeService(custom())
+    await expect(svc.previewImport('0X220', customFile('4,5', { 'stage:4': 100 }, { headers: { Cut: 'cut' } }), 'admin')).rejects.toThrow(STAGES_CHANGED_MESSAGE)
+  })
+
+  it('weights changed since export: the fab % column is not flagged as typed over', async () => {
+    const svc = makeService(custom())
+    const stale = await svc.previewImport('0X220', customFile('4,5', { 'stage:4': 100, 'computed:fab_overall_pct': 50 }, { weights: '50,50' }), 'admin')
+    expect(stale.computedEdits).toEqual([])
+    const typed = await svc.previewImport('0X220', customFile('4,5', { 'stage:4': 100, 'computed:fab_overall_pct': 50 }, { weights: '30,70' }), 'admin')
+    expect(typed.computedEdits).toHaveLength(1) // same weights: 50 really was typed over (system says 30)
   })
 
   it('refuses when the project has no stages yet', async () => {
