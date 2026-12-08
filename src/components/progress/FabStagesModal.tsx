@@ -214,7 +214,7 @@ export function FabStagesModal({ projectCode, onClose }: Props) {
       onClick={e => { if (e.target === e.currentTarget && !busy) onClose() }}
     >
       <div style={{ background: 'white', borderRadius: 12, width: '100%', maxWidth: 1000, height: 'min(740px, 90vh)', display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '14px 22px', borderBottom: '1px solid #EFEFEF' }}>
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '14px 22px', borderBottom: '1px solid #EFEFEF', flexShrink: 0 }}>
           <div>
             <div style={{ fontSize: 15, fontWeight: 600, color: '#1F1F1F' }}>Fabrication stages</div>
             {!canEdit && <div style={{ fontSize: 12, color: '#6E6E6E', marginTop: 2 }}>View only — admin / BCD can change stages and presets.</div>}
@@ -224,9 +224,9 @@ export function FabStagesModal({ projectCode, onClose }: Props) {
           </button>
         </div>
 
-        <div style={{ flexGrow: 1, display: 'flex', minHeight: 0, flexWrap: 'wrap' }}>
+        <div style={{ flex: '1 1 0', display: 'flex', minHeight: 0, overflow: 'hidden' }}>
           {/* Left — this project, then the presets */}
-          <div style={{ flex: '1 1 240px', maxWidth: 280, borderRight: '1px solid #EFEFEF', background: '#FAFAFA', padding: 12, display: 'flex', flexDirection: 'column', gap: 6, minHeight: 0, boxSizing: 'border-box' }}>
+          <div style={{ flex: '0 0 260px', borderRight: '1px solid #EFEFEF', background: '#FAFAFA', padding: 12, display: 'flex', flexDirection: 'column', gap: 6, minHeight: 0, boxSizing: 'border-box' }}>
             <span style={{ fontSize: 10.5, fontWeight: 700, letterSpacing: '0.08em', color: '#6E6E6E', padding: '2px 6px' }}>THIS PROJECT</span>
             <button onClick={() => select({ kind: 'project' })} style={listItem(sel.kind === 'project')}>
               <span style={{ fontSize: 13.5, fontWeight: 600, color: '#1F1F1F' }}>{projectCode} stages</span>
@@ -261,7 +261,7 @@ export function FabStagesModal({ projectCode, onClose }: Props) {
           </div>
 
           {/* Right — whatever is selected */}
-          <div style={{ flex: '999 1 420px', minWidth: 0, padding: '16px 22px', overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 10 }}>
+          <div style={{ flex: '1 1 0', minWidth: 0, minHeight: 0, padding: '16px 22px', overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 10 }}>
             {stagesQ.isLoading || presetsQ.isLoading ? (
               <div style={{ padding: 24, textAlign: 'center', color: '#8E8E8E', fontSize: 13 }}>Loading…</div>
             ) : pendingSave && selPreset ? (
@@ -328,7 +328,9 @@ export function FabStagesModal({ projectCode, onClose }: Props) {
                   <input aria-label="Preset name" placeholder="Preset name" value={draft.name} disabled={!canEdit} maxLength={80}
                     onChange={e => setPresetDraft({ ...draft, name: e.target.value })} style={{ ...cell, height: 38, fontSize: 15, fontWeight: 600 }} />
                   <span style={{ fontSize: 12, color: '#6E6E6E' }}>
-                    {selPreset?.projects.length ? `Saving updates every project using it: ${selPreset.projects.join(', ')}.` : 'No project uses this preset yet.'}
+                    {selPreset?.projects.length
+                      ? <span title={selPreset.projects.join(', ')}>Saving updates every project using it ({selPreset.projects.length}): {selPreset.projects.slice(0, 6).join(', ')}{selPreset.projects.length > 6 ? ` +${selPreset.projects.length - 6} more` : ''}.</span>
+                      : 'No project uses this preset yet.'}
                   </span>
                 </div>
                 <StageEditor rows={draft.rows} onChange={rows => setPresetDraft({ ...draft, rows })} disabled={!canEdit} />
@@ -344,7 +346,7 @@ export function FabStagesModal({ projectCode, onClose }: Props) {
           </div>
         </div>
 
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '12px 22px', borderTop: '1px solid #EFEFEF' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '12px 22px', borderTop: '1px solid #EFEFEF', flexShrink: 0, background: 'white' }}>
           {canEdit && selPreset && !pendingApply && !pendingSave && <button onClick={() => setConfirmDelete(true)} disabled={busy} style={{ ...btn, color: '#B42318', borderColor: '#F3C9CB' }}>Delete preset</button>}
           <span style={{ flexGrow: 1 }} />
           {pendingSave ? (
