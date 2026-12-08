@@ -1,19 +1,15 @@
 import { Injectable } from '@nestjs/common'
 import { Prisma } from '@prisma/client'
 import { PrismaService } from '../../prisma/prisma.service'
-import { FAB_STAGES, clampPct } from './progress-shared'
+import { clampPct } from './progress-shared'
+import { FIXED_FIELDS, isStageField } from './progress-store'
 
-// Every bom_assembly_progress field this app lets a user change — the
-// single list driving what gets diffed/logged on every write path (manual
-// edit, bulk edit, import, rollback), so none of them can silently diverge
-// on which fields are auditable.
-export const AUDITABLE_FIELDS = [
-  ...FAB_STAGES,
-  'fab_plan_finish_date', 'fab_actual_finish_date',
-  'plan_load_date', 'actual_load_date', 'loaded_pcs', 'erected_pcs',
-  'erection_plan_finish_date', 'erection_actual_finish_date', 'payment_status',
-] as const
-export type AuditableField = (typeof AUDITABLE_FIELDS)[number]
+// The fixed fields a user can change — fabrication stages are dynamic
+// (`stage:<id>`, 2026-12-08) and are auditable whenever they appear in a
+// write's field map. One rule for every write path (manual, bulk, import,
+// rollback, rename), so none of them can diverge on what gets logged.
+export const AUDITABLE_FIELDS = FIXED_FIELDS
+export type AuditableField = string
 
 export interface DiffEntry { field: AuditableField; old: string | number | null; new: string | number | null }
 
@@ -29,7 +25,7 @@ const DATE_FIELDS = new Set([
 function defaultFor(field: AuditableField): unknown {
   if (field === 'payment_status') return 'Not Disbursed'
   if (DATE_FIELDS.has(field)) return null
-  return 0 // fab stages, loaded_pcs, erected_pcs
+  return 0 // stage %, loaded_pcs, erected_pcs
 }
 
 // Normalizes any of the mixed runtime shapes a field can arrive in (Prisma
@@ -58,14 +54,16 @@ export class ProgressChangeLogService {
   // `fields` are considered; a value equal to its current one produces no
   // entry — this is what keeps an unchanged import row invisible in the diff.
   computeDiff(
-    current: Partial<Record<AuditableField, unknown>> | null,
-    fields: Partial<Record<AuditableField, unknown>>,
+    current: Record<string, unknown> | null,
+    fields: Record<string, unknown>,
   ): DiffEntry[] {
     const entries: DiffEntry[] = []
-    for (const field of AUDITABLE_FIELDS) {
+    const keys = [...Object.keys(fields).filter(isStageField), ...AUDITABLE_FIELDS]
+    for (const field of keys) {
       const incoming = fields[field]
       if (incoming === undefined) continue
-      const oldRaw = current ? current[field] : defaultFor(field)
+      // A stage with no row yet is 0%, even when the mark has other progress.
+      const oldRaw = current && (!isStageField(field) || field in current) ? current[field] : defaultFor(field)
       const oldNorm = normalize(field, oldRaw)
       const newNorm = normalize(field, incoming)
       if (oldNorm === newNorm) continue
