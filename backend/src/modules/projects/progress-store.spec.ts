@@ -1,4 +1,4 @@
-import { computeFabPct, stageKey, stageIdOf, isStageField, toView, writeView, readViews, translateLegacyKeys, type StageDef } from './progress-store'
+import { computeFabPct, stageKey, stageIdOf, isStageField, toView, writeView, readViews, translateLegacyKeys, isLegacyDefault, legacyViewOf, type StageDef } from './progress-store'
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
@@ -89,5 +89,25 @@ describe('translateLegacyKeys', () => {
     const stages = [stage(11, 10, { legacy_key: 'cut' }), stage(12, 90, { legacy_key: 'weld1' })]
     expect(translateLegacyKeys({ cut: 100, loaded_pcs: 1, fireproof: 50, 'stage:12': 30 }, stages))
       .toEqual({ 'stage:11': 100, loaded_pcs: 1, 'stage:12': 30 })
+  })
+})
+
+describe('legacy Excel bridge (until the per-project Excel ships)', () => {
+  const LEGACY = ['cut', 'buildup', 'weld1', 'fitup_drill', 'weld2', 'qc_inspection', 'primer', 'fireproof', 'top_coat', 'qc_final']
+  const DEFAULTS = LEGACY.map((k, i) => stage(i + 1, 10, { legacy_key: k, seq: i + 1 }))
+
+  it('isLegacyDefault: exactly the 10 migrated stages, active, in their original order', () => {
+    expect(isLegacyDefault(DEFAULTS)).toBe(true)
+    expect(isLegacyDefault([...DEFAULTS, stage(11, 0, { active: false, seq: 11 })])).toBe(true) // a removed extra is fine
+    expect(isLegacyDefault(DEFAULTS.slice(0, 9))).toBe(false)
+    expect(isLegacyDefault([...DEFAULTS.slice(0, 9), { ...DEFAULTS[9], active: false }])).toBe(false)
+    expect(isLegacyDefault([...DEFAULTS, stage(11, 0, { seq: 11 })])).toBe(false)
+    expect(isLegacyDefault([DEFAULTS[1], DEFAULTS[0], ...DEFAULTS.slice(2)].map((s, i) => ({ ...s, seq: i + 1 })))).toBe(false)
+    expect(isLegacyDefault([])).toBe(false)
+  })
+
+  it('legacyViewOf names stage values by their old column (missing = 0), null stays null', () => {
+    expect(legacyViewOf(null, DEFAULTS)).toBeNull()
+    expect(legacyViewOf({ loaded_pcs: 1, 'stage:3': 40 }, DEFAULTS)).toMatchObject({ loaded_pcs: 1, cut: 0, weld1: 40, qc_final: 0 })
   })
 })

@@ -1,4 +1,4 @@
-import { Injectable, NotFoundException } from '@nestjs/common'
+import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common'
 import * as ExcelJS from 'exceljs'
 import { PrismaService } from '../../prisma/prisma.service'
 import {
@@ -55,6 +55,7 @@ function colLetter(n: number): string {
 }
 
 import { PAYMENT_STATUSES, type PaymentStatus } from './progress-shared'
+import { EXCEL_CUSTOM_STAGES_MESSAGE, isLegacyDefault, legacyViewOf, loadProjectStages, toView } from './progress-store'
 
 interface AssemblyRow {
   assembly_mark: string
@@ -83,6 +84,10 @@ export class ProgressExportService {
       select: { id: true, label: true },
     })
     const sheetNames = sanitizeSheetNames(zones.map(z => z.label))
+    // The fixed-column file names stages by their old columns — only a
+    // project still on the 10 migrated stages fits it (2026-12-08 interim).
+    const stages = await loadProjectStages(this.prisma, project.id)
+    if (!isLegacyDefault(stages)) throw new BadRequestException(EXCEL_CUSTOM_STAGES_MESSAGE)
 
     const assemblies = await this.prisma.bom_assembly.findMany({
       where: { status: 'ACTIVE', dispatch: { project_id: project.id } },
@@ -91,9 +96,14 @@ export class ProgressExportService {
         assembly_mark: true, name: true, weight_kg: true, qty: true,
         surface_area_m2: true, length_mm: true, width_mm: true, height_mm: true,
         progress: true,
+        stage_progress: { select: { stage_id: true, pct: true } },
         dispatch: { select: { zone_id: true } },
       },
     })
+    // Stage values back under their old column names, for the fixed columns.
+    for (const a of assemblies as unknown as { progress: Record<string, unknown> | null; stage_progress: { stage_id: number; pct: number }[] }[]) {
+      a.progress = legacyViewOf(toView(a.progress, a.stage_progress), stages)
+    }
 
     const workbook = new ExcelJS.Workbook()
 

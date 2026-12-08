@@ -4,13 +4,24 @@ import { ProgressExportService } from './progress-export.service'
 import { PROGRESS_EXPORT_COLUMNS, META_SHEET_NAME, GROUP_LABELS, DATA_START_ROW, computeColumnGroups } from './progress-excel'
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
+const LEGACY_KEYS = ['cut', 'buildup', 'weld1', 'fitup_drill', 'weld2', 'qc_inspection', 'primer', 'fireproof', 'top_coat', 'qc_final']
+const LEGACY_STAGES = LEGACY_KEYS.map((k, i) => ({ id: i + 1, name: k, weight: [10, 10, 15, 10, 15, 10, 10, 5, 10, 5][i], seq: i + 1, active: true, legacy_key: k }))
+
 function makePrisma(overrides: Record<string, unknown> = {}) {
-  return {
+  const prisma = {
     project: { findUnique: jest.fn().mockResolvedValue({ id: 1, project_code: '0X220', name: 'สนามไดร์ฟกอล์ฟ บางนา' }) },
     project_zone: { findMany: jest.fn().mockResolvedValue([{ id: 10, label: 'Zone-A' }]) },
     bom_assembly: { findMany: jest.fn().mockResolvedValue([]) },
+    project_fab_stage: { findMany: jest.fn().mockResolvedValue(LEGACY_STAGES) },
     ...overrides,
   } as unknown as any
+  // Fixtures give stage values under old column names in `progress`; derive
+  // the stage rows from them (test-only adapter) unless a fixture sets its own.
+  const orig = prisma.bom_assembly.findMany
+  prisma.bom_assembly.findMany = jest.fn(async (...args: any[]) => (await orig(...args)).map((a: any) => ('stage_progress' in a ? a : {
+    ...a, stage_progress: LEGACY_STAGES.filter(st => Number(a.progress?.[st.legacy_key] ?? 0) > 0).map(st => ({ stage_id: st.id, pct: Number(a.progress[st.legacy_key]) })),
+  })))
+  return prisma
 }
 
 async function readBack(buffer: ExcelJS.Buffer) {
@@ -336,5 +347,29 @@ describe('ProgressExportService.exportProgress', () => {
     const wb = await readBack(buffer)
     const names = wb.worksheets.map(w => w.name).filter(n => n !== META_SHEET_NAME)
     expect(names).toEqual(['Zone A', 'Zone A~1'])
+  })
+})
+
+// Until the per-project Excel ships (2026-12-08 interim).
+describe('ProgressExportService — custom stages (interim)', () => {
+  it('refuses to export a project that is not on the 10 default stages', async () => {
+    const custom = [{ id: 1, name: 'Cut', weight: 100, seq: 1, active: true, legacy_key: null }]
+    const svc = new ProgressExportService(makePrisma({ project_fab_stage: { findMany: jest.fn().mockResolvedValue(custom) } }))
+    await expect(svc.exportProgress('0X220')).rejects.toThrow('โครงการนี้ใช้ขั้นตอนการผลิตที่ปรับเอง — Excel ยังไม่รองรับ')
+  })
+
+  it('writes each migrated stage value into its old column', async () => {
+    const svc = new ProgressExportService(makePrisma({
+      bom_assembly: {
+        findMany: jest.fn().mockResolvedValue([{
+          assembly_mark: 'TC-CO1', name: 'COLUMN', weight_kg: 100, qty: 2, surface_area_m2: null, length_mm: null, width_mm: null, height_mm: null,
+          progress: null, stage_progress: [{ stage_id: 3, pct: 40 }], dispatch: { zone_id: 10 },
+        }]),
+      },
+    }))
+    const { buffer } = await svc.exportProgress('0X220')
+    const row = readBackRaw(buffer, 'Zone-A')[DATA_START_ROW - 1]
+    expect(row[PROGRESS_EXPORT_COLUMNS.findIndex(c => c.field === 'weld1')]).toBe(40)
+    expect(row[CUT_COL - 1]).toBe(0)
   })
 })

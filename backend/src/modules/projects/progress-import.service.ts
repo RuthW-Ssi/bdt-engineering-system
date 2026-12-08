@@ -3,7 +3,8 @@ import * as XLSX from 'xlsx'
 import { PrismaService } from '../../prisma/prisma.service'
 import { stripContractPrefix } from '../bom-upload/xlsx-parser.service'
 import { PROGRESS_EXPORT_COLUMNS, META_SHEET_NAME, sanitizeSheetNames, computeColumnGroups, HEADER_ROWS, DATA_START_ROW, computeProgressMetrics, zoneTotalWeightKg, type ProgressComputedKind } from './progress-excel'
-import { effectiveQty, PAYMENT_STATUSES, buildProgressCreateDefaults } from './progress-shared'
+import { effectiveQty, PAYMENT_STATUSES } from './progress-shared'
+import { EXCEL_CUSTOM_STAGES_MESSAGE, isLegacyDefault, legacyViewOf, loadProjectStages, readViews, translateLegacyKeys, writeView } from './progress-store'
 import { ProgressChangeLogService, type AuditableField, type DiffEntry } from './progress-change-log.service'
 import { assertDepartmentCanEdit } from './progress-department'
 
@@ -130,7 +131,7 @@ export class ProgressImportService {
     const result = await this.prisma.$transaction(async tx => {
       const changed: ParsedRow[] = []
       for (const row of touched) {
-        const current = await tx.bom_assembly_progress.findUnique({ where: { assembly_id: row.assemblyId } })
+        const current = (await readViews(tx, [row.assemblyId])).get(row.assemblyId) ?? null
         const diff = this.changeLog.computeDiff(current, row.fields)
         if (diff.length) changed.push({ ...row, diff })
       }
@@ -139,11 +140,7 @@ export class ProgressImportService {
         // Every value already passed parseCell's per-kind validation.
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
         const fields = Object.fromEntries(row.diff.map(d => [d.field, row.fields[d.field]])) as Record<string, any>
-        await tx.bom_assembly_progress.upsert({
-          where: { assembly_id: row.assemblyId },
-          create: { assembly_id: row.assemblyId, ...buildProgressCreateDefaults(fields, userId) },
-          update: { ...fields, write_uid: userId, write_date: new Date() },
-        })
+        await writeView(tx, row.assemblyId, fields, userId)
       }
       if (!changed.length) return { batchId: null, updated: 0 }
       const { batchId } = await this.changeLog.logBatch(tx, {
@@ -177,6 +174,12 @@ export class ProgressImportService {
     buffer: Buffer,
   ): Promise<Omit<ProgressImportResult, 'changes'> & { rows: ParsedRow[] }> {
     const project = await this.findProjectOrThrow(projectCode)
+    // The fixed-column file maps stages through their old column names, so
+    // it only fits a project still on the 10 migrated stages (2026-12-08).
+    const stages = await loadProjectStages(this.prisma, project.id)
+    if (!isLegacyDefault(stages)) throw new BadRequestException(EXCEL_CUSTOM_STAGES_MESSAGE)
+    // Issues name a stage the way every change does: `stage:<id>`.
+    const reportField = (field: string) => Object.keys(translateLegacyKeys({ [field]: 0 }, stages))[0] ?? field
     const zones = await this.prisma.project_zone.findMany({
       where: { project_id: project.id, active: true },
       // Same order as the export — sanitizeSheetNames' ~1 de-dupe suffix
@@ -304,7 +307,9 @@ export class ProgressImportService {
         }
         const qty = effectiveQty(assembly.qty)
 
-        const current = await this.prisma.bom_assembly_progress.findUnique({ where: { assembly_id: assembly.id } })
+        const view = (await readViews(this.prisma, [assembly.id])).get(assembly.id) ?? null
+        // `current` names stages by their old columns, like the file does.
+        const current = legacyViewOf(view, stages)
         // A computed cell that no longer matches the system's own formula was
         // typed over. Blank = no-op, like every other cell.
         const metrics = computeProgressMetrics(assembly, current as Record<string, unknown> | null, totalWeightKg)
@@ -333,7 +338,7 @@ export class ProgressImportService {
           }
           const parsed = this.parseCell(col.kind, raw, qty)
           if (parsed.error) {
-            skippedCells.push({ zone: zone.label, mark, field: col.field as AuditableField, rawValue: raw, reason: parsed.error })
+            skippedCells.push({ zone: zone.label, mark, field: reportField(col.field as string), rawValue: raw, reason: parsed.error })
             return
           }
           // A value already stored that way (e.g. erected_pcs carried over
@@ -342,7 +347,7 @@ export class ProgressImportService {
           if (parsed.outOfRange) {
             const stored = current?.[col.field as keyof typeof current]
             if (stored == null || Math.round(Number(raw)) !== Number(stored)) {
-              outOfRangeCells.push({ zone: zone.label, mark, field: col.field as AuditableField, rawValue: raw, reason: parsed.outOfRange })
+              outOfRangeCells.push({ zone: zone.label, mark, field: reportField(col.field as string), rawValue: raw, reason: parsed.outOfRange })
             }
             return
           }
@@ -352,8 +357,10 @@ export class ProgressImportService {
           fields[col.field as AuditableField] = parsed.value
         })
 
-        const diff = this.changeLog.computeDiff(current, fields)
-        rows.push({ assemblyId: assembly.id, zone: zone.label, mark, fields, diff })
+        // Diff and write on the real stage keys.
+        const stageFields = translateLegacyKeys(fields as Record<string, unknown>, stages)
+        const diff = this.changeLog.computeDiff(view, stageFields)
+        rows.push({ assemblyId: assembly.id, zone: zone.label, mark, fields: stageFields, diff })
       }
       for (const { mark, rows: at } of rowsByAssembly.values()) {
         if (at.length > 1) duplicateMarks.push({ zone: zone.label, mark, rows: at })

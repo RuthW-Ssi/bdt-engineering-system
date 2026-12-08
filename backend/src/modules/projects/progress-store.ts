@@ -111,3 +111,23 @@ export function translateLegacyKeys(fields: Record<string, unknown>, stages: Sta
   }
   return out
 }
+
+// ── Fixed-column Excel bridge (until the per-project Excel ships) ──
+// The 35-column file still names stages by their old columns, so it only
+// works for a project on exactly the 10 migrated stages, in their order.
+const LEGACY_ORDER = ['cut', 'buildup', 'weld1', 'fitup_drill', 'weld2', 'qc_inspection', 'primer', 'fireproof', 'top_coat', 'qc_final']
+export const EXCEL_CUSTOM_STAGES_MESSAGE = 'โครงการนี้ใช้ขั้นตอนการผลิตที่ปรับเอง — Excel ยังไม่รองรับ'
+
+export function isLegacyDefault(stages: StageDef[]): boolean {
+  const active = stages.filter(s => s.active).sort((a, b) => a.seq - b.seq || a.id - b.id)
+  return active.length === LEGACY_ORDER.length && active.every((s, i) => s.legacy_key === LEGACY_ORDER[i])
+}
+
+// A view with each migrated stage's value also under its old column name
+// (missing = 0); null stays null.
+export function legacyViewOf(view: ProgressView | null, stages: StageDef[]): ProgressView | null {
+  if (!view) return null
+  const out: ProgressView = { ...view }
+  for (const s of stages) if (s.legacy_key) out[s.legacy_key] = Number(view[stageKey(s.id)] ?? 0)
+  return out
+}
