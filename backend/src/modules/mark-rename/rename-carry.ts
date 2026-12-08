@@ -1,4 +1,5 @@
 import { AUDITABLE_FIELDS } from '../projects/progress-change-log.service'
+import { isStageField } from '../projects/progress-store'
 
 // What pairing copies (Project Progress + paint) and what it overwrote, so undo
 // is exact (2026-10-21, spec open item 2: snapshot = yes).
@@ -18,9 +19,12 @@ export const PROGRESS_DEFAULTS: Record<string, unknown> = Object.fromEntries(
 )
 const isDefault = (f: string, v: unknown) => v == null || (f === 'payment_status' ? v === 'Not Disbursed' : !DATE_FIELDS.has(f) && Number(v) === 0)
 
+// Fixed fields + every fab stage value (`stage:<id>`) the view holds.
+const fieldsOf = (row: Record<string, unknown>) => [...Object.keys(row).filter(isStageField), ...AUDITABLE_FIELDS]
+
 export function snapshotProgress(row: Record<string, unknown>): Snapshot {
   const out: Snapshot = {}
-  for (const f of AUDITABLE_FIELDS) {
+  for (const f of fieldsOf(row)) {
     const v = row[f]
     out[f] = v == null ? null : v instanceof Date ? v.toISOString() : typeof v === 'string' ? v : Number(v)
   }
@@ -33,7 +37,7 @@ export function restoreProgress(s: Snapshot): Record<string, unknown> {
 
 export function dataSetOf(progress: Record<string, unknown> | null, paint: { paint_type: string; layers: number; material: { name: string } | null }[]): RenameDataSet | null {
   const p = progress
-    ? AUDITABLE_FIELDS.filter(f => f in progress && !isDefault(f, progress[f])).map(f => {
+    ? fieldsOf(progress).filter(f => f in progress && !isDefault(f, progress[f])).map(f => {
       const v = progress[f]
       return { field: f, value: v instanceof Date ? v.toISOString().slice(0, 10) : typeof v === 'string' ? v : Number(v) }
     })
