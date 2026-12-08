@@ -1,5 +1,5 @@
 import { ForbiddenException } from '@nestjs/common'
-import { FAB_STAGES } from './progress-shared'
+import { isStageField } from './progress-store'
 
 // Which department may edit which part of an assembly's progress. Each
 // group lists every department allowed to edit it; "admin" (exact) edits
@@ -15,7 +15,8 @@ import { FAB_STAGES } from './progress-shared'
 //   2026-12-03: BCD (Project Control) edits every group — %, loaded pcs
 //   and erected pcs too (user request).
 export const PROGRESS_GROUPS = [
-  { key: 'fabrication', label: 'Fabrication', departments: ['BDP', 'BCD'], fields: [...FAB_STAGES] as string[] },
+  // Fabrication owns every stage:<id> field (per-project stages, 2026-12-08) — see ownsField.
+  { key: 'fabrication', label: 'Fabrication', departments: ['BDP', 'BCD'], fields: [] as string[] },
   { key: 'fab_dates', label: 'Fabrication dates', departments: ['BDP', 'BCD'],
     fields: ['fab_plan_finish_date', 'fab_actual_finish_date'] },
   { key: 'payment', label: 'Material Payment', departments: ['BCD'], fields: ['payment_status'] },
@@ -26,6 +27,10 @@ export const PROGRESS_GROUPS = [
   { key: 'erection_dates', label: 'Erection dates', departments: ['BTC', 'BCD'],
     fields: ['erection_plan_finish_date', 'erection_actual_finish_date'] },
 ] as const
+
+function ownsField(g: (typeof PROGRESS_GROUPS)[number], field: string): boolean {
+  return g.key === 'fabrication' ? isStageField(field) : (g.fields as readonly string[]).includes(field)
+}
 
 export type ProgressGroupKey = (typeof PROGRESS_GROUPS)[number]['key']
 
@@ -45,7 +50,7 @@ export function editableGroups(role: string | null | undefined): ProgressGroupKe
 // change-log diff); a field resent unchanged is not an edit.
 export function assertDepartmentCanEdit(role: string | null | undefined, changedFields: string[]): void {
   const allowed = new Set(editableGroups(role))
-  const denied = PROGRESS_GROUPS.filter(g => !allowed.has(g.key) && g.fields.some(f => changedFields.includes(f)))
+  const denied = PROGRESS_GROUPS.filter(g => !allowed.has(g.key) && changedFields.some(f => ownsField(g, f)))
   if (!denied.length) return
   const dept = (role ?? '').trim() || '(none)'
   throw new ForbiddenException(

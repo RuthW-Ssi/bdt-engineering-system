@@ -29,7 +29,7 @@ describe('editableGroups', () => {
 
 describe('assertDepartmentCanEdit', () => {
   it('allows each owner its own work and its own dates', () => {
-    expect(() => assertDepartmentCanEdit('BDP', ['cut', 'fab_actual_finish_date'])).not.toThrow()
+    expect(() => assertDepartmentCanEdit('BDP', ['stage:4', 'fab_actual_finish_date'])).not.toThrow()
     expect(() => assertDepartmentCanEdit('BSC', ['loaded_pcs', 'actual_load_date'])).not.toThrow()
     expect(() => assertDepartmentCanEdit('BTC', ['erected_pcs', 'erection_plan_finish_date'])).not.toThrow()
   })
@@ -61,8 +61,8 @@ describe('assertDepartmentCanEdit', () => {
   })
 
   it('rejects a change outside the department\'s groups, naming the group', () => {
-    expect(() => assertDepartmentCanEdit('BDP', ['cut', 'erected_pcs'])).toThrow(ForbiddenException)
-    expect(() => assertDepartmentCanEdit('BDP', ['cut', 'erected_pcs'])).toThrow(/Erection/)
+    expect(() => assertDepartmentCanEdit('BDP', ['stage:4', 'erected_pcs'])).toThrow(ForbiddenException)
+    expect(() => assertDepartmentCanEdit('BDP', ['stage:4', 'erected_pcs'])).toThrow(/Erection/)
   })
 
   it('Payment and Transport are separate owners (BSC cannot set payment)', () => {
@@ -70,6 +70,12 @@ describe('assertDepartmentCanEdit', () => {
   })
 
   it('rejects any change from a department that owns no group', () => {
-    expect(() => assertDepartmentCanEdit('BTE', ['cut'])).toThrow(ForbiddenException)
+    expect(() => assertDepartmentCanEdit('BTE', ['stage:4'])).toThrow(ForbiddenException)
+  })
+
+  it('any fabrication stage field (stage:<id>) belongs to the Fabrication group', () => {
+    expect(() => assertDepartmentCanEdit('BSC', ['stage:4'])).toThrow(/Fabrication/)
+    expect(() => assertDepartmentCanEdit('BDP', ['stage:4', 'stage:99'])).not.toThrow()
+    expect(() => assertDepartmentCanEdit('BCD', ['stage:4'])).not.toThrow()
   })
 })
