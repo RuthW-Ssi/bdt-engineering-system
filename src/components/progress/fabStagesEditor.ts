@@ -34,15 +34,3 @@ export function splitEvenly(rows: Row[]): Row[] {
   const rest = 100 - base * rows.length
   return rows.map((r, i) => ({ ...r, weight: String(base + (i < rest ? 1 : 0)) }))
 }
-
-// "Use for this project": the preset's list, where a stage the project already
-// has (same name, case-insensitive) keeps its id — and so its progress. Stages
-// the preset lacks drop out of the list (the server keeps their values; the
-// same name restores them later).
-export function matchPresetIntoProject(preset: FabPreset, current: Row[]): Row[] {
-  const byName = new Map(current.filter(r => r.id != null).map(r => [r.name.trim().toLowerCase(), r.id as number]))
-  return presetToRows(preset).map(r => {
-    const id = byName.get(r.name.trim().toLowerCase())
-    return id != null ? { ...r, id } : r
-  })
-}

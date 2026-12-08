@@ -4,7 +4,8 @@ import { useState } from 'react'
 import { useNavigate, useParams } from 'react-router-dom'
 import { ArrowLeft, ChevronRight, ChevronDown, ChevronUp, Loader2, RotateCcw } from 'lucide-react'
 import { useProject } from '../hooks/useProjects'
-import { useProgressHistory, useProgressHistoryBatch, useRollbackProgressBatch } from '../hooks/useProjectProgress'
+import { useProgressHistory, useProgressHistoryBatch, useRollbackProgressBatch, useFabStageHistory } from '../hooks/useProjectProgress'
+import type { FabStageChange } from '../api/projectProgress'
 import { ProgressDiffTable } from '../components/progress/ProgressDiffTable'
 import { usePermission } from '../hooks/usePermission'
 import type { ProgressHistoryBatch, ProgressRollbackConflict } from '../api/projectProgress'
@@ -116,6 +117,49 @@ function BatchRow({ code, batch, canUpdate, onRollback }: {
   )
 }
 
+// One readable line per stage-list change (2026-12-08, per-project stages).
+function describeStageChange(c: FabStageChange): string {
+  const q = (v: string | null) => `“${v ?? ''}”`
+  switch (c.action) {
+    case 'apply_preset': return `Used preset ${q(c.new)}${c.old && c.old !== c.new ? ` (was ${q(c.old)})` : ''}`
+    case 'add': return `Added stage ${q(c.new)}`
+    case 'remove': return `Removed stage ${q(c.old)}`
+    case 'restore': return `Brought back stage ${q(c.new)}`
+    case 'rename': return `Renamed ${q(c.old)} → ${q(c.new)}`
+    case 'weight': return `${q(c.stage)} weight ${c.old}% → ${c.new}%`
+    case 'reorder': return `${q(c.stage)} moved from #${c.old} to #${c.new}`
+    default: return `${c.action} ${c.old ?? ''} → ${c.new ?? ''}`
+  }
+}
+
+function FabStageHistoryCard({ code }: { code: string }) {
+  const { data: changes, isLoading } = useFabStageHistory(code)
+  return (
+    <div style={{ background: 'white', border: '1px solid #E0E0E0', borderRadius: 12, overflow: 'hidden', marginTop: 16 }}>
+      <div style={{ padding: '12px 14px', fontSize: 12, fontWeight: 700, letterSpacing: '0.06em', color: '#6E6E6E', borderBottom: '1px solid #E0E0E0' }}>
+        FABRICATION STAGE CHANGES
+      </div>
+      <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12.5 }}>
+        <thead>
+          <tr><th style={th}>Date</th><th style={th}>User</th><th style={th}>Change</th></tr>
+        </thead>
+        <tbody>
+          {changes?.map(c => (
+            <tr key={c.id}>
+              <td style={{ ...td, whiteSpace: 'nowrap' }}>{new Date(c.at).toLocaleString('en-GB', { dateStyle: 'medium', timeStyle: 'short' })}</td>
+              <td style={td}>{c.by}</td>
+              <td style={td}>{describeStageChange(c)}</td>
+            </tr>
+          ))}
+          {!isLoading && !changes?.length && (
+            <tr><td colSpan={3} style={{ ...td, textAlign: 'center', color: '#8E8E8E', padding: 20 }}>No stage changes yet</td></tr>
+          )}
+        </tbody>
+      </table>
+    </div>
+  )
+}
+
 export function ProjectProgressHistory() {
   const { code } = useParams<{ code: string }>()
   const navigate = useNavigate()
@@ -201,6 +245,7 @@ export function ProjectProgressHistory() {
             </div>
           )}
         </div>
+        <FabStageHistoryCard code={code!} />
       </div>
 
       {conflictState && (

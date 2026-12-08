@@ -128,7 +128,8 @@ export class FabStagesService {
   async history(projectCode: string) {
     const project = await this.findProjectOrThrow(projectCode)
     const [changes, stages] = await Promise.all([
-      this.prisma.project_fab_stage_change.findMany({ where: { project_id: project.id }, orderBy: [{ create_date: 'desc' }, { id: 'desc' }] }),
+      // newest save first; within one save (same timestamp) in the order written, so "Used preset" leads its group
+      this.prisma.project_fab_stage_change.findMany({ where: { project_id: project.id }, orderBy: [{ create_date: 'desc' }, { id: 'asc' }] }),
       loadProjectStages(this.prisma, project.id),
     ])
     const users = await this.prisma.res_users.findMany({ where: { id: { in: [...new Set(changes.map(c => c.create_uid))] } }, select: { id: true, name: true } })

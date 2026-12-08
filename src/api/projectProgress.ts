@@ -24,18 +24,28 @@ export const isStageKey = (k: string): k is StageKey => /^stage:[1-9]\d*$/.test(
 type StageFields = { [stage: StageKey]: number }
 
 export interface FabStageDef { id: number; name: string; weight: number; seq: number; active: boolean; legacy_key: string | null }
-export interface FabStagesResponse { stages: FabStageDef[]; can_edit: boolean }
+export interface FabStagesResponse {
+  stages: FabStageDef[]
+  can_edit: boolean
+  // The preset the stages came from; changed_since_applied = the preset was edited after it was applied.
+  preset: { id: number; name: string; changed_since_applied: boolean } | null
+}
+export interface FabStageChange { id: number; action: string; stage: string | null; old: string | null; new: string | null; by: string; at: string }
 export interface FabStageInput { id?: number; name: string; weight: number }
 export interface FabStagesPreview { dropping: { mark: string; zone: string; from: number; to: number }[] }
 
 export async function getFabStages(projectCode: string): Promise<FabStagesResponse> {
   return (await apiClient.get(`/projects/${projectCode}/fab-stages`)).data
 }
-export async function previewFabStages(projectCode: string, stages: FabStageInput[]): Promise<FabStagesPreview> {
-  return (await apiClient.post(`/projects/${projectCode}/fab-stages/preview`, { stages })).data
+// A project's stages change only by applying a preset (2026-12-08, option ข).
+export async function previewFabPreset(projectCode: string, presetId: number): Promise<FabStagesPreview> {
+  return (await apiClient.post(`/projects/${projectCode}/fab-stages/preview`, { preset_id: presetId })).data
 }
-export async function saveFabStages(projectCode: string, stages: FabStageInput[]): Promise<FabStageDef[]> {
-  return (await apiClient.put(`/projects/${projectCode}/fab-stages`, { stages })).data
+export async function applyFabPreset(projectCode: string, presetId: number): Promise<FabStageDef[]> {
+  return (await apiClient.put(`/projects/${projectCode}/fab-stages`, { preset_id: presetId })).data
+}
+export async function getFabStageHistory(projectCode: string): Promise<FabStageChange[]> {
+  return (await apiClient.get(`/projects/${projectCode}/fab-stages/history`)).data
 }
 
 export interface FabPreset { id: number; name: string; items: { name: string; weight: number; seq: number }[]; used_by: number }

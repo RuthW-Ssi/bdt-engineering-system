@@ -6,10 +6,10 @@ import {
   getDeletedPlaceholderAssemblies, restorePlaceholderAssembly,
   getProgressHistory, getProgressHistoryBatch, rollbackProgressBatch,
   previewProgressImport, confirmProgressImport,
-  getFabStages, previewFabStages, saveFabStages,
+  getFabStages, previewFabPreset, applyFabPreset, getFabStageHistory,
   getFabPresets, createFabPreset, updateFabPreset, deleteFabPreset,
 } from '../api/projectProgress'
-import type { UpdateAssemblyProgressPayload, BulkUpdateAssemblyProgressPayload, FabStageInput, FabPresetInput } from '../api/projectProgress'
+import type { UpdateAssemblyProgressPayload, BulkUpdateAssemblyProgressPayload, FabPresetInput } from '../api/projectProgress'
 import { useEffect } from 'react'
 import { setStageLabels } from '../lib/fabStageLabels'
 
@@ -212,21 +212,27 @@ export function useFabStages(projectCode: string | undefined) {
   return q
 }
 
-export function usePreviewFabStages(projectCode: string | undefined) {
-  return useMutation({ mutationFn: (stages: FabStageInput[]) => previewFabStages(projectCode!, stages) })
+export function usePreviewFabPreset(projectCode: string | undefined) {
+  return useMutation({ mutationFn: (presetId: number) => previewFabPreset(projectCode!, presetId) })
 }
 
-export function useSaveFabStages(projectCode: string | undefined) {
+export function useApplyFabPreset(projectCode: string | undefined) {
   const qc = useQueryClient()
   return useMutation({
-    mutationFn: (stages: FabStageInput[]) => saveFabStages(projectCode!, stages),
+    mutationFn: (presetId: number) => applyFabPreset(projectCode!, presetId),
     onSuccess: () => {
       // Stage names, weights and every fab % change with the list.
       qc.invalidateQueries({ queryKey: ['fab-stages', projectCode] })
+      qc.invalidateQueries({ queryKey: ['fab-stage-history', projectCode] })
+      qc.invalidateQueries({ queryKey: ['fab-presets'] })
       qc.invalidateQueries({ queryKey: ['project-progress'] })
     },
     meta: { showGlobalErrorToast: true },
   })
+}
+
+export function useFabStageHistory(projectCode: string | undefined) {
+  return useQuery({ queryKey: ['fab-stage-history', projectCode], queryFn: () => getFabStageHistory(projectCode!), enabled: !!projectCode })
 }
 
 // Fabrication stage presets — shared by every project.

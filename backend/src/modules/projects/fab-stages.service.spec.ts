@@ -22,7 +22,7 @@ function makePrisma(stages: any[], assemblies: any[] = [], presets: any[] = [], 
     },
     project_fab_stage_change: {
       createMany: jest.fn(async ({ data }: any) => { db.changes.push(...data) }),
-      findMany: jest.fn(async () => db.changes.map((c, i) => ({ id: i + 1, create_date: new Date('2026-12-08T06:00:00Z'), ...c })).reverse()),
+      findMany: jest.fn(async () => db.changes.map((c, i) => ({ id: i + 1, create_date: new Date('2026-12-08T06:00:00Z'), ...c }))), // one save: same timestamp, id order
     },
     res_users: { findMany: jest.fn().mockResolvedValue([{ id: 7, name: 'Tao' }]) },
     bom_assembly: { findMany: jest.fn().mockResolvedValue(assemblies) },
@@ -165,7 +165,7 @@ describe('FabStagesService.history', () => {
     const { svc } = makePrisma([S(1, 'Cut', 50, 1), S(2, 'Paint', 50, 2)], [], [GALV])
     await svc.applyPreset('0X999', { preset_id: 9 }, 7, 'admin')
     const h = await svc.history('0X999')
-    expect(h[h.length - 1]).toMatchObject({ action: 'apply_preset', stage: null, old: null, new: 'Galvanized', by: 'Tao' })
+    expect(h[0]).toMatchObject({ action: 'apply_preset', stage: null, old: null, new: 'Galvanized', by: 'Tao' }) // leads its save
     expect(h).toEqual(expect.arrayContaining([expect.objectContaining({ action: 'remove', stage: 'Paint', old: 'Paint', new: null, by: 'Tao' })]))
   })
 })
