@@ -24,7 +24,10 @@ function makePrisma(presets: any[] = [], projectStages: any[] = [], linked: any[
       }),
       delete: jest.fn(async ({ where }: any) => { db.presets = db.presets.filter(p => p.id !== where.id) }),
     },
-    fab_stage_preset_item: { deleteMany: jest.fn(async () => undefined) },
+    fab_stage_preset_item: {
+      deleteMany: jest.fn(async () => undefined),
+      createMany: jest.fn(async ({ data }: any) => { const p = db.presets.find(x => x.id === data[0]?.preset_id); if (p) p.items = data.map(({ preset_id: _p, ...i }: any) => i) }),
+    },
     project_fab_stage: { findMany: jest.fn(async ({ where }: any) => projectStages.filter(st => (where?.active === undefined || st.active === where.active) && (where?.project_id === undefined || st.project_id === where.project_id))) },
     project: {
       findMany: jest.fn(async ({ where }: any) => {
@@ -105,10 +108,46 @@ describe('FabPresetsService create / update / delete', () => {
     const linked = [{ id: 7, project_code: '0X999', fab_stage_preset_id: 1 }, { id: 8, project_code: '0X240', fab_stage_preset_id: 1 }]
     const { svc } = makePrisma([STD], [], linked)
     const r = await svc.previewUpdate(1, BODY('Standard 10 stages', [['Cut', 100]]))
-    expect(r.projects).toEqual([
+    expect(r.projects.map(p => ({ code: p.code, dropping: p.dropping }))).toEqual([
       { code: '0X999', dropping: [{ mark: 'B1', zone: 'Zone-A', from: 100, to: 70 }] },
       { code: '0X240', dropping: [] },
     ])
+  })
+
+  // Review I1: preset items have no ids, so a renamed stage carries its old
+  // name (`from`) and the project's stage is renamed, not swapped for a new one.
+  it('a stage renamed in the preset is renamed in each project (same id, progress kept)', async () => {
+    const linked = [{ id: 7, project_code: '0X999', fab_stage_preset_id: 1 }]
+    const projectStages = [
+      { id: 71, project_id: 7, name: 'Cut', weight: 60, seq: 1, active: true }, { id: 72, project_id: 7, name: 'Weld', weight: 40, seq: 2, active: true },
+    ]
+    const { svc, stages } = makePrisma([STD], projectStages, linked)
+    await svc.update(1, { name: 'Standard 10 stages', items: [{ name: 'Cut', weight: 60 }, { name: 'Welding', weight: 40, from: 'Weld' }] }, 5, 'BCD')
+    expect(stages.writeList.mock.calls[0][2]).toEqual([{ id: 71, name: 'Cut', weight: 60 }, { id: 72, name: 'Welding', weight: 40 }])
+  })
+
+  it('the confirm lists, per project, the stages that are added, hidden and renamed', async () => {
+    const linked = [{ id: 7, project_code: '0X999', fab_stage_preset_id: 1 }]
+    const projectStages = [
+      { id: 71, project_id: 7, name: 'Cut', weight: 60, seq: 1, active: true }, { id: 72, project_id: 7, name: 'Weld', weight: 40, seq: 2, active: true },
+      { id: 73, project_id: 7, name: 'Paint', weight: 0, seq: 3, active: true },
+    ]
+    const { svc } = makePrisma([STD], projectStages, linked)
+    const r = await svc.previewUpdate(1, { name: 'Standard 10 stages', items: [{ name: 'Cutting', weight: 50, from: 'Cut' }, { name: 'Galvanize', weight: 50 }] })
+    expect(r.projects[0]).toMatchObject({ code: '0X999', added: ['Galvanize'], hidden: ['Weld', 'Paint'], renamed: [{ from: 'Cut', to: 'Cutting' }] })
+  })
+
+  // Review I3: two saves at once must not leave both item lists behind, and a
+  // project linked meanwhile must not miss the re-apply.
+  it('locks the preset row first, then replaces its items, then reads the linked projects — all in the transaction', async () => {
+    const { svc, prisma } = makePrisma([STD], [], [{ id: 7, project_code: '0X999', fab_stage_preset_id: 1 }])
+    prisma.project.findMany.mockClear()
+    await svc.update(1, BODY('Standard 10 stages', [['Cut', 100]]), 5, 'BCD')
+    const lock = prisma.fab_stage_preset.update.mock.invocationCallOrder[0]
+    const del = prisma.fab_stage_preset_item.deleteMany.mock.invocationCallOrder[0]
+    const read = prisma.project.findMany.mock.invocationCallOrder.at(-1)
+    const tx = prisma.$transaction.mock.invocationCallOrder[0]
+    expect(tx < lock && lock < del && del < read).toBe(true)
   })
 
   it('renames and replaces the items; keeping its own name is not a conflict', async () => {

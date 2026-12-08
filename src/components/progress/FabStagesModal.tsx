@@ -6,7 +6,7 @@ import {
 } from '../../hooks/useProjectProgress'
 import type { FabPreset } from '../../api/projectProgress'
 import {
-  type Row, nextKey, stagesToRows, presetToRows, rowsToInput, rowsTotal, rowsProblem, splitEvenly,
+  type Row, nextKey, stagesToRows, presetToRows, rowsToInput, presetRowsToInput, rowsTotal, rowsProblem, splitEvenly,
 } from './fabStagesEditor'
 
 // One modal for a project's fabrication stages AND the shared presets
@@ -178,7 +178,7 @@ export function FabStagesModal({ projectCode, onClose }: Props) {
       onSuccess: () => { toast.success(`“${pendingApply.name}” is now ${projectCode}'s stage list`); select({ kind: 'project' }) },
     })
   }
-  const draftBody = () => ({ name: draft.name.trim(), items: rowsToInput(draft.rows).map(({ name, weight }) => ({ name, weight })) })
+  const draftBody = () => ({ name: draft.name.trim(), items: presetRowsToInput(draft.rows) })
   const writePreset = () => {
     const id = sel.kind === 'preset' ? sel.id : null
     savePreset.mutate({ id: id ?? undefined, body: draftBody() }, {
@@ -277,6 +277,9 @@ export function FabStagesModal({ projectCode, onClose }: Props) {
                     {pr.dropping.length
                       ? <span style={{ color: '#92400E' }}>— {pr.dropping.length} mark{pr.dropping.length === 1 ? '' : 's'} at 100% will drop</span>
                       : <span style={{ color: '#1E7B3C' }}>— no mark at 100% drops</span>}
+                    {(pr.renamed ?? []).length > 0 && <div style={{ marginTop: 3, color: '#444' }}>Renamed: {(pr.renamed ?? []).map(r => `${r.from} → ${r.to}`).join(', ')} (progress kept)</div>}
+                    {(pr.added ?? []).length > 0 && <div style={{ marginTop: 3, color: '#444' }}>Added: {(pr.added ?? []).join(', ')} (start at 0%)</div>}
+                    {(pr.hidden ?? []).length > 0 && <div style={{ marginTop: 3, color: '#92400E' }}>Hidden: {(pr.hidden ?? []).join(', ')} (values kept, no longer counted in fab %)</div>}
                     {pr.dropping.length > 0 && (
                       <div style={{ maxHeight: 90, overflowY: 'auto', marginTop: 4, fontFamily: mono, fontSize: 11.5, color: '#92400E' }}>
                         {pr.dropping.map(d => <div key={`${d.zone}-${d.mark}`}>• {d.zone} / {d.mark}: {d.from}% → {d.to}%</div>)}

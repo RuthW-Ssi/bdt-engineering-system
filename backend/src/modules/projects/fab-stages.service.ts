@@ -115,15 +115,18 @@ export class FabStagesService {
       if (before.active && before.name !== name) changes.push({ stage_id: before.id, action: 'rename', old_value: before.name, new_value: name })
       if (before.active && before.weight !== row.weight) changes.push({ stage_id: before.id, action: 'weight', old_value: String(before.weight), new_value: String(row.weight) })
       if (before.active && before.seq !== seq) changes.push({ stage_id: before.id, action: 'reorder', old_value: String(before.seq), new_value: String(seq) })
+      // A stage that did not change costs no round-trip (a preset save
+      // re-applies to every linked project inside one transaction).
+      if (before.active && before.name === name && before.weight === row.weight && before.seq === seq) continue
       await tx.project_fab_stage.update({
         where: { id: before.id },
         data: { name, weight: row.weight, seq, active: true, write_uid: userId, write_date: new Date() },
       })
     }
-    for (const s of existing) {
-      if (!s.active || kept.has(s.id)) continue
-      await tx.project_fab_stage.update({ where: { id: s.id }, data: { active: false, write_uid: userId, write_date: new Date() } })
-      changes.push({ stage_id: s.id, action: 'remove', old_value: s.name, new_value: null })
+    const removed = existing.filter(s => s.active && !kept.has(s.id))
+    if (removed.length) {
+      await tx.project_fab_stage.updateMany({ where: { id: { in: removed.map(s => s.id) } }, data: { active: false, write_uid: userId, write_date: new Date() } })
+      for (const s of removed) changes.push({ stage_id: s.id, action: 'remove', old_value: s.name, new_value: null })
     }
     if (applied) {
       await tx.project.update({ where: { id: projectId }, data: { fab_stage_preset_id: applied.id, fab_preset_applied_at: new Date() } })
@@ -211,10 +214,31 @@ function resolveIds(rows: StageInput[], existing: StageDef[]): StageInput[] {
 
 // A preset's items as a list for this project: a stage the project already has
 // (same name, case-insensitive) keeps its id — and so its progress.
-export function presetRows(items: { name: string; weight: number; seq: number }[], current: StageDef[]): StageInput[] {
+// `renames` (old name → new name, from a preset edit) lets a renamed stage
+// keep its id when the project still has it under the old name.
+export function presetRows(items: { name: string; weight: number; seq: number }[], current: StageDef[], renames: Map<string, string> = new Map()): StageInput[] {
   const active = new Map(current.filter(s => s.active).map(s => [norm(s.name), s.id]))
+  const fromOf = new Map([...renames].map(([from, to]) => [norm(to), norm(from)]))
+  const taken = new Set<number>()
   return [...items].sort((a, b) => a.seq - b.seq).map(i => {
-    const id = active.get(norm(i.name))
-    return id != null ? { id, name: i.name, weight: i.weight } : { name: i.name, weight: i.weight }
+    let id = active.get(norm(i.name))
+    if (id == null && fromOf.has(norm(i.name))) id = active.get(fromOf.get(norm(i.name))!)
+    if (id == null || taken.has(id)) return { name: i.name, weight: i.weight }
+    taken.add(id)
+    return { id, name: i.name, weight: i.weight }
   })
+}
+
+// What a proposed list does to a project's current stages, for the confirm.
+export function stageChanges(rows: StageInput[], current: StageDef[]) {
+  const active = current.filter(s => s.active)
+  const ids = new Set(rows.map(r => r.id).filter(id => id != null))
+  return {
+    added: rows.filter(r => r.id == null || !active.some(s => s.id === r.id)).map(r => r.name.trim()),
+    hidden: active.filter(s => !ids.has(s.id)).map(s => s.name),
+    renamed: rows.flatMap(r => {
+      const was = active.find(s => s.id === r.id)
+      return was && was.name !== r.name.trim() ? [{ from: was.name, to: r.name.trim() }] : []
+    }),
+  }
 }

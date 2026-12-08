@@ -1,13 +1,15 @@
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common'
+import { Prisma } from '@prisma/client'
 import { PrismaService } from '../../prisma/prisma.service'
-import { FabStagesService, canEditStages, presetRows, validateStageList, type StageInput } from './fab-stages.service'
+import { FabStagesService, canEditStages, presetRows, stageChanges, validateStageList, type StageInput } from './fab-stages.service'
 import { loadProjectStages } from './progress-store'
 
 // Named fabrication stage lists (2026-12-08, wiki project-fab-stages-plan) —
 // the only place stages are edited. A project uses one preset; saving a
 // preset re-applies it to every project that uses it (match by name, data
 // kept). Deleting a preset leaves projects with the stages they have.
-export interface PresetDto { name: string; items: StageInput[] }
+// `from` = the item's name before this edit, so a rename maps to a rename in each project.
+export interface PresetDto { name: string; items: (StageInput & { from?: string })[] }
 export interface PresetOut { id: number; name: string; items: { name: string; weight: number; seq: number }[]; used_by: number; projects: string[] }
 
 
@@ -35,12 +37,13 @@ export class FabPresetsService {
   // Before saving a preset: per project that uses it, the marks at 100% that would drop.
   async previewUpdate(id: number, dto: PresetDto) {
     await this.findOrThrow(id)
-    const { items } = await this.validate(dto, id)
-    const linked = await this.linkedProjects(id)
-    const projects: { code: string; dropping: { mark: string; zone: string; from: number; to: number }[] }[] = []
+    const { items, renames } = await this.validate(dto, id)
+    const linked = await this.linkedProjects(this.prisma, id)
+    const projects: ({ code: string; dropping: Awaited<ReturnType<FabStagesService['dropsFor']>> } & ReturnType<typeof stageChanges>)[] = []
     for (const p of linked) {
-      const rows = presetRows(items, await loadProjectStages(this.prisma, p.id))
-      projects.push({ code: p.project_code, dropping: await this.stages.dropsFor(this.prisma, p.id, rows) })
+      const current = await loadProjectStages(this.prisma, p.id)
+      const rows = presetRows(items, current, renames)
+      projects.push({ code: p.project_code, ...stageChanges(rows, current), dropping: await this.stages.dropsFor(this.prisma, p.id, rows) })
     }
     return { projects }
   }
@@ -60,20 +63,20 @@ export class FabPresetsService {
   async update(id: number, dto: PresetDto, userId: number, role: string | null): Promise<PresetOut> {
     if (!canEditStages(role)) throw new ForbiddenException('Only admin / BCD can change presets')
     const before = await this.findOrThrow(id)
-    const { name, items } = await this.validate(dto, id)
-    const linked = await this.linkedProjects(id)
+    const { name, items, renames } = await this.validate(dto, id)
     return this.prisma.$transaction(async tx => {
+      // Update the preset row FIRST: it row-locks the preset, so a second save
+      // waits here and then replaces this save's items instead of adding to them.
+      await tx.fab_stage_preset.update({ where: { id }, data: { name, write_uid: userId, write_date: new Date() } })
       await tx.fab_stage_preset_item.deleteMany({ where: { preset_id: id } })
-      const updated = await tx.fab_stage_preset.update({
-        where: { id },
-        data: { name, write_uid: userId, write_date: new Date(), items: { create: items } },
-        select: { id: true, name: true, items: { orderBy: { seq: 'asc' }, select: { name: true, weight: true, seq: true } } },
-      })
+      await tx.fab_stage_preset_item.createMany({ data: items.map(i => ({ ...i, preset_id: id })) })
+      // Read inside the lock: a project linked meanwhile is re-applied too.
+      const linked = await this.linkedProjects(tx, id)
       for (const p of linked) {
-        const rows = presetRows(items, await loadProjectStages(tx, p.id))
+        const rows = presetRows(items, await loadProjectStages(tx, p.id), renames)
         await this.stages.writeList(tx, p.id, rows, userId, { id, name, before: before.name, action: 'preset_update' })
       }
-      return { ...updated, used_by: linked.length, projects: linked.map(p => p.project_code) }
+      return { id, name, items, used_by: linked.length, projects: linked.map(p => p.project_code) }
     })
   }
 
@@ -84,8 +87,8 @@ export class FabPresetsService {
     return { deleted: true }
   }
 
-  private linkedProjects(presetId: number) {
-    return this.prisma.project.findMany({ where: { fab_stage_preset_id: presetId }, orderBy: { project_code: 'asc' }, select: { id: true, project_code: true } })
+  private linkedProjects(db: Prisma.TransactionClient | PrismaService, presetId: number) {
+    return db.project.findMany({ where: { fab_stage_preset_id: presetId }, orderBy: { project_code: 'asc' }, select: { id: true, project_code: true } })
   }
 
   private async findOrThrow(id: number) {
@@ -104,6 +107,13 @@ export class FabPresetsService {
     if (others.some(p => p.id !== selfId && p.name.trim().toLowerCase() === name.toLowerCase())) {
       throw new ConflictException('A preset with this name already exists')
     }
-    return { name, items: rows.map((r, i) => ({ name: r.name.trim(), weight: r.weight, seq: i + 1 })) }
+    // Renames in this edit: old name → new name (the item's `from`).
+    const renames = new Map<string, string>()
+    for (const it of dto.items ?? []) {
+      const from = typeof it?.from === 'string' ? it.from.trim() : ''
+      const to = typeof it?.name === 'string' ? it.name.trim() : ''
+      if (from && to && from.toLowerCase() !== to.toLowerCase()) renames.set(from, to)
+    }
+    return { name, items: rows.map((r, i) => ({ name: r.name.trim(), weight: r.weight, seq: i + 1 })), renames }
   }
 }

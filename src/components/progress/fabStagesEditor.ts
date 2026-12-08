@@ -3,7 +3,8 @@ import type { FabStageDef, FabStageInput, FabPreset } from '../../api/projectPro
 // Plain helpers behind the Fab stages modal (react-refresh wants component
 // files to export components only).
 
-export interface Row { key: string; id?: number; name: string; weight: string }
+// `orig` = the name a preset row was loaded with, to tell a rename from a new stage.
+export interface Row { key: string; id?: number; name: string; weight: string; orig?: string }
 
 let keySeq = 0
 export const nextKey = () => `r${++keySeq}`
@@ -12,10 +13,18 @@ export const stagesToRows = (stages: FabStageDef[]): Row[] =>
   stages.filter(s => s.active).sort((a, b) => a.seq - b.seq).map(s => ({ key: nextKey(), id: s.id, name: s.name, weight: String(s.weight) }))
 
 export const presetToRows = (preset: FabPreset): Row[] =>
-  [...preset.items].sort((a, b) => a.seq - b.seq).map(i => ({ key: nextKey(), name: i.name, weight: String(i.weight) }))
+  [...preset.items].sort((a, b) => a.seq - b.seq).map(i => ({ key: nextKey(), name: i.name, weight: String(i.weight), orig: i.name }))
 
 export const rowsToInput = (rows: Row[]): FabStageInput[] =>
   rows.map(r => ({ ...(r.id != null ? { id: r.id } : {}), name: r.name.trim(), weight: Number(r.weight) || 0 }))
+
+// A preset's rows as saved: a renamed row carries its old name in `from`.
+export const presetRowsToInput = (rows: Row[]) =>
+  rows.map(r => {
+    const name = r.name.trim()
+    const renamed = r.orig != null && r.orig.trim().toLowerCase() !== name.toLowerCase()
+    return { name, weight: Number(r.weight) || 0, ...(renamed ? { from: r.orig!.trim() } : {}) }
+  })
 
 export const rowsTotal = (rows: Row[]) => rows.reduce((sum, r) => sum + (Number(r.weight) || 0), 0)
 

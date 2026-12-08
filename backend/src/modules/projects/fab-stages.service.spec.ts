@@ -19,6 +19,7 @@ function makePrisma(stages: any[], assemblies: any[] = [], presets: any[] = [], 
       findMany: jest.fn(async () => db.stages.map(s => ({ ...s })).sort((a, b) => a.seq - b.seq || a.id - b.id)),
       update: jest.fn(async ({ where, data }: any) => Object.assign(db.stages.find(s => s.id === where.id), data)),
       create: jest.fn(async ({ data }: any) => { const row = { id: db.nextId++, legacy_key: null, active: true, ...data }; db.stages.push(row); return row }),
+      updateMany: jest.fn(async ({ where, data }: any) => { for (const st of db.stages) if (where.id.in.includes(st.id)) Object.assign(st, data) }),
     },
     project_fab_stage_change: {
       createMany: jest.fn(async ({ data }: any) => { db.changes.push(...data) }),
@@ -167,5 +168,17 @@ describe('FabStagesService.history', () => {
     const h = await svc.history('0X999')
     expect(h[0]).toMatchObject({ action: 'apply_preset', stage: null, old: null, new: 'Galvanized', by: 'Tao' }) // leads its save
     expect(h).toEqual(expect.arrayContaining([expect.objectContaining({ action: 'remove', stage: 'Paint', old: 'Paint', new: null, by: 'Tao' })]))
+  })
+})
+
+// Review I2 (2026-12-08): a preset save re-applies to every linked project
+// inside one transaction — no round-trip for a stage that did not change.
+describe('FabStagesService.writeList — no needless writes', () => {
+  it('writes only the stages that changed; removed stages go in one updateMany', async () => {
+    const { svc, prisma, db } = makePrisma([S(1, 'Cut', 50, 1), S(2, 'Weld', 30, 2), S(3, 'Paint', 20, 3)])
+    await svc.writeList(prisma, 1, [{ id: 1, name: 'Cut', weight: 50 }, { id: 2, name: 'Weld', weight: 50 }], 7)
+    expect(prisma.project_fab_stage.update).toHaveBeenCalledTimes(1) // only Weld's weight
+    expect(prisma.project_fab_stage.updateMany).toHaveBeenCalledTimes(1)
+    expect(db.stages.find((st: any) => st.id === 3).active).toBe(false)
   })
 })

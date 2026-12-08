@@ -132,4 +132,19 @@ describe('FabStagesModal — the preset this project already uses', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Save and update 2 projects' }))
     expect(savePreset.mutate.mock.calls[0][0]).toEqual({ id: 9, body: { name: 'Warehouse — galvanized', items: [{ name: 'cut', weight: 20 }, { name: 'Galvanize', weight: 80 }] } })
   })
+
+  it('a renamed stage is sent with its old name, and the confirm says what each project gains, hides and renames', () => {
+    presets = { presets: [{ ...GALV, projects: ['0X999'] }], can_edit: true }
+    fabStages = { stages: STAGES, can_edit: true, preset: { id: 9, name: 'Warehouse — galvanized', changed_since_applied: false } }
+    previewUpdate.data = { projects: [{ code: '0X999', dropping: [], added: ['Paint'], hidden: ['Galvanize'], renamed: [{ from: 'cut', to: 'Cutting' }] }] }
+    render(<FabStagesModal projectCode="0X999" onClose={() => {}} />)
+    fireEvent.click(screen.getByRole('button', { name: /^Warehouse — galvanized/ }))
+    fireEvent.change(screen.getAllByLabelText('Stage name')[0], { target: { value: 'Cutting' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Save preset' }))
+    expect(screen.getByText(/Renamed: cut → Cutting/)).toBeTruthy()
+    expect(screen.getByText(/Hidden: Galvanize/)).toBeTruthy()
+    expect(screen.getByText(/Added: Paint/)).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: 'Save and update 1 project' }))
+    expect(savePreset.mutate.mock.calls[0][0].body.items).toEqual([{ name: 'Cutting', weight: 30, from: 'cut' }, { name: 'Galvanize', weight: 70 }])
+  })
 })

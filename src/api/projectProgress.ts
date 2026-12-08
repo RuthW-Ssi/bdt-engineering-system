@@ -50,9 +50,12 @@ export async function getFabStageHistory(projectCode: string): Promise<FabStageC
 
 // `projects` = codes of the projects using this preset; saving the preset updates them all.
 export interface FabPreset { id: number; name: string; items: { name: string; weight: number; seq: number }[]; used_by: number; projects: string[] }
-export interface FabPresetUpdatePreview { projects: { code: string; dropping: { mark: string; zone: string; from: number; to: number }[] }[] }
+export interface FabPresetUpdatePreview {
+  projects: { code: string; dropping: { mark: string; zone: string; from: number; to: number }[]; added: string[]; hidden: string[]; renamed: { from: string; to: string }[] }[]
+}
 export interface FabPresetsResponse { presets: FabPreset[]; can_edit: boolean }
-export interface FabPresetInput { name: string; items: { name: string; weight: number }[] }
+// `from` = the stage's name before this edit (a rename keeps each project's progress).
+export interface FabPresetInput { name: string; items: { name: string; weight: number; from?: string }[] }
 
 export async function getFabPresets(): Promise<FabPresetsResponse> {
   return (await apiClient.get('/fab-stage-presets')).data
