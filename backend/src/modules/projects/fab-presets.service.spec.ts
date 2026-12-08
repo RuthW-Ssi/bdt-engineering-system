@@ -5,7 +5,7 @@ import { FabPresetsService } from './fab-presets.service'
 
 const item = (name: string, weight: number, seq: number) => ({ name, weight, seq })
 
-function makePrisma(presets: any[] = [], projectStages: any[] = []) {
+function makePrisma(presets: any[] = [], projectStages: any[] = [], linked: any[] = []) {
   const db = { presets: presets.map(p => ({ ...p, items: p.items.map((i: any) => ({ ...i })) })), nextId: 50 }
   const prisma: any = {
     fab_stage_preset: {
@@ -25,10 +25,21 @@ function makePrisma(presets: any[] = [], projectStages: any[] = []) {
       delete: jest.fn(async ({ where }: any) => { db.presets = db.presets.filter(p => p.id !== where.id) }),
     },
     fab_stage_preset_item: { deleteMany: jest.fn(async () => undefined) },
-    project_fab_stage: { findMany: jest.fn(async ({ where }: any) => projectStages.filter(st => where?.active === undefined || st.active === where.active)) },
+    project_fab_stage: { findMany: jest.fn(async ({ where }: any) => projectStages.filter(st => (where?.active === undefined || st.active === where.active) && (where?.project_id === undefined || st.project_id === where.project_id))) },
+    project: {
+      findMany: jest.fn(async ({ where }: any) => {
+        const f = where?.fab_stage_preset_id
+        return linked.filter(p => f === undefined || (typeof f === 'object' && f !== null ? p.fab_stage_preset_id != null : p.fab_stage_preset_id === f))
+      }),
+    },
   }
   prisma.$transaction = jest.fn((fn: any) => fn(prisma))
-  return { prisma, db, svc: new FabPresetsService(prisma) }
+  // The project-side writer is FabStagesService's; only how it is called matters here.
+  const stages: any = {
+    writeList: jest.fn(async () => []),
+    dropsFor: jest.fn(async (_db: any, projectId: number) => (projectId === 7 ? [{ mark: 'B1', zone: 'Zone-A', from: 100, to: 70 }] : [])),
+  }
+  return { prisma, db, stages, svc: new FabPresetsService(prisma, stages) }
 }
 
 const STD = { id: 1, name: 'Standard 10 stages', items: [item('Cut', 60, 1), item('Weld', 40, 2)] }
@@ -36,15 +47,10 @@ const BODY = (name: string, items: [string, number][]) => ({ name, items: items.
 
 describe('FabPresetsService.list', () => {
   it('lists presets with their items in order and how many projects use the same list', async () => {
-    const { svc } = makePrisma([STD], [
-      // project 7 uses exactly Cut 60 / Weld 40 (case-insensitive name); project 8 differs in weight; removed stages ignored
-      { project_id: 7, name: 'cut', weight: 60, seq: 1, active: true }, { project_id: 7, name: 'Weld', weight: 40, seq: 2, active: true },
-      { project_id: 7, name: 'Old', weight: 0, seq: 3, active: false },
-      { project_id: 8, name: 'Cut', weight: 50, seq: 1, active: true }, { project_id: 8, name: 'Weld', weight: 50, seq: 2, active: true },
-    ])
+    const { svc } = makePrisma([STD], [], [{ id: 7, project_code: '0X999', fab_stage_preset_id: 1 }, { id: 8, project_code: '0X240', fab_stage_preset_id: 1 }])
     const r = await svc.list('BDP')
     expect(r.can_edit).toBe(false)
-    expect(r.presets).toEqual([{ id: 1, name: 'Standard 10 stages', items: [item('Cut', 60, 1), item('Weld', 40, 2)], used_by: 1 }])
+    expect(r.presets).toEqual([{ id: 1, name: 'Standard 10 stages', items: [item('Cut', 60, 1), item('Weld', 40, 2)], used_by: 2, projects: ['0X999', '0X240'] }])
   })
 })
 
@@ -76,6 +82,33 @@ describe('FabPresetsService create / update / delete', () => {
     await expect(svc.create(BODY('P', [['Cut', 90]]), 7, 'admin')).rejects.toThrow('Weights must add up to 100 (now 90)')
     await expect(svc.create(BODY('P', [['Cut', 50], ['cut', 50]]), 7, 'admin')).rejects.toThrow(/Duplicate stage name/)
     await expect(svc.create(BODY('P', []), 7, 'admin')).rejects.toThrow(BadRequestException)
+  })
+
+  it('saving a preset re-applies it to every project that uses it, in the same transaction, matched by name', async () => {
+    const linked = [{ id: 7, project_code: '0X999', fab_stage_preset_id: 1 }, { id: 8, project_code: '0X240', fab_stage_preset_id: 1 }]
+    const projectStages = [
+      { id: 71, project_id: 7, name: 'Cut', weight: 60, seq: 1, active: true }, { id: 72, project_id: 7, name: 'Weld', weight: 40, seq: 2, active: true },
+      { id: 81, project_id: 8, name: 'cut', weight: 60, seq: 1, active: true },
+    ]
+    const { svc, stages, prisma } = makePrisma([STD], projectStages, linked)
+    await svc.update(1, BODY('Standard 10 stages', [['Cut', 30], ['Galvanize', 70]]), 5, 'BCD')
+    expect(prisma.$transaction).toHaveBeenCalledTimes(1)
+    expect(stages.writeList).toHaveBeenCalledTimes(2)
+    const [, pid7, rows7, uid, applied] = stages.writeList.mock.calls[0]
+    expect([pid7, uid]).toEqual([7, 5])
+    expect(rows7).toEqual([{ id: 71, name: 'Cut', weight: 30 }, { name: 'Galvanize', weight: 70 }]) // Cut keeps its id; Weld drops out
+    expect(applied).toMatchObject({ id: 1, name: 'Standard 10 stages', action: 'preset_update' })
+    expect(stages.writeList.mock.calls[1][2]).toEqual([{ id: 81, name: 'Cut', weight: 30 }, { name: 'Galvanize', weight: 70 }])
+  })
+
+  it('previewing a preset change lists, per project using it, the marks at 100% that would drop', async () => {
+    const linked = [{ id: 7, project_code: '0X999', fab_stage_preset_id: 1 }, { id: 8, project_code: '0X240', fab_stage_preset_id: 1 }]
+    const { svc } = makePrisma([STD], [], linked)
+    const r = await svc.previewUpdate(1, BODY('Standard 10 stages', [['Cut', 100]]))
+    expect(r.projects).toEqual([
+      { code: '0X999', dropping: [{ mark: 'B1', zone: 'Zone-A', from: 100, to: 70 }] },
+      { code: '0X240', dropping: [] },
+    ])
   })
 
   it('renames and replaces the items; keeping its own name is not a conflict', async () => {

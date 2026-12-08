@@ -1,40 +1,48 @@
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common'
 import { PrismaService } from '../../prisma/prisma.service'
-import { canEditStages, validateStageList, type StageInput } from './fab-stages.service'
+import { FabStagesService, canEditStages, presetRows, validateStageList, type StageInput } from './fab-stages.service'
+import { loadProjectStages } from './progress-store'
 
-// Named fabrication stage lists any project can start from (2026-12-08, wiki
-// project-fab-stages-plan). Using one COPIES its stages into the project, so
-// editing or deleting a preset never changes a project.
+// Named fabrication stage lists (2026-12-08, wiki project-fab-stages-plan) —
+// the only place stages are edited. A project uses one preset; saving a
+// preset re-applies it to every project that uses it (match by name, data
+// kept). Deleting a preset leaves projects with the stages they have.
 export interface PresetDto { name: string; items: StageInput[] }
-export interface PresetOut { id: number; name: string; items: { name: string; weight: number; seq: number }[]; used_by: number }
+export interface PresetOut { id: number; name: string; items: { name: string; weight: number; seq: number }[]; used_by: number; projects: string[] }
 
-const signature = (list: { name: string; weight: number }[]) => list.map(s => `${s.name.trim().toLowerCase()}:${s.weight}`).join('|')
 
 @Injectable()
 export class FabPresetsService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(private readonly prisma: PrismaService, private readonly stages: FabStagesService) {}
 
   async list(role: string | null): Promise<{ presets: PresetOut[]; can_edit: boolean }> {
-    const [presets, stages] = await Promise.all([
+    const [presets, linked] = await Promise.all([
       this.prisma.fab_stage_preset.findMany({
         orderBy: { name: 'asc' },
         select: { id: true, name: true, items: { orderBy: { seq: 'asc' }, select: { name: true, weight: true, seq: true } } },
       }),
-      this.prisma.project_fab_stage.findMany({
-        where: { active: true },
-        orderBy: [{ project_id: 'asc' }, { seq: 'asc' }],
-        select: { project_id: true, name: true, weight: true, seq: true },
-      }),
+      this.prisma.project.findMany({ where: { fab_stage_preset_id: { not: null } }, orderBy: { project_code: 'asc' }, select: { project_code: true, fab_stage_preset_id: true } }),
     ])
-    // "Used by" = projects whose current list is the same names + weights in
-    // the same order — informational only (projects hold their own copy).
-    const byProject = new Map<number, { name: string; weight: number; seq: number }[]>()
-    for (const s of stages) byProject.set(s.project_id, [...(byProject.get(s.project_id) ?? []), s])
-    const projectSigs = [...byProject.values()].map(list => signature([...list].sort((a, b) => a.seq - b.seq)))
     return {
-      presets: presets.map(p => ({ ...p, used_by: projectSigs.filter(sig => sig === signature(p.items)).length })),
+      presets: presets.map(p => {
+        const projects = linked.filter(l => l.fab_stage_preset_id === p.id).map(l => l.project_code)
+        return { ...p, used_by: projects.length, projects }
+      }),
       can_edit: canEditStages(role),
     }
+  }
+
+  // Before saving a preset: per project that uses it, the marks at 100% that would drop.
+  async previewUpdate(id: number, dto: PresetDto) {
+    await this.findOrThrow(id)
+    const { items } = await this.validate(dto, id)
+    const linked = await this.linkedProjects(id)
+    const projects: { code: string; dropping: { mark: string; zone: string; from: number; to: number }[] }[] = []
+    for (const p of linked) {
+      const rows = presetRows(items, await loadProjectStages(this.prisma, p.id))
+      projects.push({ code: p.project_code, dropping: await this.stages.dropsFor(this.prisma, p.id, rows) })
+    }
+    return { projects }
   }
 
   async create(dto: PresetDto, userId: number, role: string | null): Promise<PresetOut> {
@@ -44,13 +52,16 @@ export class FabPresetsService {
       data: { name, create_uid: userId, write_uid: userId, items: { create: items } },
       select: { id: true, name: true, items: { orderBy: { seq: 'asc' }, select: { name: true, weight: true, seq: true } } },
     })
-    return { ...created, used_by: 0 }
+    return { ...created, used_by: 0, projects: [] }
   }
 
+  // Saves the preset and re-applies it to every project using it, in one
+  // transaction — a failure anywhere changes nothing.
   async update(id: number, dto: PresetDto, userId: number, role: string | null): Promise<PresetOut> {
     if (!canEditStages(role)) throw new ForbiddenException('Only admin / BCD can change presets')
-    await this.findOrThrow(id)
+    const before = await this.findOrThrow(id)
     const { name, items } = await this.validate(dto, id)
+    const linked = await this.linkedProjects(id)
     return this.prisma.$transaction(async tx => {
       await tx.fab_stage_preset_item.deleteMany({ where: { preset_id: id } })
       const updated = await tx.fab_stage_preset.update({
@@ -58,7 +69,11 @@ export class FabPresetsService {
         data: { name, write_uid: userId, write_date: new Date(), items: { create: items } },
         select: { id: true, name: true, items: { orderBy: { seq: 'asc' }, select: { name: true, weight: true, seq: true } } },
       })
-      return { ...updated, used_by: 0 }
+      for (const p of linked) {
+        const rows = presetRows(items, await loadProjectStages(tx, p.id))
+        await this.stages.writeList(tx, p.id, rows, userId, { id, name, before: before.name, action: 'preset_update' })
+      }
+      return { ...updated, used_by: linked.length, projects: linked.map(p => p.project_code) }
     })
   }
 
@@ -67,6 +82,10 @@ export class FabPresetsService {
     await this.findOrThrow(id)
     await this.prisma.fab_stage_preset.delete({ where: { id } }) // items cascade; projects keep their own copy
     return { deleted: true }
+  }
+
+  private linkedProjects(presetId: number) {
+    return this.prisma.project.findMany({ where: { fab_stage_preset_id: presetId }, orderBy: { project_code: 'asc' }, select: { id: true, project_code: true } })
   }
 
   private async findOrThrow(id: number) {

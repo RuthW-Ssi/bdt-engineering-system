@@ -31,9 +31,16 @@ export class FabPresetsController {
     return this.presets.create(dto, user.sub, await this.progress.departmentOf(user.sub))
   }
 
+  @Post(':id/preview')
+  @RequiresPermission('project-tracking', 'view')
+  @ApiOperation({ summary: 'Before saving a preset: per project using it, the marks at 100% that would drop — no writes' })
+  previewUpdate(@Param('id', ParseIntPipe) id: number, @Body() dto: PresetDto) {
+    return this.presets.previewUpdate(id, dto)
+  }
+
   @Put(':id')
   @RequiresPermission('project-tracking', 'update')
-  @ApiOperation({ summary: 'Rename a preset and/or replace its stages — projects that used it are not changed' })
+  @ApiOperation({ summary: 'Rename a preset and/or replace its stages — every project using it is updated in the same transaction' })
   async update(@Param('id', ParseIntPipe) id: number, @Body() dto: PresetDto, @CurrentUser() user: JwtPayload) {
     return this.presets.update(id, dto, user.sub, await this.progress.departmentOf(user.sub))
   }
