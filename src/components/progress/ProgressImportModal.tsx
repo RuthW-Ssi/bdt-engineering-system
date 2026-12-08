@@ -1,7 +1,8 @@
 import { useState } from 'react'
 import { X, ChevronDown, ChevronUp } from 'lucide-react'
 import { FileDropzone } from '../bom/FileDropzone'
-import { ProgressDiffTable, FIELD_LABEL } from './ProgressDiffTable'
+import { ProgressDiffTable } from './ProgressDiffTable'
+import { fieldLabel } from '../../lib/fabStageLabels'
 import { usePreviewProgressImport, useConfirmProgressImport } from '../../hooks/useProjectProgress'
 import type { ProgressImportSkip, ProgressImportResult, ProgressImportComputedEdit } from '../../api/projectProgress'
 
@@ -28,7 +29,7 @@ function blockingSections(res: ProgressImportResult): { title: string; lines: st
   }
   return [
     { title: 'Sheets that match no zone (renamed, or the zone was removed) — rename back to the exported name', lines: r.unknownSheets },
-    { title: 'Values out of range', lines: r.outOfRangeCells.map(c => `${c.zone} / ${c.mark} · ${FIELD_LABEL[c.field] ?? c.field} = ${show(c.rawValue)} (${c.reason})`) },
+    { title: 'Values out of range', lines: r.outOfRangeCells.map(c => `${c.zone} / ${c.mark} · ${fieldLabel(c.field)} = ${show(c.rawValue)} (${c.reason})`) },
     { title: 'Marks not found in this zone', lines: r.unmatchedMarks.map(m => `${m.zone} / ${m.mark}`) },
     { title: 'Marks on more than one row', lines: r.duplicateMarks.map(d => `${d.zone} / ${d.mark} · rows ${d.rows.join(', ')}`) },
     { title: 'Read-only cells that differ from the system (row shifted or copied from another row?)', lines: r.mismatchedCells.map(c => `${c.zone} / ${c.mark} · ${c.column}: file ${show(c.fileValue)}, system ${show(c.systemValue)}`) },
@@ -189,7 +190,7 @@ export function ProgressImportModal({ projectCode, onClose }: Props) {
                 <CollapsibleMarkList
                   label="Cells skipped (invalid value)"
                   items={result.skippedCells}
-                  render={(item: ProgressImportSkip) => <div key={`${item.zone}-${item.mark}-${item.field}`}>{item.zone} / {item.mark} · {FIELD_LABEL[item.field] ?? item.field}: {item.reason}</div>}
+                  render={(item: ProgressImportSkip) => <div key={`${item.zone}-${item.mark}-${item.field}`}>{item.zone} / {item.mark} · {fieldLabel(item.field)}: {item.reason}</div>}
                 />
               </>
             )}

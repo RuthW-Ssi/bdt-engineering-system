@@ -2,19 +2,17 @@ import { useEffect, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { toast } from 'sonner'
 import { Trash2 } from 'lucide-react'
-import { useUpdateAssemblyProgress, useDeletePlaceholderAssembly } from '../../hooks/useProjectProgress'
+import { useUpdateAssemblyProgress, useDeletePlaceholderAssembly, useFabStages } from '../../hooks/useProjectProgress'
 import { usePermission } from '../../hooks/usePermission'
 import { useConfirm } from '../ui/ConfirmDialog'
-import { FAB_STAGES, PAYMENT_STATUSES } from '../../api/projectProgress'
-import type { ProgressZoneRow, UpdateAssemblyProgressPayload, FabStage, PaymentStatus } from '../../api/projectProgress'
+import { PAYMENT_STATUSES } from '../../api/projectProgress'
+import type { ProgressZoneRow, UpdateAssemblyProgressPayload, PaymentStatus } from '../../api/projectProgress'
+import { fieldLabel, stageKeysOf } from '../../lib/fabStageLabels'
+import { rowToDraft, diffDraft, NO_STAGES_MESSAGE } from '../progress/progressEditShared'
 import { MobileDateWheelPicker } from './MobileDateWheelPicker'
 import { useAuth } from '../../context/AuthContext'
 import { editableGroups, lockedNotes, type ProgressGroupKey } from '../../lib/progressDepartments'
 
-const STAGE_LABEL: Record<FabStage, string> = {
-  cut: 'Cut', buildup: 'Build-Up', weld1: 'Weld', fitup_drill: 'Fitup/Drill', weld2: 'Weld (2)',
-  qc_inspection: 'QC Inspection', primer: 'Primer', fireproof: 'Fireproof', top_coat: 'TOP', qc_final: 'QC Final',
-}
 
 // Same clamp semantics as the desktop table (ProgressAssemblyTable.tsx) —
 // kept as a small local copy rather than exporting from that file, since
@@ -23,34 +21,8 @@ const clampPct = (v: number) => Math.min(100, Math.max(0, Math.round(v)))
 const clampPcs = (v: number, qty: number | null) => Math.min(Math.max(1, Math.round(qty ?? 1)), Math.max(0, Math.round(v)))
 const toInputDate = (v: string | null) => (v ? v.slice(0, 10) : '')
 
-function rowToDraft(r: ProgressZoneRow): UpdateAssemblyProgressPayload {
-  return {
-    ...Object.fromEntries(FAB_STAGES.map(s => [s, r[s]])),
-    fab_plan_finish_date: r.fab_plan_finish_date,
-    fab_actual_finish_date: r.fab_actual_finish_date,
-    plan_load_date: r.plan_load_date,
-    actual_load_date: r.actual_load_date,
-    loaded_pcs: r.loaded_pcs,
-    erected_pcs: r.erected_pcs,
-    payment_status: r.payment_status,
-    erection_plan_finish_date: r.erection_plan_finish_date,
-    erection_actual_finish_date: r.erection_actual_finish_date,
-  }
-}
-
-const EDIT_FIELDS = [
-  ...FAB_STAGES, 'fab_plan_finish_date', 'fab_actual_finish_date',
-  'plan_load_date', 'actual_load_date', 'loaded_pcs', 'erected_pcs',
-  'payment_status', 'erection_plan_finish_date', 'erection_actual_finish_date',
-] as const
-
-function diffDraft(draft: UpdateAssemblyProgressPayload, original: ProgressZoneRow): UpdateAssemblyProgressPayload {
-  const payload: UpdateAssemblyProgressPayload = {}
-  for (const f of EDIT_FIELDS) if (draft[f as keyof typeof draft] !== original[f as keyof ProgressZoneRow]) {
-    (payload as Record<string, unknown>)[f] = draft[f as keyof typeof draft]
-  }
-  return payload
-}
+// rowToDraft / diffDraft are the desktop form's (progressEditShared) — fab
+// stages are the row's own `stage:<id>` keys (per-project stages, 2026-12-08).
 
 const section = 'text-[11px] font-bold uppercase tracking-wide text-ssi-600 mt-5 mb-2 first:mt-0'
 const label = 'block text-xs font-medium text-chrome-600 mb-1'
@@ -80,6 +52,7 @@ function Section({ title, notes }: { title: string; notes: string[] }) {
 
 export function MobileProgressFormFields({ code, row, onSaved, variant }: Props) {
   const canUpdate = usePermission('project-tracking', 'update')
+  useFabStages(code) // stage names for the labels below
   // Each section is editable by one department only (2026-09-29) — the
   // backend enforces it; locked sections stay visible with a note.
   const { user } = useAuth()
@@ -138,10 +111,13 @@ export function MobileProgressFormFields({ code, row, onSaved, variant }: Props)
         )}
 
         <Section title="Fabrication" notes={notes('fabrication', 'fab_dates')} />
+        {!stageKeysOf(row).length && (
+          <div className="mb-3 bg-chrome-50 border border-dashed border-chrome-200 text-chrome-600 text-sm rounded-lg p-3">{NO_STAGES_MESSAGE}</div>
+        )}
         <div className="grid grid-cols-2 gap-3">
-          {FAB_STAGES.map(stage => (
+          {stageKeysOf(row).map(stage => (
             <div key={stage} className="min-w-0">
-              <label className={label}>{STAGE_LABEL[stage]}</label>
+              <label className={label}>{fieldLabel(stage)}</label>
               <div className="relative">
                 <input
                   type="number" min={0} max={100} inputMode="numeric"

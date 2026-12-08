@@ -2,7 +2,7 @@ import { dataSetOf, paintSetEqual, restoreProgress, revCarryOf, snapshotProgress
 
 describe('rename-carry', () => {
   it('snapshot → restore round-trips dates and numbers exactly', () => {
-    const row = { cut: 50, buildup: 0, weld1: 0, fitup_drill: 0, weld2: 0, qc_inspection: 0, primer: 0, fireproof: 0, top_coat: 0, qc_final: 0,
+    const row = { 'stage:1': 50, 'stage:2': 0,
       fab_plan_finish_date: new Date('2026-10-30T00:00:00.000Z'), fab_actual_finish_date: null, plan_load_date: null, actual_load_date: null,
       loaded_pcs: 2, erected_pcs: 0, erection_plan_finish_date: null, erection_actual_finish_date: null, payment_status: 'Not Disbursed', write_uid: 9 }
     const snap = snapshotProgress(row)
@@ -10,14 +10,14 @@ describe('rename-carry', () => {
     expect(snap).not.toHaveProperty('write_uid')
     const back = restoreProgress(JSON.parse(JSON.stringify(snap)))
     expect(back.fab_plan_finish_date).toEqual(new Date('2026-10-30T00:00:00.000Z'))
-    expect([back.cut, back.loaded_pcs, back.payment_status]).toEqual([50, 2, 'Not Disbursed'])
+    expect([back['stage:1'], back['stage:2'], back.loaded_pcs, back.payment_status]).toEqual([50, 0, 2, 'Not Disbursed'])
   })
 
   it('dataSetOf lists only what differs from "not started", null when nothing', () => {
     expect(dataSetOf(null, [])).toBeNull()
-    expect(dataSetOf({ cut: 0, payment_status: 'Not Disbursed', loaded_pcs: 0 }, [])).toBeNull()
-    expect(dataSetOf({ cut: 50, payment_status: 'Not Disbursed' }, [{ paint_type: 'primer', layers: 2, material: { name: 'Zinc' } }])).toEqual({
-      progress: [{ field: 'cut', value: 50 }],
+    expect(dataSetOf({ 'stage:1': 0, payment_status: 'Not Disbursed', loaded_pcs: 0 }, [])).toBeNull()
+    expect(dataSetOf({ 'stage:1': 50, payment_status: 'Not Disbursed' }, [{ paint_type: 'primer', layers: 2, material: { name: 'Zinc' } }])).toEqual({
+      progress: [{ field: 'stage:1', value: 50 }],
       paint: [{ paint_type: 'primer', material: 'Zinc', layers: 2 }],
     })
   })

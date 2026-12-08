@@ -1,8 +1,8 @@
 import * as XLSX from 'xlsx'
 import { ForbiddenException } from '@nestjs/common'
-import { ProgressImportService } from './progress-import.service'
+import { ProgressImportService, STAGES_CHANGED_MESSAGE } from './progress-import.service'
 import { ProgressChangeLogService } from './progress-change-log.service'
-import { PROGRESS_EXPORT_COLUMNS, META_SHEET_NAME, computeColumnGroups, computeProgressMetrics } from './progress-excel'
+import { PROGRESS_EXPORT_COLUMNS, META_SHEET_NAME, computeColumnGroups, computeProgressMetrics, buildProgressColumns } from './progress-excel'
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
@@ -88,6 +88,9 @@ function baseRow(mark: string, overrides: Record<number, unknown> = {}): unknown
   return row
 }
 
+const LEGACY_KEYS = ['cut', 'buildup', 'weld1', 'fitup_drill', 'weld2', 'qc_inspection', 'primer', 'fireproof', 'top_coat', 'qc_final']
+const LEGACY_STAGES = LEGACY_KEYS.map((k, i) => ({ id: i + 1, name: k, weight: [10, 10, 15, 10, 15, 10, 10, 5, 10, 5][i], seq: i + 1, active: true, legacy_key: k }))
+
 function makePrisma(overrides: Record<string, unknown> = {}) {
   const base = {
     project: { findUnique: jest.fn().mockResolvedValue({ id: 1, project_code: '0X220' }) },
@@ -113,7 +116,29 @@ function makePrisma(overrides: Record<string, unknown> = {}) {
   }
   const merged: Record<string, unknown> = { ...base, ...overrides }
   const prisma = merged as unknown as any
+  // The project is on the 10 migrated stages (id 1 = cut … 10 = qc_final).
+  // Fixtures still describe the current row with old column names; derive
+  // the view tables from findUnique (test-only adapter).
+  prisma.project_fab_stage ??= { findMany: jest.fn().mockResolvedValue(LEGACY_STAGES) }
+  const progressTable = prisma.bom_assembly_progress
+  // One findUnique per read: the stage rows reuse the fixed-row read that
+  // readViews issues alongside them (keeps mockResolvedValueOnce sequences intact).
+  let lastRead: Promise<any[]> = Promise.resolve([])
+  progressTable.findMany ??= jest.fn(({ where }: any) => {
+    lastRead = (async () => {
+      const out: any[] = []
+      for (const id of where.assembly_id.in) { const r = await progressTable.findUnique({ where: { assembly_id: id } }); if (r) out.push({ assembly_id: id, ...r }) }
+      return out
+    })()
+    return lastRead
+  })
+  prisma.bom_assembly_stage_progress ??= {
+    findMany: jest.fn(async () => (await lastRead).flatMap((r: any) =>
+      LEGACY_STAGES.filter(st => Number(r[st.legacy_key as string] ?? 0) > 0).map(st => ({ assembly_id: r.assembly_id, stage_id: st.id, pct: Number(r[st.legacy_key as string]) })))),
+    upsert: jest.fn().mockResolvedValue({}),
+  }
   prisma.$transaction = jest.fn((fn: unknown) => (typeof fn === 'function' ? (fn as any)(prisma) : Promise.all(fn as any)))
+  prisma.$queryRaw ??= jest.fn().mockResolvedValue([])
   return prisma
 }
 
@@ -138,7 +163,7 @@ describe('ProgressImportService.previewImport', () => {
     const buffer = buildWorkbookBuffer('0X220', [{ name: 'Zone-A', rows: [baseRow('TC-CO1', { [CUT_IDX]: 80 })] }]) // cut 3 -> 80
 
     const result = await svc.previewImport('0X220', buffer, 'admin')
-    expect(result.changes).toEqual([{ zone: 'Zone-A', mark: 'TC-CO1', field: 'cut', old: 3, new: 80 }])
+    expect(result.changes).toEqual([{ zone: 'Zone-A', mark: 'TC-CO1', field: 'stage:1', old: 3, new: 80 }])
   })
 
   it('rejects the whole file when project_code in _meta does not match the URL project', async () => {
@@ -240,7 +265,7 @@ describe('ProgressImportService.previewImport', () => {
     const buffer = buildWorkbookBuffer('0X220', [{ name: 'Zone-A', rows: [baseRow('TC-CO1', { [CUT_IDX]: blank, [ERECTED]: blank, [PAYMENT_STATUS_IDX]: blank, [PLAN]: blank })] }])
     const result = await svc.previewImport('0X220', buffer, 'admin')
     expect(result.changes).toEqual([
-      { zone: 'Zone-A', mark: 'TC-CO1', field: 'cut', old: 50, new: 0 },
+      { zone: 'Zone-A', mark: 'TC-CO1', field: 'stage:1', old: 50, new: 0 },
       { zone: 'Zone-A', mark: 'TC-CO1', field: 'erected_pcs', old: 2, new: 0 },
     ])
     expect(result.skippedCells).toEqual([])
@@ -261,8 +286,8 @@ describe('ProgressImportService.previewImport', () => {
     const buffer = buildWorkbookBuffer('0X220', [{ name: 'Zone-A', rows: [baseRow('TC-CO1', { [CUT_IDX]: '40', [BUILDUP]: 20, [PAYMENT_STATUS_IDX]: null })] }])
     const result = await svc.previewImport('0X220', buffer, 'admin')
     expect(result.changes).toEqual([
-      { zone: 'Zone-A', mark: 'TC-CO1', field: 'cut', old: 0, new: 40 },
-      { zone: 'Zone-A', mark: 'TC-CO1', field: 'buildup', old: 0, new: 20 },
+      { zone: 'Zone-A', mark: 'TC-CO1', field: 'stage:1', old: 0, new: 40 },
+      { zone: 'Zone-A', mark: 'TC-CO1', field: 'stage:2', old: 0, new: 20 },
     ])
   })
 
@@ -275,7 +300,7 @@ describe('ProgressImportService.previewImport', () => {
 
     const result = await svc.previewImport('0X220', buffer, 'admin')
     expect(result.unmatchedMarks).toEqual([])
-    expect(result.changes).toEqual([{ zone: 'Zone-A', mark: '0X220-2TC-CO1', field: 'cut', old: 3, new: 90 }])
+    expect(result.changes).toEqual([{ zone: 'Zone-A', mark: '0X220-2TC-CO1', field: 'stage:1', old: 3, new: 90 }])
   })
 
   it('a computed display-only column\'s value is never read, even if a formula/text sits there', async () => {
@@ -304,7 +329,7 @@ describe('ProgressImportService.previewImport', () => {
     const clean = buildWorkbookBuffer('0X220', [{ name: 'Zone-A', rows: [baseRow('TC-CO1', { ...asExported, [ERECTED]: 2 })] }])
     const ok = await svc.previewImport('0X220', clean, 'admin')
     expect(ok.computedEdits).toEqual([])
-    expect(ok.changes).toEqual([{ zone: 'Zone-A', mark: 'TC-CO1', field: 'erected_pcs', old: null, new: 2 }])
+    expect(ok.changes).toEqual([{ zone: 'Zone-A', mark: 'TC-CO1', field: 'erected_pcs', old: 0, new: 2 }])
 
     const typed = buildWorkbookBuffer('0X220', [{ name: 'Zone-A', rows: [baseRow('TC-CO1', { ...asExported, [at('erection_pcs_pct')]: 100 })] }])
     const r = await svc.previewImport('0X220', typed, 'admin')
@@ -326,7 +351,7 @@ describe('ProgressImportService.confirmImport', () => {
 
     const result = await svc.confirmImport('0X220', buffer, 'test.xlsx', 1, 'admin')
     expect(result.updated).toBe(1)
-    expect(prisma.bom_assembly_progress.upsert).toHaveBeenCalledTimes(1)
+    expect(prisma.bom_assembly_stage_progress.upsert).toHaveBeenCalledTimes(1)
     expect(prisma.progress_change_batch.create).toHaveBeenCalledWith(
       expect.objectContaining({ data: expect.objectContaining({ source: 'import', file_name: 'test.xlsx' }) }),
     )
@@ -340,6 +365,7 @@ describe('ProgressImportService.confirmImport', () => {
     const result = await svc.confirmImport('0X220', buffer, 'test.xlsx', 1, 'admin')
     expect(result).toEqual({ batchId: null, updated: 0 })
     expect(prisma.bom_assembly_progress.upsert).not.toHaveBeenCalled()
+    expect(prisma.bom_assembly_stage_progress.upsert).not.toHaveBeenCalled()
     expect(prisma.progress_change_batch.create).not.toHaveBeenCalled()
   })
 })
@@ -391,6 +417,7 @@ describe('ProgressImportService — 2026-12-03 restore', () => {
     await expect(svc.previewImport('0X220', buffer, 'BDP')).rejects.toThrow(ForbiddenException)
     await expect(svc.confirmImport('0X220', buffer, 'f.xlsx', 1, 'BDP')).rejects.toThrow(/Erection/)
     expect(prisma.bom_assembly_progress.upsert).not.toHaveBeenCalled()
+    expect(prisma.bom_assembly_stage_progress.upsert).not.toHaveBeenCalled()
   })
 
   it('BDP changing only cut is accepted; BCD changing cut, loaded, erected and a date is accepted', async () => {
@@ -407,7 +434,7 @@ describe('ProgressImportService — 2026-12-03 restore', () => {
     const buffer = buildWorkbookBuffer('0X220', [{ name: 'Pending BOM', rows: [baseRow('TC-CO1', { [CUT_IDX]: 40 })] }])
     const result = await svc.previewImport('0X220', buffer, 'BCD')
     expect(result.unmatchedMarks).toEqual([])
-    expect(result.changes).toEqual([{ zone: 'Pending BOM', mark: 'TC-CO1', field: 'cut', old: 3, new: 40 }])
+    expect(result.changes).toEqual([{ zone: 'Pending BOM', mark: 'TC-CO1', field: 'stage:1', old: 3, new: 40 }])
   })
 
   it('re-uploading values equal to the current ones: 0 changes, confirm writes no batch', async () => {
@@ -434,6 +461,7 @@ describe('ProgressImportService — confirm safety', () => {
     const buffer = buildWorkbookBuffer('0X220', [{ name: 'Zone-A', rows: [baseRow('TC-CO1', { [CUT_IDX]: 80, [ERECTED_IDX]: 0 })] }])
     await expect(svc.confirmImport('0X220', buffer, 'f.xlsx', 1, 'BDP')).rejects.toThrow(/Erection/)
     expect(prisma.bom_assembly_progress.upsert).not.toHaveBeenCalled()
+    expect(prisma.bom_assembly_stage_progress.upsert).not.toHaveBeenCalled()
   })
 
   it('writes only the fields whose value changes', async () => {
@@ -441,9 +469,9 @@ describe('ProgressImportService — confirm safety', () => {
     const svc = makeService(prisma)
     const buffer = buildWorkbookBuffer('0X220', [{ name: 'Zone-A', rows: [baseRow('TC-CO1', { [CUT_IDX]: 80 })] }])
     await svc.confirmImport('0X220', buffer, 'f.xlsx', 1, 'admin')
-    const { update } = prisma.bom_assembly_progress.upsert.mock.calls[0][0]
-    expect(update.cut).toBe(80)
-    expect(update).not.toHaveProperty('payment_status')
+    // only cut changed → one stage row, no fixed row (payment_status unchanged)
+    expect(prisma.bom_assembly_stage_progress.upsert.mock.calls.map((c: any[]) => [c[0].create.stage_id, c[0].update.pct])).toEqual([[1, 80]])
+    expect(prisma.bom_assembly_progress.upsert).not.toHaveBeenCalled()
   })
 
   it('rejects a sheet whose range is far taller than any export', async () => {
@@ -468,7 +496,7 @@ describe('ProgressImportService — confirm safety', () => {
     XLSX.utils.book_append_sheet(wb, sheet, 'Zone-A')
     const buffer = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' }) as Buffer
     const result = await svc.previewImport('0X220', buffer, 'admin')
-    expect(result.changes).toEqual([{ zone: 'Zone-A', mark: 'TC-CO1', field: 'cut', old: 3, new: 80 }])
+    expect(result.changes).toEqual([{ zone: 'Zone-A', mark: 'TC-CO1', field: 'stage:1', old: 3, new: 80 }])
   })
 
   // Excel stores a typed "50%" as 0.5 with a % number format.
@@ -481,7 +509,7 @@ describe('ProgressImportService — confirm safety', () => {
     XLSX.utils.book_append_sheet(wb, sheet, 'Zone-A')
     const buffer = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' }) as Buffer
     const result = await svc.previewImport('0X220', buffer, 'admin')
-    expect(result.changes).toEqual([{ zone: 'Zone-A', mark: 'TC-CO1', field: 'cut', old: 3, new: 50 }])
+    expect(result.changes).toEqual([{ zone: 'Zone-A', mark: 'TC-CO1', field: 'stage:1', old: 3, new: 50 }])
   })
 
   it('treats a cell holding only spaces as blank and trims typed text', async () => {
@@ -489,7 +517,7 @@ describe('ProgressImportService — confirm safety', () => {
     const buffer = buildWorkbookBuffer('0X220', [{ name: 'Zone-A', rows: [baseRow('TC-CO1', { [CUT_IDX]: ' ', [PAYMENT_STATUS_IDX]: 'Paid ' })] }])
     const result = await svc.previewImport('0X220', buffer, 'admin')
     expect(result.changes).toEqual([
-      { zone: 'Zone-A', mark: 'TC-CO1', field: 'cut', old: 3, new: 0 }, // blank number cell = 0
+      { zone: 'Zone-A', mark: 'TC-CO1', field: 'stage:1', old: 3, new: 0 }, // blank number cell = 0
       { zone: 'Zone-A', mark: 'TC-CO1', field: 'payment_status', old: 'Not Disbursed', new: 'Paid' },
     ])
     expect(result.skippedCells).toEqual([])
@@ -529,6 +557,7 @@ describe('ProgressImportService — blocking warnings', () => {
     const buffer = buildWorkbookBuffer('0X220', [{ name: 'Zone A renamed', rows: [baseRow('TC-CO1', { [CUT_IDX]: 50 })] }])
     await expect(svc.confirmImport('0X220', buffer, 'f.xlsx', 1, 'admin')).rejects.toThrow(/match no zone/)
     expect(prisma.bom_assembly_progress.upsert).not.toHaveBeenCalled()
+    expect(prisma.bom_assembly_stage_progress.upsert).not.toHaveBeenCalled()
     expect(prisma.progress_change_batch.create).not.toHaveBeenCalled()
   })
 
@@ -536,7 +565,7 @@ describe('ProgressImportService — blocking warnings', () => {
     const svc = makeService(makePrisma())
     const buffer = buildWorkbookBuffer('0X220', [{ name: 'Zone-A', rows: [baseRow('TC-CO1', { [CUT_IDX]: 150 })] }])
     const result = await svc.previewImport('0X220', buffer, 'admin')
-    expect(result.outOfRangeCells).toEqual([{ zone: 'Zone-A', mark: 'TC-CO1', field: 'cut', rawValue: 150, reason: 'must be 0–100' }])
+    expect(result.outOfRangeCells).toEqual([{ zone: 'Zone-A', mark: 'TC-CO1', field: 'stage:1', rawValue: 150, reason: 'must be 0–100' }])
     expect(result.changes).toEqual([])
     const neg = buildWorkbookBuffer('0X220', [{ name: 'Zone-A', rows: [baseRow('TC-CO1', { [CUT_IDX]: -5 })] }])
     expect((await svc.previewImport('0X220', neg, 'admin')).outOfRangeCells).toHaveLength(1)
@@ -560,6 +589,7 @@ describe('ProgressImportService — blocking warnings', () => {
     const buffer = buildWorkbookBuffer('0X220', [{ name: 'Zone-A', rows: [baseRow('TC-CO1', { [CUT_IDX]: 150, [LOADED_IDX]: 2 })] }])
     await expect(svc.confirmImport('0X220', buffer, 'f.xlsx', 1, 'admin')).rejects.toThrow(/out of range/)
     expect(prisma.bom_assembly_progress.upsert).not.toHaveBeenCalled()
+    expect(prisma.bom_assembly_stage_progress.upsert).not.toHaveBeenCalled()
   })
 })
 
@@ -573,6 +603,7 @@ describe('ProgressImportService — mark and read-only checks', () => {
     expect((await svc.previewImport('0X220', buffer, 'admin')).unmatchedMarks).toEqual([{ zone: 'Zone-A', mark: 'TC-GHOST' }])
     await expect(svc.confirmImport('0X220', buffer, 'f.xlsx', 1, 'admin')).rejects.toThrow(/1 mark\(s\) not found/)
     expect(prisma.bom_assembly_progress.upsert).not.toHaveBeenCalled()
+    expect(prisma.bom_assembly_stage_progress.upsert).not.toHaveBeenCalled()
   })
 
   it('a mark on two rows is reported with both Excel row numbers and blocks confirm', async () => {
@@ -583,6 +614,7 @@ describe('ProgressImportService — mark and read-only checks', () => {
     expect(result.duplicateMarks).toEqual([{ zone: 'Zone-A', mark: 'TC-CO1', rows: [5, 6] }])
     await expect(svc.confirmImport('0X220', buffer, 'f.xlsx', 1, 'admin')).rejects.toThrow(/more than one row/)
     expect(prisma.bom_assembly_progress.upsert).not.toHaveBeenCalled()
+    expect(prisma.bom_assembly_stage_progress.upsert).not.toHaveBeenCalled()
   })
 
   it('a prefixed and a bare copy of the same mark count as a duplicate', async () => {
@@ -604,6 +636,7 @@ describe('ProgressImportService — mark and read-only checks', () => {
     ])
     await expect(svc.confirmImport('0X220', buffer, 'f.xlsx', 1, 'admin')).rejects.toThrow(/read-only cell/)
     expect(prisma.bom_assembly_progress.upsert).not.toHaveBeenCalled()
+    expect(prisma.bom_assembly_stage_progress.upsert).not.toHaveBeenCalled()
   })
 
   it('name, qty and a cleared cell count as mismatches; float noise and blank-vs-null do not', async () => {
@@ -660,5 +693,90 @@ describe('ProgressImportService — parse bounds', () => {
     XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([...buildHeaderRows(), baseRow('TC-CO1', { [CUT_IDX]: 50 })]), 'Zone-A')
     const buffer = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' }) as Buffer
     expect((await svc.previewImport('0X220', buffer, 'admin')).changes).toHaveLength(1)
+  })
+})
+
+// Per-project stages (2026-12-08): a file carries the stage ids it was made
+// with; its Fabrication columns are those stages. Never mapped by position
+// onto a different list.
+describe('ProgressImportService — per-project stages', () => {
+  const CUSTOM = [
+    { id: 4, name: 'Cut', weight: 30, seq: 1, active: true, legacy_key: null },
+    { id: 5, name: 'Galvanize', weight: 70, seq: 2, active: true, legacy_key: null },
+  ]
+  const columns = buildProgressColumns(CUSTOM)
+  function customFile(fabStages: string | null, values: Record<string, unknown>, opts: { headers?: Record<string, string>; weights?: string } = {}): Buffer {
+    const groups = computeColumnGroups(columns)
+    const rows = [0, 1, 2, 3].map(() => new Array(columns.length).fill(null) as unknown[])
+    rows[0][0] = 'title'
+    columns.forEach((col, i) => {
+      const g = groups.find(gr => i + 1 >= gr.startCol && i + 1 <= gr.endCol)
+      const header = opts.headers?.[col.header] ?? col.header
+      if (g) { if (i + 1 === g.startCol) rows[1][i] = g.label; rows[3][i] = header } else rows[1][i] = header
+    })
+    const base: Record<string, unknown> = { name: 'COLUMN', qty: 4, weight_kg: 100, surface_area_m2: 10, length_mm: 1000, width_mm: 300, height_mm: 8000, payment_status: 'Not Disbursed' }
+    const data = columns.map(c => (c.kind === 'index' ? 1 : c.kind === 'zone' ? 'Zone-A' : c.kind === 'mark' ? 'TC-CO1' : c.field ? ({ ...base, ...values })[c.field] ?? null : c.computed ? values[`computed:${c.computed}`] ?? null : null))
+    const wb = XLSX.utils.book_new()
+    const meta: unknown[][] = [['project_code', '0X220'], ['exported_at', '2026-12-08']]
+    if (fabStages !== null) meta.push(['fab_stages', fabStages])
+    if (opts.weights) meta.push(['fab_weights', opts.weights])
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(meta), META_SHEET_NAME)
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([...rows, data]), 'Zone-A')
+    return XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' }) as Buffer
+  }
+  const custom = () => makePrisma({ project_fab_stage: { findMany: jest.fn().mockResolvedValue(CUSTOM) } })
+
+  it("reads each stage column into that stage's key", async () => {
+    const svc = makeService(custom())
+    const r = await svc.previewImport('0X220', customFile('4,5', { 'stage:4': 100, 'stage:5': 40 }), 'admin')
+    expect(r.changes.map((c: any) => [c.field, c.new])).toEqual(expect.arrayContaining([['stage:4', 100], ['stage:5', 40]]))
+  })
+
+  it('refuses a file made with a different stage list (stages changed since export)', async () => {
+    const svc = makeService(custom())
+    await expect(svc.previewImport('0X220', customFile('4', { 'stage:4': 100 }), 'admin')).rejects.toThrow(STAGES_CHANGED_MESSAGE)
+    await expect(svc.previewImport('0X220', customFile('5,4', { 'stage:4': 100 }), 'admin')).rejects.toThrow(STAGES_CHANGED_MESSAGE)
+  })
+
+  it('refuses an old fixed-column file once the project is off the ten migrated stages, and writes nothing', async () => {
+    const prisma = custom()
+    const svc = makeService(prisma)
+    const old = buildWorkbookBuffer('0X220', [{ name: 'Zone-A', rows: [baseRow('TC-CO1', { [CUT_IDX]: 80 })] }])
+    await expect(svc.previewImport('0X220', old, 'admin')).rejects.toThrow(STAGES_CHANGED_MESSAGE)
+    await expect(svc.confirmImport('0X220', old, 'f.xlsx', 1, 'admin')).rejects.toThrow(STAGES_CHANGED_MESSAGE)
+    expect(prisma.bom_assembly_stage_progress.upsert).not.toHaveBeenCalled()
+  })
+
+  // Review M6: the stage check runs again inside the write transaction, after
+  // locking the project, so a preset saved meanwhile can't hide what is written.
+  it('confirm re-checks the stages inside the transaction and writes nothing if they changed', async () => {
+    const prisma = custom()
+    prisma.project_fab_stage.findMany = jest.fn()
+      .mockResolvedValueOnce(CUSTOM)
+      .mockResolvedValue([CUSTOM[0], { ...CUSTOM[1], active: false }, { id: 6, name: 'Paint', weight: 70, seq: 2, active: true, legacy_key: null }])
+    const svc = makeService(prisma)
+    await expect(svc.confirmImport('0X220', customFile('4,5', { 'stage:4': 100 }), 'f.xlsx', 1, 'admin')).rejects.toThrow(STAGES_CHANGED_MESSAGE)
+    expect(prisma.$queryRaw).toHaveBeenCalled()
+    expect(prisma.bom_assembly_stage_progress.upsert).not.toHaveBeenCalled()
+  })
+
+  // Review M7: a renamed stage keeps its id (so _meta still matches) — the
+  // header then names the old stage, which is the same "stages changed" case.
+  it('a stage renamed since export (same id) is reported as stages changed, not a generic header error', async () => {
+    const svc = makeService(custom())
+    await expect(svc.previewImport('0X220', customFile('4,5', { 'stage:4': 100 }, { headers: { Cut: 'cut' } }), 'admin')).rejects.toThrow(STAGES_CHANGED_MESSAGE)
+  })
+
+  it('weights changed since export: the fab % column is not flagged as typed over', async () => {
+    const svc = makeService(custom())
+    const stale = await svc.previewImport('0X220', customFile('4,5', { 'stage:4': 100, 'computed:fab_overall_pct': 50 }, { weights: '50,50' }), 'admin')
+    expect(stale.computedEdits).toEqual([])
+    const typed = await svc.previewImport('0X220', customFile('4,5', { 'stage:4': 100, 'computed:fab_overall_pct': 50 }, { weights: '30,70' }), 'admin')
+    expect(typed.computedEdits).toHaveLength(1) // same weights: 50 really was typed over (system says 30)
+  })
+
+  it('refuses when the project has no stages yet', async () => {
+    const svc = makeService(makePrisma({ project_fab_stage: { findMany: jest.fn().mockResolvedValue([]) } }))
+    await expect(svc.previewImport('0X220', customFile('', {}), 'admin')).rejects.toThrow('ยังไม่ได้ตั้งค่าขั้นตอนการผลิตของโครงการ')
   })
 })

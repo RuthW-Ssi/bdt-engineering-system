@@ -12,6 +12,7 @@
 // sheet purely for at-a-glance reading — never stored, never re-imported.
 import type { AuditableField } from './progress-change-log.service'
 import { STAGE_WEIGHTS, effectiveQty, type FabStage } from './progress-shared'
+import { computeFabPct, stageKey, type StageDef } from './progress-store'
 
 export const META_SHEET_NAME = '_meta'
 
@@ -134,9 +135,30 @@ export interface ColumnGroupRange {
 // list once to find each block's 1-indexed column span, so export (merged
 // header cells) and import (structural validation) derive the same ranges
 // from the same source instead of hardcoding column numbers twice.
-export function computeColumnGroups(): ColumnGroupRange[] {
+// The file's columns for a project (2026-12-08): the fixed layout with the
+// ten old fab columns replaced by the project's ACTIVE stages, in order —
+// header = stage name, field = `stage:<id>`.
+export function buildProgressColumns(stages: StageDef[]): ProgressColumnSpec[] {
+  const active = stages.filter(s => s.active).sort((a, b) => a.seq - b.seq || a.id - b.id)
+  const fab: ProgressColumnSpec[] = active.map(s => ({ header: s.name, kind: 'fab_stage', field: stageKey(s.id), group: 'fabrication' }))
+  const first = PROGRESS_EXPORT_COLUMNS.findIndex(c => c.kind === 'fab_stage')
+  const rest = PROGRESS_EXPORT_COLUMNS.filter(c => c.kind !== 'fab_stage')
+  return [...rest.slice(0, first), ...fab, ...rest.slice(first)]
+}
+
+// A file exported before per-project stages (no stage ids in _meta): the old
+// fixed layout, its fab columns read as the migrated stages (legacy_key).
+export function legacyProgressColumns(stages: StageDef[]): ProgressColumnSpec[] {
+  return PROGRESS_EXPORT_COLUMNS.map(c => {
+    if (c.kind !== 'fab_stage') return c
+    const s = stages.find(st => st.legacy_key === c.field)
+    return { ...c, field: s ? stageKey(s.id) : c.field }
+  })
+}
+
+export function computeColumnGroups(columns: readonly ProgressColumnSpec[] = PROGRESS_EXPORT_COLUMNS): ColumnGroupRange[] {
   const ranges: ColumnGroupRange[] = []
-  PROGRESS_EXPORT_COLUMNS.forEach((col, i) => {
+  columns.forEach((col, i) => {
     const colNum = i + 1
     if (!col.group) return
     const last = ranges[ranges.length - 1]
@@ -173,10 +195,13 @@ export type ProgressMetrics = Record<ProgressComputedKind, number | null>
 
 // The computed columns' formulas — export writes them, import re-derives them
 // to spot a computed cell the user typed over (it is never imported).
+// `stages` given: `p` carries `stage:<id>` keys and fab % uses the project's
+// weights; without it, the old ten columns and STAGE_WEIGHTS (old files).
 export function computeProgressMetrics(
   a: { weight_kg: unknown; qty: unknown },
   p: Record<string, unknown> | null | undefined,
   totalWeightKg: number,
+  stages?: StageDef[],
 ): ProgressMetrics {
   if (!p) {
     // no progress row yet — blank, not zero, matches the sheet's own convention
@@ -188,9 +213,9 @@ export function computeProgressMetrics(
   const qty = effectiveQty(a.qty)
   const weightKg = a.weight_kg != null ? Number(a.weight_kg) : 0
   const rowWeightShare = totalWeightKg > 0 ? (weightKg * qty) / totalWeightKg : 0
-  const fabOverallPct = Math.round(
-    (Object.keys(STAGE_WEIGHTS) as FabStage[]).reduce((sum, stage) => sum + Number(p[stage] ?? 0) * STAGE_WEIGHTS[stage], 0) / 100,
-  )
+  const fabOverallPct = stages
+    ? Math.round(computeFabPct(p, stages))
+    : Math.round((Object.keys(STAGE_WEIGHTS) as FabStage[]).reduce((sum, stage) => sum + Number(p[stage] ?? 0) * STAGE_WEIGHTS[stage], 0) / 100)
   const loadedPcs = Number(p.loaded_pcs ?? 0)
   const erectedPcs = Number(p.erected_pcs ?? 0)
   const erectionPcsPct = Math.round((erectedPcs / qty) * 100)

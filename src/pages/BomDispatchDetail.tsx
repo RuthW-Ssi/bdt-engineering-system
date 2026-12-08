@@ -15,6 +15,8 @@ import { RenameHistory } from '../components/bom/RenameHistory'
 import { uploadLabel } from '../lib/bom/markRev'
 import { buildAssemblyStatusMap } from '../lib/bom/diffBimMatch'
 import type { DispatchDiffDto, RenameKind, RenamePairDto, RenameEventDto } from '../api/dispatches'
+import { useAllProjects } from '../hooks/useProjects'
+import { useFabStages } from '../hooks/useProjectProgress'
 
 // ─── BomDispatchDetail ──────────────────────────────────────────────────────
 
@@ -161,6 +163,9 @@ function CompareContent({
   onPair: (kind: RenameKind, mark: string) => void
   onUndo: (r: RenamePairDto) => void
 }) {
+  // The project's code, so the rename history can name its fab stages.
+  const { data: allProjects } = useAllProjects()
+  useFabStages(allProjects?.find(p => p.id === projectId)?.project_code)
   if (isDiffLoading) {
     return (
       <div className="flex items-center justify-center gap-2 flex-1" style={{ color: '#8E8E8E', fontSize: 13 }}>

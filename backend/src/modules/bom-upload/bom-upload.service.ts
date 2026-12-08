@@ -1291,33 +1291,31 @@ export class BomUploadService {
     // Phase-tracking columns (Sprint 26). Pcs carry forward as absolute
     // counts — if a re-upload changes an assembly's qty, the service-side
     // clamp corrects on the next edit (same-mark qty churn is rare and
-    // carry-forward has never re-validated).
-    const prevProgress = await this.prisma.bom_assembly_progress.findMany({
-      where: { assembly: { dispatch_id: { in: sourceDispatchIds } } },
-      select: {
-        cut: true,
-        buildup: true,
-        weld1: true,
-        fitup_drill: true,
-        weld2: true,
-        qc_inspection: true,
-        primer: true,
-        fireproof: true,
-        top_coat: true,
-        qc_final: true,
-        fab_plan_finish_date: true,
-        fab_actual_finish_date: true,
-        plan_load_date: true,
-        actual_load_date: true,
-        loaded_pcs: true,
-        erected_pcs: true,
-        erection_plan_finish_date: true,
-        erection_actual_finish_date: true,
-        payment_status: true,
-        write_uid: true,
-        assembly: { select: { id: true, dispatch_id: true, assembly_mark: true, status: true } },
-      },
-    })
+    // carry-forward has never re-validated). Fab stage values live in
+    // bom_assembly_stage_progress (2026-12-08) and travel with their row.
+    const srcAssembly = { select: { id: true, dispatch_id: true, assembly_mark: true, status: true } } as const
+    const [prevProgress, prevStages] = await Promise.all([
+      this.prisma.bom_assembly_progress.findMany({
+        where: { assembly: { dispatch_id: { in: sourceDispatchIds } } },
+        select: {
+          fab_plan_finish_date: true,
+          fab_actual_finish_date: true,
+          plan_load_date: true,
+          actual_load_date: true,
+          loaded_pcs: true,
+          erected_pcs: true,
+          erection_plan_finish_date: true,
+          erection_actual_finish_date: true,
+          payment_status: true,
+          write_uid: true,
+          assembly: srcAssembly,
+        },
+      }),
+      this.prisma.bom_assembly_stage_progress.findMany({
+        where: { assembly: { dispatch_id: { in: sourceDispatchIds } } },
+        select: { stage_id: true, pct: true, write_uid: true, assembly: srcAssembly },
+      }),
+    ])
 
     // A placeholder-sourced progress row whose assembly is already INACTIVE
     // means it was reconciled by an earlier upload — the placeholder dispatch
@@ -1328,41 +1326,32 @@ export class BomUploadService {
     // own assemblies are legitimately INACTIVE at this point (deactivated
     // earlier in this same upload transaction) and that's exactly the
     // historical data this query must carry forward from.
-    // createMany skipDuplicates keeps the first row per assembly → order by source priority
+    type Src = { id: number; dispatch_id: number; assembly_mark: string; status: string }
+    const usable = (a: Src) => assemblyIdByMark.has(a.assembly_mark) && (a.dispatch_id !== placeholder?.id || a.status === 'ACTIVE')
+    // One source assembly per mark — the highest-priority one holding any
+    // data — so a mark's fixed fields and stage values come from the same place.
     const rank = (id: number) => sourceDispatchIds.indexOf(id)
-    const matched = prevProgress
-      .filter(p =>
-        assemblyIdByMark.has(p.assembly.assembly_mark) &&
-        (p.assembly.dispatch_id !== placeholder?.id || p.assembly.status === 'ACTIVE'),
-      )
-      .sort((a, b) => rank(a.assembly.dispatch_id) - rank(b.assembly.dispatch_id))
-    const toCreate = matched.map(p => ({
+    const sourceOf = new Map<string, Src>()
+    for (const a of [...prevProgress.map(p => p.assembly), ...prevStages.map(p => p.assembly)].filter(usable)) {
+      const cur = sourceOf.get(a.assembly_mark)
+      if (!cur || rank(a.dispatch_id) < rank(cur.dispatch_id)) sourceOf.set(a.assembly_mark, a)
+    }
+    const chosen = (a: Src) => sourceOf.get(a.assembly_mark)?.id === a.id
+    const toCreate = prevProgress.filter(p => chosen(p.assembly)).map(({ assembly, ...fields }) => ({
+      assembly_id: assemblyIdByMark.get(assembly.assembly_mark)!,
+      ...fields,
+    }))
+    const stagesToCreate = prevStages.filter(p => chosen(p.assembly)).map(p => ({
       assembly_id: assemblyIdByMark.get(p.assembly.assembly_mark)!,
-      cut: p.cut,
-      buildup: p.buildup,
-      weld1: p.weld1,
-      fitup_drill: p.fitup_drill,
-      weld2: p.weld2,
-      qc_inspection: p.qc_inspection,
-      primer: p.primer,
-      fireproof: p.fireproof,
-      top_coat: p.top_coat,
-      qc_final: p.qc_final,
-      fab_plan_finish_date: p.fab_plan_finish_date,
-      fab_actual_finish_date: p.fab_actual_finish_date,
-      plan_load_date: p.plan_load_date,
-      actual_load_date: p.actual_load_date,
-      loaded_pcs: p.loaded_pcs,
-      erected_pcs: p.erected_pcs,
-      erection_plan_finish_date: p.erection_plan_finish_date,
-      erection_actual_finish_date: p.erection_actual_finish_date,
-      payment_status: p.payment_status,
+      stage_id: p.stage_id,
+      pct: p.pct,
       write_uid: p.write_uid,
     }))
 
-    if (toCreate.length) {
-      await this.prisma.bom_assembly_progress.createMany({ data: toCreate, skipDuplicates: true })
-      this.logger.log(`Progress carry-forward: ${toCreate.length} rows from dispatch(es) ${sourceDispatchIds.join(',')} → ${dispatchId}`)
+    if (toCreate.length) await this.prisma.bom_assembly_progress.createMany({ data: toCreate, skipDuplicates: true })
+    if (stagesToCreate.length) await this.prisma.bom_assembly_stage_progress.createMany({ data: stagesToCreate, skipDuplicates: true })
+    if (sourceOf.size) {
+      this.logger.log(`Progress carry-forward: ${sourceOf.size} marks (${toCreate.length} rows, ${stagesToCreate.length} stage values) from dispatch(es) ${sourceDispatchIds.join(',')} → ${dispatchId}`)
     }
 
     if (placeholder) {

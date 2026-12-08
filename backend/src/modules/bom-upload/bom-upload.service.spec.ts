@@ -1648,6 +1648,12 @@ describe('BomUploadService — carryForwardProgress with a placeholder dispatch'
       bom_assembly_progress: { findMany: jest.fn().mockResolvedValue([]), createMany: jest.fn().mockResolvedValue({ count: 0 }) },
       bom_assembly: { updateMany: jest.fn().mockResolvedValue({ count: 0 }), findMany: jest.fn().mockResolvedValue([]) },
       ...prismaOverrides,
+    } as any
+    // Stage rows mirror each fixture's `cut` as stage 1 (fixtures predate per-project stages).
+    prisma.bom_assembly_stage_progress = {
+      findMany: jest.fn(async (q: any) => (await prisma.bom_assembly_progress.findMany(q))
+        .filter((r: any) => Number(r.cut) > 0).map((r: any) => ({ stage_id: 1, pct: r.cut, write_uid: r.write_uid, assembly: r.assembly }))),
+      createMany: jest.fn().mockResolvedValue({ count: 0 }),
     }
     const storage = {} as any
     const parser = {} as any
@@ -1655,6 +1661,8 @@ describe('BomUploadService — carryForwardProgress with a placeholder dispatch'
     const diffService = {} as any
     return { service: new BomUploadService(prisma as any, storage, parser, matching, diffService, NO_SYNC, NO_RENAMES), prisma }
   }
+  // [new assembly id, stage-1 pct] for every stage value carried
+  const carried = (prisma: any) => (prisma.bom_assembly_stage_progress.createMany.mock.calls[0]?.[0].data ?? []).map((d: any) => [d.assembly_id, d.pct])
 
   // Full-shaped progress row builder — every test below needs the same
   // field set, only `assembly` (mark/dispatch_id/id) and `cut` vary.
@@ -1706,9 +1714,10 @@ describe('BomUploadService — carryForwardProgress with a placeholder dispatch'
     await (service as any).carryForwardProgress(1234, 1, 10, null, assemblyIdByMark)
 
     expect(prisma.bom_assembly_progress.createMany).toHaveBeenCalledWith(expect.objectContaining({
-      data: [expect.objectContaining({ assembly_id: 999, cut: 80 })],
+      data: [expect.objectContaining({ assembly_id: 999, write_uid: 7 })],
       skipDuplicates: true,
     }))
+    expect(carried(prisma)).toEqual([[999, 80]])
     // Matched placeholder assembly (id 501) flips INACTIVE — unmatched ones must not.
     expect(prisma.bom_assembly.updateMany).toHaveBeenCalledWith({
       where: { id: { in: [501] } },
@@ -1774,9 +1783,8 @@ describe('BomUploadService — carryForwardProgress with a placeholder dispatch'
     await (service as any).carryForwardProgress(1234, 1, 10, null, new Map([['ESB-FB1', 900], ['ESB-RF1', 901]]))
     expect(calls.find(w => w.source === 'PRE_SHOP')).toMatchObject({ zone_id: 10, revision: { gte: 1 }, status: { not: 'error' } })
     expect(prisma.bom_assembly_progress.findMany.mock.calls[0][0].where.assembly.dispatch_id.in).toEqual(expect.arrayContaining([113, 114]))
-    const data = prisma.bom_assembly_progress.createMany.mock.calls[0][0].data
-    // previous Full shop's row first: createMany skipDuplicates keeps the first row per assembly
-    expect(data.map((d: any) => [d.assembly_id, d.cut])).toEqual([[901, 90], [900, 40], [901, 10]])
+    // one source per mark: the previous Full shop wins ESB-RF1, the pre-shop is the only one with ESB-FB1
+    expect(carried(prisma).sort()).toEqual([[900, 40], [901, 90]])
   })
 
   it('does nothing extra when the project has no placeholder dispatch', async () => {
@@ -1808,10 +1816,7 @@ describe('BomUploadService — carryForwardProgress with a placeholder dispatch'
     const assemblyIdByMark = new Map([['WH-CO-002', 1001]])
     await (service as any).carryForwardProgress(1234, 1, 10, null, assemblyIdByMark)
 
-    expect(prisma.bom_assembly_progress.createMany).toHaveBeenCalledWith(expect.objectContaining({
-      data: [expect.objectContaining({ assembly_id: 1001, cut: 55 })],
-      skipDuplicates: true,
-    }))
+    expect(carried(prisma)).toEqual([[1001, 55]])
     // No placeholder in play at all — neither the new lookup nor the
     // deactivation call should ever fire.
     expect(prisma.bom_assembly.findMany).not.toHaveBeenCalled()
@@ -1854,13 +1859,7 @@ describe('BomUploadService — carryForwardProgress with a placeholder dispatch'
     await (service as any).carryForwardProgress(1234, 1, 10, null, assemblyIdByMark)
 
     // Progress carries forward from BOTH sources.
-    expect(prisma.bom_assembly_progress.createMany).toHaveBeenCalledWith(expect.objectContaining({
-      data: expect.arrayContaining([
-        expect.objectContaining({ assembly_id: 1001, cut: 55 }),
-        expect.objectContaining({ assembly_id: 999, cut: 80 }),
-      ]),
-      skipDuplicates: true,
-    }))
+    expect(carried(prisma).sort()).toEqual([[1001, 55], [999, 80]])
     expect((prisma.bom_assembly_progress.createMany as jest.Mock).mock.calls[0][0].data).toHaveLength(2)
     // Only the placeholder-sourced assembly (501) is deactivated — the
     // prev-sourced real assembly (601) must be absent from this list.
@@ -1904,10 +1903,7 @@ describe('BomUploadService — carryForwardProgress with a placeholder dispatch'
     const assemblyIdByMark = new Map([['WH-CO-001', 999]])
     await (service as any).carryForwardProgress(1234, 1, 10, null, assemblyIdByMark)
 
-    const data = (prisma.bom_assembly_progress.createMany as jest.Mock).mock.calls[0][0].data
-    const rowsFor999 = data.filter((r: any) => r.assembly_id === 999)
-    expect(rowsFor999).toHaveLength(1)
-    expect(rowsFor999[0].cut).toBe(90) // prev/real value, not the stale placeholder's 20
+    expect(carried(prisma)).toEqual([[999, 90]]) // prev/real value, not the stale placeholder's 20
   })
 
   it('Finding 1 regression: still includes a placeholder-sourced row when its assembly is still ACTIVE (not yet reconciled) — does not regress the existing dual-source case', async () => {
@@ -1936,9 +1932,9 @@ describe('BomUploadService — carryForwardProgress with a placeholder dispatch'
     const assemblyIdByMark = new Map([['WH-CO-001', 999]])
     await (service as any).carryForwardProgress(1234, 1, 10, null, assemblyIdByMark)
 
-    const data = (prisma.bom_assembly_progress.createMany as jest.Mock).mock.calls[0][0].data
-    expect(data).toHaveLength(2)
-    expect(data.map((r: any) => r.cut).sort()).toEqual([20, 90])
+    // the ACTIVE placeholder row is a candidate, but prev ranks first on the same mark
+    expect(carried(prisma)).toEqual([[999, 90]])
+    expect(prisma.bom_assembly.updateMany).toHaveBeenCalledWith({ where: { id: { in: [501] } }, data: { status: 'INACTIVE' } })
   })
 })
 
@@ -2358,5 +2354,29 @@ describe('Rev review — first Full shop vs pre-shop', () => {
     const svc = svcOf(prisma, { assemblies: [A('RF5')] })
     await expect(svc.upload([makeFileInput()], [], 1, 2, null, 1, 'combined', { revs: [], baseDispatchId: 95 }))
       .rejects.toThrow(new ConflictException('มีคนอัปโหลด BOM ของ zone นี้ไปแล้วระหว่างที่ตรวจ — กดอัปโหลดใหม่อีกครั้ง'))
+  })
+})
+
+describe('BomUploadService — carryForwardProgress copies fab stage values', () => {
+  it('a mark with stage values but no fixed row still carries its stages to the new assembly', async () => {
+    const prisma: any = {
+      bom_dispatch: { findFirst: jest.fn((q: any) => Promise.resolve(q.where.source ? null : { id: 700 })) },
+      bom_assembly_progress: { findMany: jest.fn().mockResolvedValue([]), createMany: jest.fn() },
+      bom_assembly_stage_progress: {
+        findMany: jest.fn().mockResolvedValue([
+          { stage_id: 41, pct: 60, write_uid: 3, assembly: { id: 601, dispatch_id: 700, assembly_mark: 'WH-CO-002', status: 'INACTIVE' } },
+          { stage_id: 42, pct: 20, write_uid: 3, assembly: { id: 601, dispatch_id: 700, assembly_mark: 'WH-CO-002', status: 'INACTIVE' } },
+        ]),
+        createMany: jest.fn().mockResolvedValue({ count: 2 }),
+      },
+      bom_assembly: { updateMany: jest.fn(), findMany: jest.fn().mockResolvedValue([]) },
+    }
+    const service = new BomUploadService(prisma, {} as any, {} as any, {} as any, {} as any, NO_SYNC, NO_RENAMES)
+    await (service as any).carryForwardProgress(1234, 1, 10, null, new Map([['WH-CO-002', 1001]]))
+    expect(prisma.bom_assembly_progress.createMany).not.toHaveBeenCalled()
+    expect(prisma.bom_assembly_stage_progress.createMany).toHaveBeenCalledWith({
+      data: [{ assembly_id: 1001, stage_id: 41, pct: 60, write_uid: 3 }, { assembly_id: 1001, stage_id: 42, pct: 20, write_uid: 3 }],
+      skipDuplicates: true,
+    })
   })
 })
