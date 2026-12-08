@@ -1,5 +1,6 @@
 import { ForbiddenException } from '@nestjs/common'
 import { isStageField } from './progress-store'
+import { FAB_STAGES } from './progress-shared'
 
 // Which department may edit which part of an assembly's progress. Each
 // group lists every department allowed to edit it; "admin" (exact) edits
@@ -29,7 +30,9 @@ export const PROGRESS_GROUPS = [
 ] as const
 
 function ownsField(g: (typeof PROGRESS_GROUPS)[number], field: string): boolean {
-  return g.key === 'fabrication' ? isStageField(field) : (g.fields as readonly string[]).includes(field)
+  // Old column names too — fail closed if a legacy key ever reaches a diff.
+  if (g.key === 'fabrication') return isStageField(field) || (FAB_STAGES as readonly string[]).includes(field)
+  return (g.fields as readonly string[]).includes(field)
 }
 
 export type ProgressGroupKey = (typeof PROGRESS_GROUPS)[number]['key']

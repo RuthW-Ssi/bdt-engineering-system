@@ -1,5 +1,17 @@
 import { ForbiddenException, NotFoundException } from '@nestjs/common'
 import { ProjectProgressService, computeFabPct, computeStatus, computePhases, effectiveQty, STAGE_WEIGHTS, FAB_STAGES } from './project-progress.service'
+import { translateLegacyKeys, type StageDef } from './progress-store'
+
+// The 10 stages every pre-2026-12-08 project was migrated to (ids 1..10).
+// Fixtures below still describe progress with the old column names; the
+// adapter in makePrisma turns those into stage rows, so the code under test
+// runs its real stage path.
+const DEFAULT_STAGES: StageDef[] = FAB_STAGES.map((key, i) => ({ id: i + 1, name: key, weight: STAGE_WEIGHTS[key], seq: i + 1, active: true, legacy_key: key }))
+const legacyView = (p: Record<string, unknown> | null) => (p ? translateLegacyKeys(p, DEFAULT_STAGES) : null)
+const fabOf = (p: Record<string, unknown> | null) => computeFabPct(legacyView(p), DEFAULT_STAGES)
+const stageRowsOf = (p: Record<string, unknown> | null | undefined) =>
+  DEFAULT_STAGES.filter(st => Number(p?.[st.legacy_key as string] ?? 0) > 0).map(st => ({ stage_id: st.id, pct: Number(p?.[st.legacy_key as string]) }))
+const withStageRows = (a: any) => (a && typeof a === 'object' && 'progress' in a && !('stage_progress' in a) ? { ...a, stage_progress: stageRowsOf(a.progress) } : a)
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 // Shallow-merges each top-level module (bom_assembly_progress, etc.) so an
@@ -11,7 +23,9 @@ function makePrisma(overrides: Record<string, unknown> = {}) {
     project: { findUnique: jest.fn().mockResolvedValue({ id: 1, project_code: '0X220' }) },
     project_zone: { findFirst: jest.fn().mockResolvedValue({ id: 10, project_id: 1 }), findMany: jest.fn().mockResolvedValue([]) },
     bom_assembly: { findFirst: jest.fn(), findMany: jest.fn().mockResolvedValue([]) },
-    bom_assembly_progress: { upsert: jest.fn(), findUnique: jest.fn().mockResolvedValue(null) },
+    bom_assembly_progress: { upsert: jest.fn(), findUnique: jest.fn().mockResolvedValue(null) } as Record<string, any>,
+    bom_assembly_stage_progress: { upsert: jest.fn() } as Record<string, any>,
+    project_fab_stage: { findMany: jest.fn().mockResolvedValue(DEFAULT_STAGES) },
     progress_change_batch: { create: jest.fn().mockResolvedValue({ id: 1 }) },
     progress_change_entry: { createMany: jest.fn() },
     bom_dispatch: { findMany: jest.fn().mockResolvedValue([]) },
@@ -26,6 +40,31 @@ function makePrisma(overrides: Record<string, unknown> = {}) {
       : value
   }
   const prisma = merged as unknown as any
+  // Legacy-fixture adapter (test only): a mark's current row comes from
+  // findUnique as before; stage rows are derived from its old column names.
+  if (!prisma.bom_assembly_progress.findMany) {
+    prisma.bom_assembly_progress.findMany = jest.fn(async ({ where }: any) => {
+      const ids: number[] = where.assembly_id.in
+      const out: any[] = []
+      for (const id of ids) { const r = await prisma.bom_assembly_progress.findUnique({ where: { assembly_id: id } }); if (r) out.push({ assembly_id: id, ...r }) }
+      return out
+    })
+  }
+  if (!prisma.bom_assembly_stage_progress.findMany) {
+    prisma.bom_assembly_stage_progress.findMany = jest.fn(async ({ where }: any) => {
+      const rows = await prisma.bom_assembly_progress.findMany({ where })
+      return rows.flatMap((r: any) => stageRowsOf(r).map(sr => ({ assembly_id: r.assembly_id, ...sr })))
+    })
+  }
+  for (const m of ['findMany', 'findFirst'] as const) {
+    const orig = prisma.bom_assembly[m]
+    if (typeof orig === 'function') {
+      prisma.bom_assembly[m] = jest.fn(async (...args: any[]) => {
+        const r = await orig(...args)
+        return Array.isArray(r) ? r.map(withStageRows) : withStageRows(r)
+      })
+    }
+  }
   // Supports both the legacy array-of-promises form (still used by
   // bulkUpdateAssemblyProgress's older sibling calls, if any remain) and
   // the interactive callback form — `tx` is just the same mock prisma
@@ -59,73 +98,73 @@ describe('effectiveQty', () => {
 
 describe('computeFabPct', () => {
   it('no row = 0', () => {
-    expect(computeFabPct(null)).toBe(0)
+    expect(fabOf(null)).toBe(0)
   })
 
   it('single stage contributes exactly its weight', () => {
-    expect(computeFabPct({ ...EMPTY, cut: 100 })).toBe(10)
-    expect(computeFabPct({ ...EMPTY, weld1: 100 })).toBe(15)
-    expect(computeFabPct({ ...EMPTY, qc_final: 100 })).toBe(5)
+    expect(fabOf({ ...EMPTY, cut: 100 })).toBe(10)
+    expect(fabOf({ ...EMPTY, weld1: 100 })).toBe(15)
+    expect(fabOf({ ...EMPTY, 'stage:10': 100 })).toBe(5)
   })
 
   it('all stages at 100 = exactly 100 (weights sum to 100)', () => {
     const all100 = Object.fromEntries(FAB_STAGES.map(s => [s, 100]))
-    expect(computeFabPct({ ...EMPTY, ...all100 })).toBe(100)
+    expect(fabOf({ ...EMPTY, ...all100 })).toBe(100)
     expect(Object.values(STAGE_WEIGHTS).reduce((a, b) => a + b, 0)).toBe(100)
   })
 
   it('fractional stage values weight proportionally', () => {
     // weld1 at 50% of its 15 weight = 7.5
-    expect(computeFabPct({ ...EMPTY, weld1: 50 })).toBe(7.5)
+    expect(fabOf({ ...EMPTY, weld1: 50 })).toBe(7.5)
   })
 
   it('worked mixed example matches the Excel weight table', () => {
     // cut 100 (10) + buildup 100 (10) + weld1 100 (15) + fitup 50 (5) = 40
-    expect(computeFabPct({ ...EMPTY, cut: 100, buildup: 100, weld1: 100, fitup_drill: 50 })).toBe(40)
+    expect(fabOf({ ...EMPTY, cut: 100, buildup: 100, weld1: 100, fitup_drill: 50 })).toBe(40)
   })
 })
 
 describe('computeStatus — phase ladder + shade', () => {
   it('no row = notstart', () => {
-    expect(computeStatus(null, 4)).toEqual({ status: 'notstart', shade: 'light' })
+    expect(computeStatus(null, 4, fabOf(null))).toEqual({ status: 'notstart', shade: 'light' })
   })
 
   it('any fab progress = fabrication light; all stages done = fabrication dark', () => {
-    expect(computeStatus({ ...EMPTY, cut: 1 }, 4)).toEqual({ status: 'fabrication', shade: 'light' })
+    expect(computeStatus({ ...EMPTY, cut: 1 }, 4, fabOf({ ...EMPTY, cut: 1 }))).toEqual({ status: 'fabrication', shade: 'light' })
     const all100 = Object.fromEntries(FAB_STAGES.map(s => [s, 100]))
-    expect(computeStatus({ ...EMPTY, ...all100 }, 4)).toEqual({ status: 'fabrication', shade: 'dark' })
+    expect(computeStatus({ ...EMPTY, ...all100 }, 4, fabOf({ ...EMPTY, ...all100 }))).toEqual({ status: 'fabrication', shade: 'dark' })
   })
 
   it('partial load = load light; full load = load dark', () => {
-    expect(computeStatus({ ...EMPTY, loaded_pcs: 1 }, 4)).toEqual({ status: 'load', shade: 'light' })
-    expect(computeStatus({ ...EMPTY, loaded_pcs: 4 }, 4)).toEqual({ status: 'load', shade: 'dark' })
+    expect(computeStatus({ ...EMPTY, loaded_pcs: 1 }, 4, fabOf({ ...EMPTY, loaded_pcs: 1 }))).toEqual({ status: 'load', shade: 'light' })
+    expect(computeStatus({ ...EMPTY, loaded_pcs: 4 }, 4, fabOf({ ...EMPTY, loaded_pcs: 4 }))).toEqual({ status: 'load', shade: 'dark' })
   })
 
   it('partial erection = erection light; full erection = done', () => {
-    expect(computeStatus({ ...EMPTY, erected_pcs: 1 }, 4)).toEqual({ status: 'erection', shade: 'light' })
-    expect(computeStatus({ ...EMPTY, erected_pcs: 4 }, 4)).toEqual({ status: 'done', shade: 'light' })
+    expect(computeStatus({ ...EMPTY, erected_pcs: 1 }, 4, fabOf({ ...EMPTY, erected_pcs: 1 }))).toEqual({ status: 'erection', shade: 'light' })
+    expect(computeStatus({ ...EMPTY, erected_pcs: 4 }, 4, fabOf({ ...EMPTY, erected_pcs: 4 }))).toEqual({ status: 'done', shade: 'light' })
   })
 
   it('furthest phase wins — out-of-order entry is legal', () => {
     // erected with zero fab: still erection
-    expect(computeStatus({ ...EMPTY, erected_pcs: 1 }, 4).status).toBe('erection')
+    expect(computeStatus({ ...EMPTY, erected_pcs: 1 }, 4, fabOf({ ...EMPTY, erected_pcs: 1 })).status).toBe('erection')
     // loaded full + fab partial: load dark (load is further than fabrication)
-    expect(computeStatus({ ...EMPTY, cut: 50, loaded_pcs: 4 }, 4)).toEqual({ status: 'load', shade: 'dark' })
+    expect(computeStatus({ ...EMPTY, cut: 50, loaded_pcs: 4 }, 4, fabOf({ ...EMPTY, cut: 50, loaded_pcs: 4 }))).toEqual({ status: 'load', shade: 'dark' })
   })
 
   it('actual_load_date alone does NOT advance status — pcs are the phase signal', () => {
-    expect(computeStatus({ ...EMPTY, actual_load_date: D }, 4)).toEqual({ status: 'notstart', shade: 'light' })
+    expect(computeStatus({ ...EMPTY, actual_load_date: D }, 4, fabOf({ ...EMPTY, actual_load_date: D }))).toEqual({ status: 'notstart', shade: 'light' })
   })
 
   it('null qty behaves as one piece', () => {
-    expect(computeStatus({ ...EMPTY, loaded_pcs: 1 }, null)).toEqual({ status: 'load', shade: 'dark' })
-    expect(computeStatus({ ...EMPTY, erected_pcs: 1 }, null)).toEqual({ status: 'done', shade: 'light' })
+    expect(computeStatus({ ...EMPTY, loaded_pcs: 1 }, null, fabOf({ ...EMPTY, loaded_pcs: 1 }))).toEqual({ status: 'load', shade: 'dark' })
+    expect(computeStatus({ ...EMPTY, erected_pcs: 1 }, null, fabOf({ ...EMPTY, erected_pcs: 1 }))).toEqual({ status: 'done', shade: 'light' })
   })
 })
 
 describe('computePhases — independent per-phase pass + shade', () => {
   it('no row = every phase not passed; payment always reports dark shade regardless', () => {
-    expect(computePhases(null, 4)).toEqual({
+    expect(computePhases(null, 4, fabOf(null))).toEqual({
       fabrication: { passed: false, shade: 'light' },
       payment: { passed: false, shade: 'dark' },
       load: { passed: false, shade: 'light' },
@@ -134,33 +173,33 @@ describe('computePhases — independent per-phase pass + shade', () => {
   })
 
   it('fabrication: any progress = passed/light; all stages at 100 = passed/dark', () => {
-    expect(computePhases({ ...EMPTY, cut: 1 }, 4).fabrication).toEqual({ passed: true, shade: 'light' })
+    expect(computePhases({ ...EMPTY, cut: 1 }, 4, fabOf({ ...EMPTY, cut: 1 })).fabrication).toEqual({ passed: true, shade: 'light' })
     const all100 = Object.fromEntries(FAB_STAGES.map(s => [s, 100]))
-    expect(computePhases({ ...EMPTY, ...all100 }, 4).fabrication).toEqual({ passed: true, shade: 'dark' })
+    expect(computePhases({ ...EMPTY, ...all100 }, 4, fabOf({ ...EMPTY, ...all100 })).fabrication).toEqual({ passed: true, shade: 'dark' })
   })
 
   it('payment: only "Paid" counts as passed; no partial state', () => {
-    expect(computePhases({ ...EMPTY, payment_status: 'Paid' }, 4).payment).toEqual({ passed: true, shade: 'dark' })
-    expect(computePhases({ ...EMPTY, payment_status: 'Not Disbursed' }, 4).payment).toEqual({ passed: false, shade: 'dark' })
-    expect(computePhases({ ...EMPTY, payment_status: 'Disbursed' }, 4).payment).toEqual({ passed: false, shade: 'dark' })
+    expect(computePhases({ ...EMPTY, payment_status: 'Paid' }, 4, fabOf({ ...EMPTY, payment_status: 'Paid' })).payment).toEqual({ passed: true, shade: 'dark' })
+    expect(computePhases({ ...EMPTY, payment_status: 'Not Disbursed' }, 4, fabOf({ ...EMPTY, payment_status: 'Not Disbursed' })).payment).toEqual({ passed: false, shade: 'dark' })
+    expect(computePhases({ ...EMPTY, payment_status: 'Disbursed' }, 4, fabOf({ ...EMPTY, payment_status: 'Disbursed' })).payment).toEqual({ passed: false, shade: 'dark' })
   })
 
   it('load: partial pcs = passed/light; full pcs = passed/dark', () => {
-    expect(computePhases({ ...EMPTY, loaded_pcs: 1 }, 4).load).toEqual({ passed: true, shade: 'light' })
-    expect(computePhases({ ...EMPTY, loaded_pcs: 4 }, 4).load).toEqual({ passed: true, shade: 'dark' })
+    expect(computePhases({ ...EMPTY, loaded_pcs: 1 }, 4, fabOf({ ...EMPTY, loaded_pcs: 1 })).load).toEqual({ passed: true, shade: 'light' })
+    expect(computePhases({ ...EMPTY, loaded_pcs: 4 }, 4, fabOf({ ...EMPTY, loaded_pcs: 4 })).load).toEqual({ passed: true, shade: 'dark' })
   })
 
   it('erection: partial pcs = passed/light; full pcs = passed/dark — NOT folded into a "done" terminal state like computeStatus', () => {
-    expect(computePhases({ ...EMPTY, erected_pcs: 1 }, 4).erection).toEqual({ passed: true, shade: 'light' })
-    expect(computePhases({ ...EMPTY, erected_pcs: 4 }, 4).erection).toEqual({ passed: true, shade: 'dark' })
+    expect(computePhases({ ...EMPTY, erected_pcs: 1 }, 4, fabOf({ ...EMPTY, erected_pcs: 1 })).erection).toEqual({ passed: true, shade: 'light' })
+    expect(computePhases({ ...EMPTY, erected_pcs: 4 }, 4, fabOf({ ...EMPTY, erected_pcs: 4 })).erection).toEqual({ passed: true, shade: 'dark' })
   })
 
   it('phases are independent — mid-fabrication + paid, and fully-erected + unpaid, both hold true simultaneously', () => {
-    const midFabPaid = computePhases({ ...EMPTY, cut: 50, payment_status: 'Paid' }, 4)
+    const midFabPaid = computePhases({ ...EMPTY, cut: 50, payment_status: 'Paid' }, 4, fabOf({ ...EMPTY, cut: 50, payment_status: 'Paid' }))
     expect(midFabPaid.fabrication).toEqual({ passed: true, shade: 'light' })
     expect(midFabPaid.payment).toEqual({ passed: true, shade: 'dark' })
 
-    const erectedUnpaid = computePhases({ ...EMPTY, erected_pcs: 4, payment_status: 'Not Disbursed' }, 4)
+    const erectedUnpaid = computePhases({ ...EMPTY, erected_pcs: 4, payment_status: 'Not Disbursed' }, 4, fabOf({ ...EMPTY, erected_pcs: 4, payment_status: 'Not Disbursed' }))
     expect(erectedUnpaid.erection).toEqual({ passed: true, shade: 'dark' })
     expect(erectedUnpaid.payment).toEqual({ passed: false, shade: 'dark' })
   })
@@ -467,7 +506,7 @@ describe('getProjectRows', () => {
     expect(rows[0]).toMatchObject({
       assembly_id: 1, mark: 'TC-FB1', qty: 4,
       zone_id: 10, zone_code: 'Z1', zone_label: 'Zone 1',
-      cut: 100, buildup: 0,
+      'stage:1': 100, 'stage:2': 0,
       loaded_pcs: 2, erected_pcs: 0,
       erection_actual_finish_date: null, payment_status: 'Paid',
       fab_pct: 10, load_pct: 50, erect_pct: 0, payment_pct: 100,
@@ -486,7 +525,7 @@ describe('updateAssemblyProgress', () => {
   it('404s when the assembly belongs to a different project', async () => {
     const prisma = makePrisma({ bom_assembly: { findFirst: jest.fn().mockResolvedValue(null), findMany: jest.fn() } })
     const svc = new ProjectProgressService(prisma)
-    await expect(svc.updateAssemblyProgress('0X220', 999, { cut: 50 }, 1, 'admin')).rejects.toThrow(NotFoundException)
+    await expect(svc.updateAssemblyProgress('0X220', 999, { 'stage:1': 50 }, 1, 'admin')).rejects.toThrow(NotFoundException)
   })
 
   it('partial update — omitted fields stay undefined in the update clause', async () => {
@@ -496,13 +535,43 @@ describe('updateAssemblyProgress', () => {
       bom_assembly_progress: { upsert },
     })
     const svc = new ProjectProgressService(prisma)
-    await svc.updateAssemblyProgress('0X220', 1, { cut: 50 }, 1, 'admin')
+    await svc.updateAssemblyProgress('0X220', 1, { 'stage:1': 50 }, 1, 'admin')
 
-    const args = upsert.mock.calls[0][0]
-    expect(args.update.cut).toBe(50)
-    expect(args.update.buildup).toBeUndefined()
-    expect(args.update.loaded_pcs).toBeUndefined()
-    expect(args.update.plan_load_date).toBeUndefined()
+    // a stage-only edit writes exactly one stage row and no fixed row
+    expect(prisma.bom_assembly_stage_progress.upsert).toHaveBeenCalledTimes(1)
+    expect(prisma.bom_assembly_stage_progress.upsert.mock.calls[0][0].update.pct).toBe(50)
+    expect(upsert).not.toHaveBeenCalled()
+  })
+
+  it('logs a stage edit under its stage:<id> field', async () => {
+    const prisma = makePrisma({
+      bom_assembly: { findFirst: jest.fn().mockResolvedValue({ id: 1, qty: 4, dispatch: { project_id: 1 } }), findMany: jest.fn() },
+    })
+    await new ProjectProgressService(prisma).updateAssemblyProgress('0X220', 1, { 'stage:3': 40 }, 1, 'admin')
+    expect(prisma.progress_change_entry.createMany.mock.calls[0][0].data).toEqual([
+      { batch_id: 1, assembly_id: 1, field: 'stage:3', old_value: '0', new_value: '40' },
+    ])
+  })
+
+  it('rejects a stage id that is not an active stage of the project', async () => {
+    const prisma = makePrisma({
+      bom_assembly: { findFirst: jest.fn().mockResolvedValue({ id: 1, qty: 4, dispatch: { project_id: 1 } }), findMany: jest.fn() },
+      project_fab_stage: { findMany: jest.fn().mockResolvedValue([...DEFAULT_STAGES.slice(0, 9), { ...DEFAULT_STAGES[9], active: false }]) },
+    })
+    const svc = new ProjectProgressService(prisma)
+    await expect(svc.updateAssemblyProgress('0X220', 1, { 'stage:99': 40 }, 1, 'admin')).rejects.toThrow('Unknown fabrication stage')
+    await expect(svc.updateAssemblyProgress('0X220', 1, { 'stage:10': 40 }, 1, 'admin')).rejects.toThrow('Unknown fabrication stage')
+  })
+
+  it('a project with no stages yet takes no fab progress — other phases still save', async () => {
+    const prisma = makePrisma({
+      bom_assembly: { findFirst: jest.fn().mockResolvedValue({ id: 1, qty: 4, dispatch: { project_id: 1 } }), findMany: jest.fn() },
+      project_fab_stage: { findMany: jest.fn().mockResolvedValue([]) },
+    })
+    const svc = new ProjectProgressService(prisma)
+    await expect(svc.updateAssemblyProgress('0X220', 1, { 'stage:1': 40 }, 1, 'admin')).rejects.toThrow(/ยังไม่ได้ตั้งค่าขั้นตอนการผลิต/)
+    await svc.updateAssemblyProgress('0X220', 1, { loaded_pcs: 1 }, 1, 'admin')
+    expect(prisma.bom_assembly_progress.upsert).toHaveBeenCalled()
   })
 
   it('clamps percents to 0..100 with rounding (guards the "50"-for-0.5 typo class)', async () => {
@@ -512,12 +581,12 @@ describe('updateAssemblyProgress', () => {
       bom_assembly_progress: { upsert },
     })
     const svc = new ProjectProgressService(prisma)
-    await svc.updateAssemblyProgress('0X220', 1, { weld1: 5000, primer: -5, fireproof: 50.4 }, 1, 'admin')
+    await svc.updateAssemblyProgress('0X220', 1, { 'stage:3': 5000, 'stage:7': -5, 'stage:8': 50.4 }, 1, 'admin')
 
-    const args = upsert.mock.calls[0][0]
-    expect(args.update.weld1).toBe(100)
-    expect(args.update.primer).toBe(0)
-    expect(args.update.fireproof).toBe(50)
+    const pctOf = new Map(prisma.bom_assembly_stage_progress.upsert.mock.calls.map((c: any[]) => [c[0].create.stage_id, c[0].update.pct]))
+    expect(pctOf.get(3)).toBe(100)
+    expect(pctOf.get(7)).toBe(0)
+    expect(pctOf.get(8)).toBe(50)
   })
 
   it('clamps pcs to the assembly qty', async () => {
@@ -606,10 +675,10 @@ describe('updateAssemblyProgress', () => {
     })
     const prisma = makePrisma({
       bom_assembly: { findFirst: jest.fn().mockResolvedValue({ id: 1, qty: 4, dispatch: { project_id: 1 } }), findMany: jest.fn() },
-      bom_assembly_progress: { upsert },
+      bom_assembly_progress: { upsert, findUnique: jest.fn().mockResolvedValue({ ...EMPTY, loaded_pcs: 2, payment_status: 'Paid' }) },
     })
     const svc = new ProjectProgressService(prisma)
-    const result = await svc.updateAssemblyProgress('0X220', 1, { cut: 100 }, 1, 'admin')
+    const result = await svc.updateAssemblyProgress('0X220', 1, { 'stage:1': 100 }, 1, 'admin')
     expect(result).toMatchObject({
       fab_pct: 10, load_pct: 50, erect_pct: 0, payment_pct: 100,
       status: 'load', shade: 'light',
@@ -727,7 +796,7 @@ describe('bulkUpdateAssemblyProgress', () => {
     const result = await svc.bulkUpdateAssemblyProgress(
       '0X220',
       {
-        assembly_ids: [1, 2], cut: 100, plan_load_date: '2026-07-01', payment_status: 'Paid',
+        assembly_ids: [1, 2], 'stage:1': 100, plan_load_date: '2026-07-01', payment_status: 'Paid',
         fab_plan_finish_date: '2026-07-10', fab_actual_finish_date: '2026-07-15',
         erection_plan_finish_date: '2026-07-25', erection_actual_finish_date: '2026-08-01',
       },
@@ -737,8 +806,8 @@ describe('bulkUpdateAssemblyProgress', () => {
 
     expect(result).toEqual({ updated: 2 })
     expect(upsert).toHaveBeenCalledTimes(2)
+    expect(prisma.bom_assembly_stage_progress.upsert.mock.calls.map((c: any[]) => [c[0].create.assembly_id, c[0].update.pct])).toEqual([[1, 100], [2, 100]])
     for (const call of upsert.mock.calls) {
-      expect(call[0].update.cut).toBe(100)
       expect(call[0].update.plan_load_date).toEqual(new Date('2026-07-01'))
       expect(call[0].update.payment_status).toBe('Paid')
       expect(call[0].update.fab_plan_finish_date).toEqual(new Date('2026-07-10'))
@@ -776,14 +845,14 @@ describe('bulkUpdateAssemblyProgress', () => {
       bom_assembly_progress: { upsert },
     })
     const svc = new ProjectProgressService(prisma)
-    const result = await svc.bulkUpdateAssemblyProgress('0X220', { assembly_ids: [1, 999], qc_final: 100 }, 1, 'admin')
+    const result = await svc.bulkUpdateAssemblyProgress('0X220', { assembly_ids: [1, 999], 'stage:10': 100 }, 1, 'admin')
     expect(result).toEqual({ updated: 1 })
 
     const prismaEmpty = makePrisma({
       bom_assembly: { findMany: jest.fn().mockResolvedValue([]), findFirst: jest.fn() },
     })
     const svc2 = new ProjectProgressService(prismaEmpty)
-    expect(await svc2.bulkUpdateAssemblyProgress('0X220', { assembly_ids: [999], qc_final: 100 }, 1, 'admin')).toEqual({ updated: 0 })
+    expect(await svc2.bulkUpdateAssemblyProgress('0X220', { assembly_ids: [999], 'stage:10': 100 }, 1, 'admin')).toEqual({ updated: 0 })
   })
 })
 
@@ -796,12 +865,13 @@ describe('progress edits — department sections', () => {
     const prisma = makePrisma({
       bom_assembly: { findFirst: jest.fn().mockResolvedValue({ id: 1, qty: 4, dispatch: { project_id: 1 } }), findMany: jest.fn() },
       bom_assembly_progress: { upsert, findUnique: jest.fn().mockResolvedValue(current) },
+      bom_assembly_stage_progress: { upsert }, // one spy for "anything was written"
     })
     return { svc: new ProjectProgressService(prisma), upsert }
   }
 
   it.each([
-    ['BDP', { cut: 50 }],
+    ['BDP', { 'stage:1': 50 }],
     ['BCD', { payment_status: 'Paid' }],
     ['BSC', { loaded_pcs: 2, actual_load_date: '2026-07-01' }],
     ['BTC', { erected_pcs: 1, erection_actual_finish_date: '2026-08-01' }],
@@ -813,19 +883,19 @@ describe('progress edits — department sections', () => {
 
   it('BDP editing Erection is rejected and nothing is written', async () => {
     const { svc, upsert } = makeSingle()
-    await expect(svc.updateAssemblyProgress('0X220', 1, { cut: 50, erected_pcs: 1 }, 1, 'BDP')).rejects.toThrow(ForbiddenException)
+    await expect(svc.updateAssemblyProgress('0X220', 1, { 'stage:1': 50, erected_pcs: 1 }, 1, 'BDP')).rejects.toThrow(ForbiddenException)
     expect(upsert).not.toHaveBeenCalled()
   })
 
   it('a department with no section (BTE) cannot edit anything', async () => {
     const { svc, upsert } = makeSingle()
-    await expect(svc.updateAssemblyProgress('0X220', 1, { cut: 50 }, 1, 'BTE')).rejects.toThrow(ForbiddenException)
+    await expect(svc.updateAssemblyProgress('0X220', 1, { 'stage:1': 50 }, 1, 'BTE')).rejects.toThrow(ForbiddenException)
     expect(upsert).not.toHaveBeenCalled()
   })
 
   it('a field resent with its current value is not an edit (BDP resending erected_pcs unchanged is allowed)', async () => {
     const { svc, upsert } = makeSingle({ ...EMPTY, erected_pcs: 3 })
-    await svc.updateAssemblyProgress('0X220', 1, { cut: 50, erected_pcs: 3 }, 1, 'BDP')
+    await svc.updateAssemblyProgress('0X220', 1, { 'stage:1': 50, erected_pcs: 3 }, 1, 'BDP')
     expect(upsert).toHaveBeenCalled()
   })
 
@@ -836,7 +906,7 @@ describe('progress edits — department sections', () => {
       bom_assembly_progress: { upsert },
     })
     const svc = new ProjectProgressService(prisma)
-    await expect(svc.bulkUpdateAssemblyProgress('0X220', { assembly_ids: [1, 2], cut: 100, payment_status: 'Paid' }, 1, 'BDP'))
+    await expect(svc.bulkUpdateAssemblyProgress('0X220', { assembly_ids: [1, 2], 'stage:1': 100, payment_status: 'Paid' }, 1, 'BDP'))
       .rejects.toThrow(ForbiddenException)
     expect(upsert).not.toHaveBeenCalled()
   })

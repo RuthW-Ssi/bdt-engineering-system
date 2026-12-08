@@ -78,4 +78,8 @@ describe('assertDepartmentCanEdit', () => {
     expect(() => assertDepartmentCanEdit('BDP', ['stage:4', 'stage:99'])).not.toThrow()
     expect(() => assertDepartmentCanEdit('BCD', ['stage:4'])).not.toThrow()
   })
+
+  it('an old fixed-column name still counts as Fabrication (fails closed)', () => {
+    expect(() => assertDepartmentCanEdit('BSC', ['cut'])).toThrow(/Fabrication/)
+  })
 })
