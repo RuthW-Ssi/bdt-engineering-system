@@ -122,6 +122,7 @@ function describeStageChange(c: FabStageChange): string {
   const q = (v: string | null) => `“${v ?? ''}”`
   switch (c.action) {
     case 'apply_preset': return `Used preset ${q(c.new)}${c.old && c.old !== c.new ? ` (was ${q(c.old)})` : ''}`
+    case 'preset_update': return `Preset ${q(c.new)} was edited — stages updated`
     case 'add': return `Added stage ${q(c.new)}`
     case 'remove': return `Removed stage ${q(c.old)}`
     case 'restore': return `Brought back stage ${q(c.new)}`

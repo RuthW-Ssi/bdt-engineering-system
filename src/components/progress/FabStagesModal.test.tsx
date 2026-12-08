@@ -5,6 +5,7 @@ const applyPreset = { mutate: vi.fn(), isPending: false }
 const savePreset = { mutate: vi.fn(), isPending: false }
 const deletePreset = { mutate: vi.fn(), isPending: false }
 const preview = { mutate: vi.fn(), reset: vi.fn(), data: undefined as unknown, isPending: false, isSuccess: false }
+const previewUpdate = { mutate: vi.fn(), data: undefined as unknown, isPending: false }
 let fabStages: unknown
 let presets: unknown
 
@@ -16,13 +17,14 @@ vi.mock('../../hooks/useProjectProgress', () => ({
   useApplyFabPreset: () => applyPreset,
   useSaveFabPreset: () => savePreset,
   useDeleteFabPreset: () => deletePreset,
+  usePreviewFabPresetUpdate: () => previewUpdate,
 }))
 
 const STAGES = [
   { id: 1, name: 'Cut', weight: 40, seq: 1, active: true, legacy_key: null },
   { id: 2, name: 'Weld', weight: 60, seq: 2, active: true, legacy_key: null },
 ]
-const GALV = { id: 9, name: 'Warehouse — galvanized', used_by: 2, items: [{ name: 'cut', weight: 30, seq: 1 }, { name: 'Galvanize', weight: 70, seq: 2 }] }
+const GALV = { id: 9, name: 'Warehouse — galvanized', used_by: 2, projects: [] as string[], items: [{ name: 'cut', weight: 30, seq: 1 }, { name: 'Galvanize', weight: 70, seq: 2 }] }
 const weights = () => screen.getAllByLabelText('Weight') as HTMLInputElement[]
 
 beforeEach(() => { presets = { presets: [GALV], can_edit: true } })
@@ -37,12 +39,6 @@ describe('FabStagesModal — project side is read-only (option ข)', () => {
     expect(screen.queryByRole('button', { name: 'Save stages' })).toBeNull()
     expect(screen.queryByRole('button', { name: /Add stage/ })).toBeNull()
     expect(screen.queryByRole('button', { name: 'Save as new preset' })).toBeNull()
-  })
-
-  it('warns when the preset was edited after the project used it', () => {
-    fabStages = { stages: STAGES, can_edit: true, preset: { id: 9, name: 'Warehouse — galvanized', changed_since_applied: true } }
-    render(<FabStagesModal projectCode="0X999" onClose={() => {}} />)
-    expect(screen.getByText(/was edited after this project used it/)).toBeTruthy()
   })
 })
 
@@ -59,7 +55,7 @@ describe('FabStagesModal — presets', () => {
   it('Use for this project checks which marks drop, then applies only after the confirm', () => {
     fabStages = { stages: STAGES, can_edit: true, preset: null }
     render(<FabStagesModal projectCode="0X999" onClose={() => {}} />)
-    fireEvent.click(screen.getByRole('button', { name: /Warehouse — galvanized/ }))
+    fireEvent.click(screen.getByRole('button', { name: /^Warehouse — galvanized/ }))
     fireEvent.click(screen.getByRole('button', { name: 'Use for this project' }))
     expect(preview.mutate).toHaveBeenCalledWith(9)
     expect(applyPreset.mutate).not.toHaveBeenCalled()
@@ -70,7 +66,7 @@ describe('FabStagesModal — presets', () => {
   it('an edited preset must be saved before it can be used for the project', () => {
     fabStages = { stages: STAGES, can_edit: true, preset: null }
     render(<FabStagesModal projectCode="0X999" onClose={() => {}} />)
-    fireEvent.click(screen.getByRole('button', { name: /Warehouse — galvanized/ }))
+    fireEvent.click(screen.getByRole('button', { name: /^Warehouse — galvanized/ }))
     fireEvent.change(weights()[0], { target: { value: '20' } })
     fireEvent.change(weights()[1], { target: { value: '80' } })
     expect((screen.getByRole('button', { name: 'Use for this project' }) as HTMLButtonElement).disabled).toBe(true)
@@ -81,7 +77,7 @@ describe('FabStagesModal — presets', () => {
   it('a weight is capped at 100 as it is typed', () => {
     fabStages = { stages: STAGES, can_edit: true, preset: null }
     render(<FabStagesModal projectCode="0X999" onClose={() => {}} />)
-    fireEvent.click(screen.getByRole('button', { name: /Warehouse — galvanized/ }))
+    fireEvent.click(screen.getByRole('button', { name: /^Warehouse — galvanized/ }))
     fireEvent.change(weights()[0], { target: { value: '150' } })
     expect(weights()[0].value).toBe('100')
   })
@@ -103,9 +99,37 @@ describe('FabStagesModal — presets', () => {
   it('a user who cannot edit sees presets but no buttons that change anything', () => {
     fabStages = { stages: STAGES, can_edit: false, preset: null }
     render(<FabStagesModal projectCode="0X999" onClose={() => {}} />)
-    fireEvent.click(screen.getByRole('button', { name: /Warehouse — galvanized/ }))
+    fireEvent.click(screen.getByRole('button', { name: /^Warehouse — galvanized/ }))
     expect(screen.queryByRole('button', { name: 'Use for this project' })).toBeNull()
     expect(screen.queryByRole('button', { name: 'Delete preset' })).toBeNull()
     expect(screen.queryAllByLabelText('Weight')).toHaveLength(0)
+  })
+})
+
+describe('FabStagesModal — the preset this project already uses', () => {
+  it('unchanged since it was applied: no Use button, an "In use" label instead (also in the list)', () => {
+    fabStages = { stages: STAGES, can_edit: true, preset: { id: 9, name: 'Warehouse — galvanized', changed_since_applied: false } }
+    render(<FabStagesModal projectCode="0X999" onClose={() => {}} />)
+    expect(screen.getAllByText('In use').length).toBeGreaterThan(0) // marked in the left list
+    fireEvent.click(screen.getByRole('button', { name: /^Warehouse — galvanized/ }))
+    expect(screen.queryByRole('button', { name: 'Use for this project' })).toBeNull()
+    expect(screen.getByText('In use by this project')).toBeTruthy()
+  })
+
+  it('saving a preset that projects use asks first, listing each project, then saves', () => {
+    presets = { presets: [{ ...GALV, projects: ['0X240', '0X999'] }], can_edit: true }
+    fabStages = { stages: STAGES, can_edit: true, preset: { id: 9, name: 'Warehouse — galvanized', changed_since_applied: false } }
+    previewUpdate.data = { projects: [{ code: '0X240', dropping: [] }, { code: '0X999', dropping: [{ mark: 'B1', zone: 'Zone-A', from: 100, to: 70 }] }] }
+    render(<FabStagesModal projectCode="0X999" onClose={() => {}} />)
+    fireEvent.click(screen.getByRole('button', { name: /^Warehouse — galvanized/ }))
+    fireEvent.change(weights()[0], { target: { value: '20' } })
+    fireEvent.change(weights()[1], { target: { value: '80' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Save preset' }))
+    expect(previewUpdate.mutate).toHaveBeenCalled()
+    expect(savePreset.mutate).not.toHaveBeenCalled()
+    expect(screen.getByText(/1 mark at 100% will drop/)).toBeTruthy()
+    expect(screen.queryByRole('button', { name: 'Delete preset' })).toBeNull() // not while confirming a save
+    fireEvent.click(screen.getByRole('button', { name: 'Save and update 2 projects' }))
+    expect(savePreset.mutate.mock.calls[0][0]).toEqual({ id: 9, body: { name: 'Warehouse — galvanized', items: [{ name: 'cut', weight: 20 }, { name: 'Galvanize', weight: 80 }] } })
   })
 })

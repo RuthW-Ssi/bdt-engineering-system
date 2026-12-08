@@ -7,7 +7,7 @@ import {
   getProgressHistory, getProgressHistoryBatch, rollbackProgressBatch,
   previewProgressImport, confirmProgressImport,
   getFabStages, previewFabPreset, applyFabPreset, getFabStageHistory,
-  getFabPresets, createFabPreset, updateFabPreset, deleteFabPreset,
+  getFabPresets, createFabPreset, updateFabPreset, deleteFabPreset, previewFabPresetUpdate,
 } from '../api/projectProgress'
 import type { UpdateAssemblyProgressPayload, BulkUpdateAssemblyProgressPayload, FabPresetInput } from '../api/projectProgress'
 import { useEffect } from 'react'
@@ -244,9 +244,19 @@ export function useSaveFabPreset() {
   const qc = useQueryClient()
   return useMutation({
     mutationFn: ({ id, body }: { id?: number; body: FabPresetInput }) => (id != null ? updateFabPreset(id, body) : createFabPreset(body)),
-    onSuccess: () => { qc.invalidateQueries({ queryKey: ['fab-presets'] }) },
+    onSuccess: () => {
+      // Saving a preset updates every project using it — their stages, history and fab % too.
+      qc.invalidateQueries({ queryKey: ['fab-presets'] })
+      qc.invalidateQueries({ queryKey: ['fab-stages'] })
+      qc.invalidateQueries({ queryKey: ['fab-stage-history'] })
+      qc.invalidateQueries({ queryKey: ['project-progress'] })
+    },
     meta: { showGlobalErrorToast: true },
   })
+}
+
+export function usePreviewFabPresetUpdate() {
+  return useMutation({ mutationFn: ({ id, body }: { id: number; body: FabPresetInput }) => previewFabPresetUpdate(id, body) })
 }
 
 export function useDeleteFabPreset() {

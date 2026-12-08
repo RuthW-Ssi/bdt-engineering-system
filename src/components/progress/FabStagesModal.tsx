@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from 'react'
 import { X, ArrowUp, ArrowDown, Plus, Search } from 'lucide-react'
 import { toast } from 'sonner'
 import {
-  useFabStages, usePreviewFabPreset, useApplyFabPreset, useFabPresets, useSaveFabPreset, useDeleteFabPreset,
+  useFabStages, usePreviewFabPreset, useApplyFabPreset, useFabPresets, useSaveFabPreset, useDeleteFabPreset, usePreviewFabPresetUpdate,
 } from '../../hooks/useProjectProgress'
 import type { FabPreset } from '../../api/projectProgress'
 import {
@@ -144,6 +144,7 @@ export function FabStagesModal({ projectCode, onClose }: Props) {
   const applyPreset = useApplyFabPreset(projectCode)
   const savePreset = useSaveFabPreset()
   const deletePreset = useDeleteFabPreset()
+  const previewUpdate = usePreviewFabPresetUpdate()
 
   const canEdit = !!stagesQ.data?.can_edit
   const presets = useMemo(() => presetsQ.data?.presets ?? [], [presetsQ.data])
@@ -154,6 +155,8 @@ export function FabStagesModal({ projectCode, onClose }: Props) {
   const [confirmDelete, setConfirmDelete] = useState(false)
   // "Use for this project" waits here for the drop check + a confirm.
   const [pendingApply, setPendingApply] = useState<FabPreset | null>(null)
+  // Saving a preset that projects use waits here for a confirm (it updates them all).
+  const [pendingSave, setPendingSave] = useState(false)
 
   const projectRows = useMemo(() => stagesToRows(stagesQ.data?.stages ?? []), [stagesQ.data])
   const showPicker = sel.kind === 'project' && !projectRows.length
@@ -167,7 +170,7 @@ export function FabStagesModal({ projectCode, onClose }: Props) {
   const dropping = preview.data?.dropping ?? []
   useEffect(() => { if (!pendingApply) preview.reset() }, [pendingApply]) // eslint-disable-line react-hooks/exhaustive-deps
 
-  const select = (next: Sel) => { setSel(next); setPresetDraft(null); setConfirmDelete(false); setPendingApply(null) }
+  const select = (next: Sel) => { setSel(next); setPresetDraft(null); setConfirmDelete(false); setPendingApply(null); setPendingSave(false) }
   const startApply = (p: FabPreset) => { setPendingApply(p); preview.mutate(p.id) }
   const confirmApply = () => {
     if (!pendingApply) return
@@ -175,11 +178,22 @@ export function FabStagesModal({ projectCode, onClose }: Props) {
       onSuccess: () => { toast.success(`“${pendingApply.name}” is now ${projectCode}'s stage list`); select({ kind: 'project' }) },
     })
   }
-  const savePresetDraft = () => {
+  const draftBody = () => ({ name: draft.name.trim(), items: rowsToInput(draft.rows).map(({ name, weight }) => ({ name, weight })) })
+  const writePreset = () => {
     const id = sel.kind === 'preset' ? sel.id : null
-    savePreset.mutate({ id: id ?? undefined, body: { name: draft.name.trim(), items: rowsToInput(draft.rows).map(({ name, weight }) => ({ name, weight })) } }, {
-      onSuccess: saved => { toast.success('Preset saved'); setSel({ kind: 'preset', id: saved.id }); setPresetDraft(null) },
+    savePreset.mutate({ id: id ?? undefined, body: draftBody() }, {
+      onSuccess: saved => {
+        toast.success(saved.projects.length ? `Preset saved — ${saved.projects.length} project${saved.projects.length === 1 ? '' : 's'} updated` : 'Preset saved')
+        setSel({ kind: 'preset', id: saved.id }); setPresetDraft(null); setPendingSave(false)
+      },
     })
+  }
+  // A preset that projects use is saved only after a confirm showing what changes.
+  const savePresetDraft = () => {
+    if (selPreset && selPreset.projects.length) {
+      setPendingSave(true)
+      previewUpdate.mutate({ id: selPreset.id, body: draftBody() })
+    } else writePreset()
   }
   const removePreset = () => {
     if (!selPreset) return
@@ -187,6 +201,7 @@ export function FabStagesModal({ projectCode, onClose }: Props) {
   }
 
   const busy = applyPreset.isPending || savePreset.isPending || deletePreset.isPending
+  const inUseSelected = !!selPreset && inUse?.id === selPreset.id
   const shown = presets.filter(p => p.name.toLowerCase().includes(query.trim().toLowerCase()))
   const listItem = (on: boolean): React.CSSProperties => ({
     display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: 2, textAlign: 'left', padding: '9px 11px', borderRadius: 8,
@@ -227,7 +242,10 @@ export function FabStagesModal({ projectCode, onClose }: Props) {
               {shown.map(p => (
                 <button key={p.id} onClick={() => select({ kind: 'preset', id: p.id })} style={listItem(sel.kind === 'preset' && sel.id === p.id)}>
                   <span style={{ fontSize: 13.5, fontWeight: 600, color: '#1F1F1F' }}>{p.name}</span>
-                  <span style={{ fontSize: 11.5, color: '#6E6E6E' }}>{p.items.length} stages · used by {p.used_by}</span>
+                  <span style={{ fontSize: 11.5, color: '#6E6E6E' }}>
+                    {p.items.length} stages · used by {p.used_by}
+                    {inUse?.id === p.id && <span style={{ marginLeft: 6, fontSize: 10.5, fontWeight: 700, color: '#1E7B3C', background: '#E7F5EC', borderRadius: 999, padding: '1px 7px' }}>In use</span>}
+                  </span>
                 </button>
               ))}
               {sel.kind === 'preset' && sel.id == null && (
@@ -246,6 +264,27 @@ export function FabStagesModal({ projectCode, onClose }: Props) {
           <div style={{ flex: '999 1 420px', minWidth: 0, padding: '16px 22px', overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 10 }}>
             {stagesQ.isLoading || presetsQ.isLoading ? (
               <div style={{ padding: 24, textAlign: 'center', color: '#8E8E8E', fontSize: 13 }}>Loading…</div>
+            ) : pendingSave && selPreset ? (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                <div style={{ fontSize: 15, fontWeight: 600, color: '#1F1F1F' }}>Save “{draft.name.trim()}” and update {selPreset.projects.length} project{selPreset.projects.length === 1 ? '' : 's'}?</div>
+                <div style={{ fontSize: 12.5, color: '#555', lineHeight: 1.6 }}>
+                  Every project using this preset takes the new list at once. A stage with the same name keeps its progress; stages the preset no longer has are hidden (values kept).
+                </div>
+                {previewUpdate.isPending && <div style={{ fontSize: 12.5, color: '#8E8E8E' }}>Checking which marks change…</div>}
+                {previewUpdate.data?.projects.map(pr => (
+                  <div key={pr.code} style={{ border: '1px solid #EFEFEF', borderRadius: 8, padding: '9px 12px', fontSize: 12.5 }}>
+                    <b>{pr.code}</b>{' '}
+                    {pr.dropping.length
+                      ? <span style={{ color: '#92400E' }}>— {pr.dropping.length} mark{pr.dropping.length === 1 ? '' : 's'} at 100% will drop</span>
+                      : <span style={{ color: '#1E7B3C' }}>— no mark at 100% drops</span>}
+                    {pr.dropping.length > 0 && (
+                      <div style={{ maxHeight: 90, overflowY: 'auto', marginTop: 4, fontFamily: mono, fontSize: 11.5, color: '#92400E' }}>
+                        {pr.dropping.map(d => <div key={`${d.zone}-${d.mark}`}>• {d.zone} / {d.mark}: {d.from}% → {d.to}%</div>)}
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
             ) : pendingApply ? (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
                 <div style={{ fontSize: 15, fontWeight: 600, color: '#1F1F1F' }}>Use “{pendingApply.name}” for {projectCode}?</div>
@@ -276,21 +315,21 @@ export function FabStagesModal({ projectCode, onClose }: Props) {
                       To change them, edit a preset and press “Use for this project”.
                     </div>
                   </div>
-                  {inUse?.changed_since_applied && (
-                    <div style={{ background: '#FEF3C7', border: '1px solid #FDE68A', borderRadius: 8, padding: '9px 12px', fontSize: 12.5, color: '#92400E' }}>
-                      “{inUse.name}” was edited after this project used it. Open the preset and press “Use for this project” to take the changes.
-                    </div>
-                  )}
                   <StageEditor rows={projectRows} onChange={() => {}} disabled />
                 </>
               )
             ) : (
               <>
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                  <span style={{ fontSize: 10.5, fontWeight: 700, letterSpacing: '0.08em', color: '#6E6E6E' }}>PRESET</span>
+                  <span style={{ fontSize: 10.5, fontWeight: 700, letterSpacing: '0.08em', color: '#6E6E6E' }}>
+                    PRESET
+                    {inUseSelected && <span style={{ marginLeft: 8, letterSpacing: 0, color: '#1E7B3C', background: '#E7F5EC', borderRadius: 999, padding: '2px 8px' }}>In use by this project</span>}
+                  </span>
                   <input aria-label="Preset name" placeholder="Preset name" value={draft.name} disabled={!canEdit} maxLength={80}
                     onChange={e => setPresetDraft({ ...draft, name: e.target.value })} style={{ ...cell, height: 38, fontSize: 15, fontWeight: 600 }} />
-                  <span style={{ fontSize: 12, color: '#6E6E6E' }}>Editing a preset never changes projects that already used it.</span>
+                  <span style={{ fontSize: 12, color: '#6E6E6E' }}>
+                    {selPreset?.projects.length ? `Saving updates every project using it: ${selPreset.projects.join(', ')}.` : 'No project uses this preset yet.'}
+                  </span>
                 </div>
                 <StageEditor rows={draft.rows} onChange={rows => setPresetDraft({ ...draft, rows })} disabled={!canEdit} />
                 {confirmDelete && selPreset && (
@@ -306,9 +345,16 @@ export function FabStagesModal({ projectCode, onClose }: Props) {
         </div>
 
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '12px 22px', borderTop: '1px solid #EFEFEF' }}>
-          {canEdit && selPreset && !pendingApply && <button onClick={() => setConfirmDelete(true)} disabled={busy} style={{ ...btn, color: '#B42318', borderColor: '#F3C9CB' }}>Delete preset</button>}
+          {canEdit && selPreset && !pendingApply && !pendingSave && <button onClick={() => setConfirmDelete(true)} disabled={busy} style={{ ...btn, color: '#B42318', borderColor: '#F3C9CB' }}>Delete preset</button>}
           <span style={{ flexGrow: 1 }} />
-          {pendingApply ? (
+          {pendingSave ? (
+            <>
+              <button onClick={() => setPendingSave(false)} disabled={busy} style={btn}>Back</button>
+              <button onClick={writePreset} disabled={busy || previewUpdate.isPending} style={primary(!busy && !previewUpdate.isPending)}>
+                {savePreset.isPending ? 'Saving…' : `Save and update ${selPreset?.projects.length ?? 0} project${selPreset?.projects.length === 1 ? '' : 's'}`}
+              </button>
+            </>
+          ) : pendingApply ? (
             <>
               <button onClick={() => setPendingApply(null)} disabled={busy} style={btn}>Back</button>
               <button onClick={confirmApply} disabled={busy || preview.isPending} style={primary(!busy && !preview.isPending)}>
@@ -320,7 +366,7 @@ export function FabStagesModal({ projectCode, onClose }: Props) {
               <button onClick={onClose} disabled={busy} style={btn}>{canEdit ? 'Cancel' : 'Close'}</button>
               {canEdit && sel.kind === 'preset' && (
                 <>
-                  {selPreset && (
+                  {selPreset && !inUseSelected && (
                     <button onClick={() => startApply(selPreset)} disabled={busy || presetDirty}
                       title={presetDirty ? 'Save the preset first' : undefined}
                       style={{ ...btn, color: '#C8202A', borderColor: '#C8202A', fontWeight: 600, opacity: presetDirty ? 0.5 : 1 }}>Use for this project</button>
