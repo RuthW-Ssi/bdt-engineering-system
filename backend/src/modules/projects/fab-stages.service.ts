@@ -3,9 +3,11 @@ import { PrismaService } from '../../prisma/prisma.service'
 import { computeFabPct, loadProjectStages, toView, type StageDef } from './progress-store'
 
 // A project's fabrication stage list (2026-12-08, wiki project-fab-stages-plan):
-// read by everyone, saved by admin / BCD from the Fab stages modal.
+// read by everyone; changed only by admin / BCD applying a preset (option ข) —
+// the list itself is never edited in the project.
 export interface StageInput { id?: number; name: string; weight: number }
 export interface SaveStagesDto { stages: StageInput[] }
+export interface ApplyPresetDto { preset_id: number }
 
 export const canEditStages = (role: string | null | undefined) => role === 'admin' || (role ?? '').trim().toUpperCase() === 'BCD'
 const norm = (name: string) => name.trim().toLowerCase()
@@ -16,7 +18,37 @@ export class FabStagesService {
 
   async list(projectCode: string, role: string | null) {
     const project = await this.findProjectOrThrow(projectCode)
-    return { stages: await loadProjectStages(this.prisma, project.id), can_edit: canEditStages(role) }
+    const preset = project.fab_stage_preset_id != null
+      ? await this.prisma.fab_stage_preset.findUnique({ where: { id: project.fab_stage_preset_id } })
+      : null
+    return {
+      stages: await loadProjectStages(this.prisma, project.id),
+      can_edit: canEditStages(role),
+      // Which preset the stages came from; flagged when it was edited after being applied.
+      preset: preset
+        ? { id: preset.id, name: preset.name, changed_since_applied: !!project.fab_preset_applied_at && preset.write_date > project.fab_preset_applied_at }
+        : null,
+    }
+  }
+
+  // "Use for this project", read-only: the marks the preset would drop below 100.
+  async previewPreset(projectCode: string, dto: ApplyPresetDto) {
+    const project = await this.findProjectOrThrow(projectCode)
+    const preset = await this.findPresetOrThrow(dto?.preset_id)
+    return this.preview(projectCode, { stages: presetRows(preset.items, await loadProjectStages(this.prisma, project.id)) })
+  }
+
+  // "Use for this project": the preset's list, matched by name (same-name
+  // stages keep their id and progress), and the project remembers the preset.
+  async applyPreset(projectCode: string, dto: ApplyPresetDto, userId: number, role: string | null): Promise<StageDef[]> {
+    if (!canEditStages(role)) throw new ForbiddenException('Only admin / BCD can change the fabrication stages')
+    const project = await this.findProjectOrThrow(projectCode)
+    const preset = await this.findPresetOrThrow(dto?.preset_id)
+    const current = await loadProjectStages(this.prisma, project.id)
+    const before = project.fab_stage_preset_id != null && project.fab_stage_preset_id !== preset.id
+      ? (await this.prisma.fab_stage_preset.findUnique({ where: { id: project.fab_stage_preset_id } }))?.name ?? null
+      : project.fab_stage_preset_id === preset.id ? preset.name : null
+    return this.save(projectCode, { stages: presetRows(preset.items, current) }, userId, role, { id: preset.id, name: preset.name, before })
   }
 
   // Marks at 100% today that the proposed list would drop below 100 — the
@@ -41,7 +73,10 @@ export class FabStagesService {
     return { dropping }
   }
 
-  async save(projectCode: string, dto: SaveStagesDto, userId: number, role: string | null): Promise<StageDef[]> {
+  // Writes a whole list. Not exposed over HTTP (projects change stages only by
+  // applying a preset); `applied` links the project to that preset.
+  async save(projectCode: string, dto: SaveStagesDto, userId: number, role: string | null,
+    applied?: { id: number; name: string; before: string | null }): Promise<StageDef[]> {
     if (!canEditStages(role)) throw new ForbiddenException('Only admin / BCD can change the fabrication stages')
     const project = await this.findProjectOrThrow(projectCode)
     const rows = validateStageList(dto)
@@ -78,11 +113,43 @@ export class FabStagesService {
         await tx.project_fab_stage.update({ where: { id: s.id }, data: { active: false, write_uid: userId, write_date: new Date() } })
         changes.push({ stage_id: s.id, action: 'remove', old_value: s.name, new_value: null })
       }
+      if (applied) {
+        await tx.project.update({ where: { id: project.id }, data: { fab_stage_preset_id: applied.id, fab_preset_applied_at: new Date() } })
+        changes.unshift({ stage_id: null, action: 'apply_preset', old_value: applied.before, new_value: applied.name })
+      }
       if (changes.length) {
         await tx.project_fab_stage_change.createMany({ data: changes.map(c => ({ ...c, project_id: project.id, create_uid: userId })) })
       }
       return loadProjectStages(tx, project.id)
     })
+  }
+
+  // The stage list's own history (apply preset / add / remove / …), newest first.
+  async history(projectCode: string) {
+    const project = await this.findProjectOrThrow(projectCode)
+    const [changes, stages] = await Promise.all([
+      this.prisma.project_fab_stage_change.findMany({ where: { project_id: project.id }, orderBy: [{ create_date: 'desc' }, { id: 'desc' }] }),
+      loadProjectStages(this.prisma, project.id),
+    ])
+    const users = await this.prisma.res_users.findMany({ where: { id: { in: [...new Set(changes.map(c => c.create_uid))] } }, select: { id: true, name: true } })
+    const nameOf = new Map(users.map(u => [u.id, u.name]))
+    return changes.map(c => ({
+      id: c.id,
+      action: c.action,
+      stage: c.stage_id != null ? stages.find(s => s.id === c.stage_id)?.name ?? null : null,
+      old: c.old_value,
+      new: c.new_value,
+      by: nameOf.get(c.create_uid) ?? `#${c.create_uid}`,
+      at: c.create_date,
+    }))
+  }
+
+  private async findPresetOrThrow(id: unknown) {
+    const preset = Number.isInteger(id)
+      ? await this.prisma.fab_stage_preset.findUnique({ where: { id: id as number }, include: { items: { orderBy: { seq: 'asc' } } } })
+      : null
+    if (!preset) throw new NotFoundException(`Preset ${String(id)} not found`)
+    return preset
   }
 
   private async findProjectOrThrow(projectCode: string) {
@@ -127,5 +194,15 @@ function resolveIds(rows: StageInput[], existing: StageDef[]): StageInput[] {
     if (!removed) return r
     claimed.add(removed.id)
     return { ...r, id: removed.id }
+  })
+}
+
+// A preset's items as a list for this project: a stage the project already has
+// (same name, case-insensitive) keeps its id — and so its progress.
+function presetRows(items: { name: string; weight: number; seq: number }[], current: StageDef[]): StageInput[] {
+  const active = new Map(current.filter(s => s.active).map(s => [norm(s.name), s.id]))
+  return [...items].sort((a, b) => a.seq - b.seq).map(i => {
+    const id = active.get(norm(i.name))
+    return id != null ? { id, name: i.name, weight: i.weight } : { name: i.name, weight: i.weight }
   })
 }

@@ -11,7 +11,7 @@ import { ProjectProgressService, UpdateAssemblyProgressDto, BulkUpdateAssemblyPr
 import { ProgressExportService } from './progress-export.service'
 import { ProgressHistoryService } from './progress-history.service'
 import { ProgressImportService } from './progress-import.service'
-import { FabStagesService, type SaveStagesDto } from './fab-stages.service'
+import { FabStagesService, type ApplyPresetDto } from './fab-stages.service'
 import { CreateProjectDto } from './dto/create-project.dto'
 import { UpdateProjectDto } from './dto/update-project.dto'
 import { QueryProjectDto } from './dto/query-project.dto'
@@ -56,7 +56,7 @@ export class ProjectsController {
   // segment counts differ so there is no actual conflict either way.
 
   // Per-project fabrication stages (2026-12-08) — read by everyone who can
-  // see progress, saved by admin / BCD (checked in the service).
+  // see progress; changed only by admin / BCD applying a preset (option ข).
   @Get(':project_code/fab-stages')
   @CustomerAccessible()
   @RequiresPermission('project-tracking', 'view')
@@ -65,18 +65,25 @@ export class ProjectsController {
     return this.fabStagesSvc.list(code, await this.progressSvc.departmentOf(user.sub))
   }
 
+  @Get(':project_code/fab-stages/history')
+  @RequiresPermission('project-tracking', 'view')
+  @ApiOperation({ summary: 'Changes to the project stage list (apply preset, add, remove, …), newest first' })
+  getFabStageHistory(@Param('project_code') code: string) {
+    return this.fabStagesSvc.history(code)
+  }
+
   @Post(':project_code/fab-stages/preview')
   @RequiresPermission('project-tracking', 'view')
-  @ApiOperation({ summary: 'Marks at 100% today that a proposed stage list would drop below 100 — no writes' })
-  previewFabStages(@Param('project_code') code: string, @Body() dto: SaveStagesDto) {
-    return this.fabStagesSvc.preview(code, dto)
+  @ApiOperation({ summary: 'Marks at 100% today that applying a preset would drop below 100 — no writes' })
+  previewFabStages(@Param('project_code') code: string, @Body() dto: ApplyPresetDto) {
+    return this.fabStagesSvc.previewPreset(code, dto)
   }
 
   @Put(':project_code/fab-stages')
   @RequiresPermission('project-tracking', 'update')
-  @ApiOperation({ summary: 'Replace the project stage list (rename / weight / reorder / add / remove / restore by name); weights must total 100' })
-  async saveFabStages(@Param('project_code') code: string, @Body() dto: SaveStagesDto, @CurrentUser() user: JwtPayload) {
-    return this.fabStagesSvc.save(code, dto, user.sub, await this.progressSvc.departmentOf(user.sub))
+  @ApiOperation({ summary: "Use a preset for this project: its stages replace the project's (same-name stages keep their data)" })
+  async applyFabPreset(@Param('project_code') code: string, @Body() dto: ApplyPresetDto, @CurrentUser() user: JwtPayload) {
+    return this.fabStagesSvc.applyPreset(code, dto, user.sub, await this.progressSvc.departmentOf(user.sub))
   }
 
   @Get(':project_code/progress/overview')

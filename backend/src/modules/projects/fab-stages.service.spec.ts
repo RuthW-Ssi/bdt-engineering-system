@@ -5,16 +5,26 @@ import { FabStagesService } from './fab-stages.service'
 
 const S = (id: number, name: string, weight: number, seq: number, active = true) => ({ id, name, weight, seq, active, legacy_key: null })
 
-function makePrisma(stages: any[], assemblies: any[] = []) {
-  const db = { stages: stages.map(s => ({ ...s })), changes: [] as any[], nextId: 100 }
+function makePrisma(stages: any[], assemblies: any[] = [], presets: any[] = [], project: any = {}) {
+  const db = { stages: stages.map(s => ({ ...s })), changes: [] as any[], nextId: 100, project: { id: 1, project_code: '0X999', fab_stage_preset_id: null, fab_preset_applied_at: null, ...project } }
   const prisma: any = {
-    project: { findUnique: jest.fn().mockResolvedValue({ id: 1, project_code: '0X999' }) },
+    project: {
+      findUnique: jest.fn(async () => ({ ...db.project })),
+      update: jest.fn(async ({ data }: any) => Object.assign(db.project, data)),
+    },
+    fab_stage_preset: {
+      findUnique: jest.fn(async ({ where }: any) => presets.find(p => p.id === where.id) ?? null),
+    },
     project_fab_stage: {
       findMany: jest.fn(async () => db.stages.map(s => ({ ...s })).sort((a, b) => a.seq - b.seq || a.id - b.id)),
       update: jest.fn(async ({ where, data }: any) => Object.assign(db.stages.find(s => s.id === where.id), data)),
       create: jest.fn(async ({ data }: any) => { const row = { id: db.nextId++, legacy_key: null, active: true, ...data }; db.stages.push(row); return row }),
     },
-    project_fab_stage_change: { createMany: jest.fn(async ({ data }: any) => { db.changes.push(...data) }) },
+    project_fab_stage_change: {
+      createMany: jest.fn(async ({ data }: any) => { db.changes.push(...data) }),
+      findMany: jest.fn(async () => db.changes.map((c, i) => ({ id: i + 1, create_date: new Date('2026-12-08T06:00:00Z'), ...c })).reverse()),
+    },
+    res_users: { findMany: jest.fn().mockResolvedValue([{ id: 7, name: 'Tao' }]) },
     bom_assembly: { findMany: jest.fn().mockResolvedValue(assemblies) },
   }
   prisma.$transaction = jest.fn((fn: any) => fn(prisma))
@@ -23,10 +33,12 @@ function makePrisma(stages: any[], assemblies: any[] = []) {
 
 const BODY = (rows: [number | undefined, string, number][]) => ({ stages: rows.map(([id, name, weight]) => ({ ...(id ? { id } : {}), name, weight })) })
 
+const GALV = { id: 9, name: 'Galvanized', write_date: new Date('2026-12-08T05:00:00Z'), items: [{ name: 'cut', weight: 30, seq: 1 }, { name: 'Galvanize', weight: 70, seq: 2 }] }
+
 describe('FabStagesService.list', () => {
   it('returns every stage (removed ones too) and whether this user may edit', async () => {
     const { svc } = makePrisma([S(1, 'Cut', 100, 1), S(2, 'Old', 0, 2, false)])
-    expect(await svc.list('0X999', 'BCD')).toEqual({ stages: [S(1, 'Cut', 100, 1), S(2, 'Old', 0, 2, false)], can_edit: true })
+    expect(await svc.list('0X999', 'BCD')).toEqual({ stages: [S(1, 'Cut', 100, 1), S(2, 'Old', 0, 2, false)], can_edit: true, preset: null })
     expect((await svc.list('0X999', 'admin')).can_edit).toBe(true)
     expect((await svc.list('0X999', 'BDP')).can_edit).toBe(false)
   })
@@ -114,5 +126,46 @@ describe('FabStagesService.preview', () => {
     ])
     const r = await svc.preview('0X999', BODY([[1, 'Cut', 70], [undefined, 'Galvanize', 30]]))
     expect(r.dropping).toEqual([])
+  })
+})
+
+describe('FabStagesService — stages come from a preset (option ข)', () => {
+  it('list names the preset in use and flags a preset edited after it was applied', async () => {
+    const applied = new Date('2026-12-08T04:00:00Z')
+    const { svc } = makePrisma([S(1, 'cut', 30, 1)], [], [GALV], { fab_stage_preset_id: 9, fab_preset_applied_at: applied })
+    expect((await svc.list('0X999', 'BCD')).preset).toEqual({ id: 9, name: 'Galvanized', changed_since_applied: true })
+  })
+
+  it('applying a preset keeps a same-name stage (id + data), adds the rest, removes what it lacks, and links the project', async () => {
+    const { svc, db } = makePrisma([S(1, 'Cut', 50, 1), S(2, 'Paint', 50, 2)], [], [GALV])
+    const saved = await svc.applyPreset('0X999', { preset_id: 9 }, 7, 'BCD')
+    expect(saved.filter(s => s.active).map(s => [s.id, s.name, s.weight])).toEqual([[1, 'cut', 30], [100, 'Galvanize', 70]])
+    expect(db.stages.find(s => s.id === 2)).toMatchObject({ active: false })
+    expect(db.project).toMatchObject({ fab_stage_preset_id: 9 })
+    expect(db.project.fab_preset_applied_at).toBeInstanceOf(Date)
+    expect(db.changes.map(c => c.action)).toEqual(expect.arrayContaining(['apply_preset', 'add', 'remove']))
+    expect(db.changes.find(c => c.action === 'apply_preset')).toMatchObject({ old_value: null, new_value: 'Galvanized' })
+  })
+
+  it('only admin / BCD may apply; an unknown preset is a 404', async () => {
+    const { svc } = makePrisma([], [], [GALV])
+    await expect(svc.applyPreset('0X999', { preset_id: 9 }, 7, 'BDP')).rejects.toThrow(ForbiddenException)
+    await expect(svc.applyPreset('0X999', { preset_id: 404 }, 7, 'admin')).rejects.toThrow('Preset 404 not found')
+  })
+
+  it('preview by preset lists the marks at 100% that would drop', async () => {
+    const asm = { id: 10, assembly_mark: 'B1', progress: null, stage_progress: [{ stage_id: 1, pct: 100 }], dispatch: { zone: { label: 'Zone-A' } } }
+    const { svc } = makePrisma([S(1, 'Cut', 100, 1)], [asm], [GALV])
+    expect((await svc.previewPreset('0X999', { preset_id: 9 })).dropping).toEqual([{ mark: 'B1', zone: 'Zone-A', from: 100, to: 30 }])
+  })
+})
+
+describe('FabStagesService.history', () => {
+  it('lists stage-list changes newest first, with who, the stage name and old → new', async () => {
+    const { svc } = makePrisma([S(1, 'Cut', 50, 1), S(2, 'Paint', 50, 2)], [], [GALV])
+    await svc.applyPreset('0X999', { preset_id: 9 }, 7, 'admin')
+    const h = await svc.history('0X999')
+    expect(h[h.length - 1]).toMatchObject({ action: 'apply_preset', stage: null, old: null, new: 'Galvanized', by: 'Tao' })
+    expect(h).toEqual(expect.arrayContaining([expect.objectContaining({ action: 'remove', stage: 'Paint', old: 'Paint', new: null, by: 'Tao' })]))
   })
 })

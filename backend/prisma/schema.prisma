@@ -342,6 +342,11 @@ model project {
   drawings                drawing[]
   progress_change_batches progress_change_batch[]
   fab_stages              project_fab_stage[]
+  // The preset its stages came from (stages are only changed by applying a
+  // preset, 2026-12-08) and when — the modal warns if the preset changed since.
+  fab_stage_preset_id     Int?
+  fab_stage_preset        fab_stage_preset?       @relation(fields: [fab_stage_preset_id], references: [id], onDelete: SetNull)
+  fab_preset_applied_at   DateTime?               @db.Timestamptz
   part_mos                manufacturing_order[]   @relation("ProjectPartMos")
   cutting_plans           cutting_plan_upload[]   @relation("ProjectCuttingPlans")
 }
@@ -2569,6 +2574,7 @@ model fab_stage_preset {
   write_uid   Int
   write_date  DateTime                @default(now()) @db.Timestamptz
   items       fab_stage_preset_item[]
+  projects    project[]
 }
 
 model fab_stage_preset_item {
