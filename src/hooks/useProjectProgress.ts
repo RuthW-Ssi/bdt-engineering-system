@@ -7,8 +7,9 @@ import {
   getProgressHistory, getProgressHistoryBatch, rollbackProgressBatch,
   previewProgressImport, confirmProgressImport,
   getFabStages, previewFabStages, saveFabStages,
+  getFabPresets, createFabPreset, updateFabPreset, deleteFabPreset,
 } from '../api/projectProgress'
-import type { UpdateAssemblyProgressPayload, BulkUpdateAssemblyProgressPayload, FabStageInput } from '../api/projectProgress'
+import type { UpdateAssemblyProgressPayload, BulkUpdateAssemblyProgressPayload, FabStageInput, FabPresetInput } from '../api/projectProgress'
 import { useEffect } from 'react'
 import { setStageLabels } from '../lib/fabStageLabels'
 
@@ -224,6 +225,29 @@ export function useSaveFabStages(projectCode: string | undefined) {
       qc.invalidateQueries({ queryKey: ['fab-stages', projectCode] })
       qc.invalidateQueries({ queryKey: ['project-progress'] })
     },
+    meta: { showGlobalErrorToast: true },
+  })
+}
+
+// Fabrication stage presets — shared by every project.
+export function useFabPresets() {
+  return useQuery({ queryKey: ['fab-presets'], queryFn: getFabPresets })
+}
+
+export function useSaveFabPreset() {
+  const qc = useQueryClient()
+  return useMutation({
+    mutationFn: ({ id, body }: { id?: number; body: FabPresetInput }) => (id != null ? updateFabPreset(id, body) : createFabPreset(body)),
+    onSuccess: () => { qc.invalidateQueries({ queryKey: ['fab-presets'] }) },
+    meta: { showGlobalErrorToast: true },
+  })
+}
+
+export function useDeleteFabPreset() {
+  const qc = useQueryClient()
+  return useMutation({
+    mutationFn: (id: number) => deleteFabPreset(id),
+    onSuccess: () => { qc.invalidateQueries({ queryKey: ['fab-presets'] }) },
     meta: { showGlobalErrorToast: true },
   })
 }

@@ -38,6 +38,23 @@ export async function saveFabStages(projectCode: string, stages: FabStageInput[]
   return (await apiClient.put(`/projects/${projectCode}/fab-stages`, { stages })).data
 }
 
+export interface FabPreset { id: number; name: string; items: { name: string; weight: number; seq: number }[]; used_by: number }
+export interface FabPresetsResponse { presets: FabPreset[]; can_edit: boolean }
+export interface FabPresetInput { name: string; items: { name: string; weight: number }[] }
+
+export async function getFabPresets(): Promise<FabPresetsResponse> {
+  return (await apiClient.get('/fab-stage-presets')).data
+}
+export async function createFabPreset(body: FabPresetInput): Promise<FabPreset> {
+  return (await apiClient.post('/fab-stage-presets', body)).data
+}
+export async function updateFabPreset(id: number, body: FabPresetInput): Promise<FabPreset> {
+  return (await apiClient.put(`/fab-stage-presets/${id}`, body)).data
+}
+export async function deleteFabPreset(id: number): Promise<{ deleted: true }> {
+  return (await apiClient.delete(`/fab-stage-presets/${id}`)).data
+}
+
 export interface ProgressZoneRow extends StageFields {
   assembly_id: number
   mark: string
