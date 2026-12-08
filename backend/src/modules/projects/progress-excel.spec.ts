@@ -1,4 +1,4 @@
-import { PROGRESS_EXPORT_COLUMNS, sanitizeSheetNames, META_SHEET_NAME, computeColumnGroups, HEADER_ROWS, DATA_START_ROW } from './progress-excel'
+import { PROGRESS_EXPORT_COLUMNS, sanitizeSheetNames, META_SHEET_NAME, computeColumnGroups, HEADER_ROWS, DATA_START_ROW, buildProgressColumns, computeProgressMetrics } from './progress-excel'
 
 describe('PROGRESS_EXPORT_COLUMNS', () => {
   it('has exactly 35 columns in the documented order', () => {
@@ -76,5 +76,31 @@ describe('sanitizeSheetNames', () => {
 describe('META_SHEET_NAME', () => {
   it('is the literal "_meta" (import validates against this exact name)', () => {
     expect(META_SHEET_NAME).toBe('_meta')
+  })
+})
+
+// Per-project fabrication stages (2026-12-08): the file's Fabrication columns
+// are the project's own active stages.
+describe('buildProgressColumns', () => {
+  const st = (id: number, name: string, weight: number, seq: number, active = true) => ({ id, name, weight, seq, active, legacy_key: null })
+
+  it('puts the active stages, in order, where the fixed fab columns were', () => {
+    const cols = buildProgressColumns([st(5, 'Galvanize', 70, 2), st(4, 'Cut', 30, 1), st(6, 'Old', 0, 3, false)])
+    const fab = cols.filter(c => c.kind === 'fab_stage')
+    expect(fab.map(c => [c.header, c.field, c.group])).toEqual([['Cut', 'stage:4', 'fabrication'], ['Galvanize', 'stage:5', 'fabrication']])
+    expect(cols).toHaveLength(PROGRESS_EXPORT_COLUMNS.length - 10 + 2)
+    expect(cols[cols.findIndex(c => c.kind === 'fab_stage') - 1].header).toBe('HEIGHT (mm)')
+    expect(cols[cols.findIndex(c => c.field === 'fab_plan_finish_date') - 1].header).toBe('Galvanize')
+  })
+
+  it('group ranges follow the columns they are given', () => {
+    const cols = buildProgressColumns([st(4, 'Cut', 100, 1)])
+    expect(computeColumnGroups(cols).find(g => g.group === 'fabrication')).toMatchObject({ startCol: 11, endCol: 13 }) // Cut, Plan, Actual
+  })
+
+  it('fab % in the file uses the project stage weights', () => {
+    const stages = [st(4, 'Cut', 30, 1), st(5, 'Galvanize', 70, 2)]
+    const m = computeProgressMetrics({ weight_kg: 10, qty: 1 }, { 'stage:4': 100, 'stage:5': 50 }, 10, stages)
+    expect(m.fab_overall_pct).toBe(65)
   })
 })

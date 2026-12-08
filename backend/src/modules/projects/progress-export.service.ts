@@ -1,8 +1,8 @@
-import { Injectable, NotFoundException } from '@nestjs/common'
+import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common'
 import * as ExcelJS from 'exceljs'
 import { PrismaService } from '../../prisma/prisma.service'
 import {
-  PROGRESS_EXPORT_COLUMNS, META_SHEET_NAME, sanitizeSheetNames,
+  META_SHEET_NAME, sanitizeSheetNames, buildProgressColumns, type ProgressColumnSpec,
   computeColumnGroups, HEADER_ROWS, DATA_START_ROW, GROUP_RESPONSIBLE_LABELS,
   EDITABLE_FILL, isEditableColumn, computeProgressMetrics, zoneTotalWeightKg,
   type ProgressComputedKind,
@@ -55,6 +55,7 @@ function colLetter(n: number): string {
 }
 
 import { PAYMENT_STATUSES, type PaymentStatus } from './progress-shared'
+import { NO_STAGES_MESSAGE, loadProjectStages, toView, type StageDef } from './progress-store'
 
 interface AssemblyRow {
   assembly_mark: string
@@ -83,6 +84,10 @@ export class ProgressExportService {
       select: { id: true, label: true },
     })
     const sheetNames = sanitizeSheetNames(zones.map(z => z.label))
+    // The Fabrication columns are the project's own stages (2026-12-08).
+    const stages = await loadProjectStages(this.prisma, project.id)
+    if (!stages.some(s => s.active)) throw new BadRequestException(NO_STAGES_MESSAGE)
+    const columns = buildProgressColumns(stages)
 
     const assemblies = await this.prisma.bom_assembly.findMany({
       where: { status: 'ACTIVE', dispatch: { project_id: project.id } },
@@ -91,9 +96,14 @@ export class ProgressExportService {
         assembly_mark: true, name: true, weight_kg: true, qty: true,
         surface_area_m2: true, length_mm: true, width_mm: true, height_mm: true,
         progress: true,
+        stage_progress: { select: { stage_id: true, pct: true } },
         dispatch: { select: { zone_id: true } },
       },
     })
+    // One field map per mark: fixed fields + `stage:<id>` values.
+    for (const a of assemblies as unknown as { progress: Record<string, unknown> | null; stage_progress: { stage_id: number; pct: number }[] }[]) {
+      a.progress = toView(a.progress, a.stage_progress)
+    }
 
     const workbook = new ExcelJS.Workbook()
 
@@ -105,21 +115,25 @@ export class ProgressExportService {
     // Thai time (UTC+7, no DST) — UTC dated a 06:00 export as the day before.
     const local = new Date(Date.now() + 7 * 3600_000).toISOString() // 2026-12-04T14:30:05.123Z, read as +07:00
     meta.addRow(['exported_at', `${local.slice(0, 19)}+07:00`])
+    // Which stages the file was made with — import refuses it once they change.
+    const activeStages = stages.filter(s => s.active).sort((a, b) => a.seq - b.seq || a.id - b.id)
+    meta.addRow(['fab_stages', activeStages.map(s => s.id).join(',')])
+    meta.addRow(['fab_weights', activeStages.map(s => s.weight).join(',')]) // a weight change alone doesn't block the import
 
-    const paymentColIndex = PROGRESS_EXPORT_COLUMNS.findIndex(c => c.field === 'payment_status') + 1 // 1-indexed
+    const paymentColIndex = columns.findIndex(c => c.field === 'payment_status') + 1 // 1-indexed
 
     zones.forEach((zone, i) => {
       const sheet = workbook.addWorksheet(sheetNames[i])
-      PROGRESS_EXPORT_COLUMNS.forEach((_, colIdx) => { sheet.getColumn(colIdx + 1).width = 12 })
+      columns.forEach((_, colIdx) => { sheet.getColumn(colIdx + 1).width = 12 })
 
-      this.writeHeader(sheet, project.name)
+      this.writeHeader(sheet, project.name, columns)
 
       const rows = assemblies.filter(a => a.dispatch.zone_id === zone.id) as unknown as AssemblyRow[]
       const totalWeightKg = zoneTotalWeightKg(rows)
 
       rows.forEach((a, idx) => {
-        const row = sheet.addRow(this.buildDataRow(idx, zone.label, a, totalWeightKg))
-        PROGRESS_EXPORT_COLUMNS.forEach((col, colIdx) => {
+        const row = sheet.addRow(this.buildDataRow(idx, zone.label, a, totalWeightKg, columns, stages))
+        columns.forEach((col, colIdx) => {
           const cell = row.getCell(colIdx + 1)
           cell.border = FULL_THIN_BORDER
           if (isEditableColumn(col)) {
@@ -175,9 +189,9 @@ export class ProgressExportService {
   // legacy sheet's own names — this system tracks no such data of its
   // own), sub-headers — mirrors the site team's own legacy tracking sheet
   // layout, fills included.
-  private writeHeader(sheet: ExcelJS.Worksheet, projectName: string) {
-    const totalCols = PROGRESS_EXPORT_COLUMNS.length
-    const groups = computeColumnGroups()
+  private writeHeader(sheet: ExcelJS.Worksheet, projectName: string, columns: ProgressColumnSpec[]) {
+    const totalCols = columns.length
+    const groups = computeColumnGroups(columns)
     const groupAtCol = new Map<number, (typeof groups)[number]>()
     groups.forEach(g => { for (let c = g.startCol; c <= g.endCol; c++) groupAtCol.set(c, g) })
 
@@ -213,7 +227,7 @@ export class ProgressExportService {
       respCell.alignment = { horizontal: 'center' }
     }
 
-    PROGRESS_EXPORT_COLUMNS.forEach((col, i) => {
+    columns.forEach((col, i) => {
       const colNum = i + 1
       const group = groupAtCol.get(colNum)
       if (group) {
@@ -232,16 +246,16 @@ export class ProgressExportService {
     })
   }
 
-  private buildDataRow(idx: number, zoneLabel: string, a: AssemblyRow, totalWeightKg: number): unknown[] {
+  private buildDataRow(idx: number, zoneLabel: string, a: AssemblyRow, totalWeightKg: number, columns: ProgressColumnSpec[], stages: StageDef[]): unknown[] {
     const p = a.progress
-    const metrics = computeProgressMetrics(a, p, totalWeightKg)
-    return PROGRESS_EXPORT_COLUMNS.map(col => {
+    const metrics = computeProgressMetrics(a, p, totalWeightKg, stages)
+    return columns.map(col => {
       switch (col.kind) {
         case 'index': return idx + 1
         case 'zone': return zoneLabel
         case 'mark': return a.assembly_mark
         case 'readonly': return this.readonlyValue(col.field as string, a)
-        case 'fab_stage': return p?.[col.field as string] ?? null
+        case 'fab_stage': return p ? Number(p[col.field as string] ?? 0) : null // a stage with no row yet is 0%
         case 'date': {
           const v = p?.[col.field as string] as Date | null | undefined
           return v ? v.toISOString().slice(0, 10) : null

@@ -6,8 +6,12 @@ import {
   getDeletedPlaceholderAssemblies, restorePlaceholderAssembly,
   getProgressHistory, getProgressHistoryBatch, rollbackProgressBatch,
   previewProgressImport, confirmProgressImport,
+  getFabStages, previewFabPreset, applyFabPreset, getFabStageHistory,
+  getFabPresets, createFabPreset, updateFabPreset, deleteFabPreset, previewFabPresetUpdate,
 } from '../api/projectProgress'
-import type { UpdateAssemblyProgressPayload, BulkUpdateAssemblyProgressPayload } from '../api/projectProgress'
+import type { UpdateAssemblyProgressPayload, BulkUpdateAssemblyProgressPayload, FabPresetInput } from '../api/projectProgress'
+import { useEffect, useSyncExternalStore } from 'react'
+import { setStageLabels, subscribeStageLabels, stageLabelsVersion } from '../lib/fabStageLabels'
 
 export function useProgressOverview(projectCode: string | undefined) {
   return useQuery({
@@ -193,5 +197,83 @@ export function useConfirmProgressImport(projectCode: string | undefined) {
       qc.invalidateQueries({ queryKey: ['project-progress', 'project-rows', projectCode] })
       qc.invalidateQueries({ queryKey: ['project-progress', 'history', projectCode] })
     },
+  })
+}
+
+// The project's fabrication stages — also fills the label registry that
+// forms, the diff table, History and the import preview read stage names from.
+export function useFabStages(projectCode: string | undefined) {
+  const q = useQuery({
+    queryKey: ['fab-stages', projectCode],
+    queryFn: () => getFabStages(projectCode!),
+    enabled: !!projectCode,
+  })
+  useEffect(() => { if (q.data) setStageLabels(q.data.stages) }, [q.data])
+  return q
+}
+
+// For any component that shows progress field names: re-renders once the
+// stage names arrive (the page loads them with useFabStages).
+export function useStageLabels() {
+  useSyncExternalStore(subscribeStageLabels, stageLabelsVersion)
+}
+
+export function usePreviewFabPreset(projectCode: string | undefined) {
+  return useMutation({ mutationFn: (presetId: number) => previewFabPreset(projectCode!, presetId) })
+}
+
+export function useApplyFabPreset(projectCode: string | undefined) {
+  const qc = useQueryClient()
+  return useMutation({
+    mutationFn: (presetId: number) => applyFabPreset(projectCode!, presetId),
+    onSuccess: () => {
+      // Stage names, weights and every fab % change with the list.
+      qc.invalidateQueries({ queryKey: ['fab-stages', projectCode] })
+      qc.invalidateQueries({ queryKey: ['fab-stage-history', projectCode] })
+      qc.invalidateQueries({ queryKey: ['fab-presets'] })
+      qc.invalidateQueries({ queryKey: ['project-progress'] })
+    },
+    meta: { showGlobalErrorToast: true },
+  })
+}
+
+export function useFabStageHistory(projectCode: string | undefined) {
+  return useQuery({ queryKey: ['fab-stage-history', projectCode], queryFn: () => getFabStageHistory(projectCode!), enabled: !!projectCode })
+}
+
+// Fabrication stage presets — shared by every project.
+export function useFabPresets() {
+  return useQuery({ queryKey: ['fab-presets'], queryFn: getFabPresets })
+}
+
+export function useSaveFabPreset() {
+  const qc = useQueryClient()
+  return useMutation({
+    mutationFn: ({ id, body }: { id?: number; body: FabPresetInput }) => (id != null ? updateFabPreset(id, body) : createFabPreset(body)),
+    onSuccess: () => {
+      // Saving a preset updates every project using it — their stages, history and fab % too.
+      qc.invalidateQueries({ queryKey: ['fab-presets'] })
+      qc.invalidateQueries({ queryKey: ['fab-stages'] })
+      qc.invalidateQueries({ queryKey: ['fab-stage-history'] })
+      qc.invalidateQueries({ queryKey: ['project-progress'] })
+    },
+    meta: { showGlobalErrorToast: true },
+  })
+}
+
+export function usePreviewFabPresetUpdate() {
+  return useMutation({ mutationFn: ({ id, body }: { id: number; body: FabPresetInput }) => previewFabPresetUpdate(id, body) })
+}
+
+export function useDeleteFabPreset() {
+  // Deleting a preset unlinks its projects — their "From preset …" line too.
+  const qc = useQueryClient()
+  return useMutation({
+    mutationFn: (id: number) => deleteFabPreset(id),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ['fab-presets'] })
+      qc.invalidateQueries({ queryKey: ['fab-stages'] })
+    },
+    meta: { showGlobalErrorToast: true },
   })
 }

@@ -5,6 +5,7 @@ import { BomDiffService, slotAwareWhere } from './bom-diff.service'
 import { MoBomSyncService } from '../manufacturing-orders/mo-bom-sync.service'
 import { afterBomChange } from './after-bom-change'
 import { ProgressChangeLogService } from '../projects/progress-change-log.service'
+import { isStageField, loadProjectStages, readViews, translateLegacyKeys, writeView } from '../projects/progress-store'
 import { splitDisappeared, suggestAssemblies, suggestParts, type AsmRow, type PartRow } from '../mark-rename/rename-candidates'
 import { dataSetOf, paintSetEqual, PROGRESS_DEFAULTS, restoreProgress, revCarryOf, snapshotProgress, undoBlockReason, type Carried, type PaintSnap, type RenameDataSet, type Snapshot } from '../mark-rename/rename-carry'
 import type { RenameKind } from '../mark-rename/mark-alias'
@@ -75,12 +76,13 @@ export class MarkRenameService {
   /** Bulk-prefetches progress + paint for every id a pair() batch will touch,
    *  so the transaction itself only ever issues writes (fix round 1, ruling 5). */
   private async prefetchRaw(assemblyIds: number[]): Promise<Prefetched> {
-    const [progress, paint] = await Promise.all([
-      this.prisma.bom_assembly_progress.findMany({ where: { assembly_id: { in: assemblyIds } } }),
+    // Progress = the mark's whole view: fixed row + `stage:<id>` keys (2026-12-08).
+    const [views, paint] = await Promise.all([
+      readViews(this.prisma, assemblyIds),
       this.prisma.mbom_assembly_paint.findMany({ where: { assembly_id: { in: assemblyIds } }, include: { material: { select: { name: true } } } }),
     ])
     return {
-      progressOf: (id: number) => progress.find(p => p.assembly_id === id) ?? null,
+      progressOf: (id: number) => views.get(id) ?? null,
       paintOf: (id: number) => paint.filter(p => p.assembly_id === id),
     }
   }
@@ -199,10 +201,11 @@ export class MarkRenameService {
     const newP = pre.progressOf(newId)
     if (oldP || newP) {
       const newSnapshot = newP ? snapshotProgress(newP) : null
-      const values = restoreProgress(oldP ? snapshotProgress(oldP) : (PROGRESS_DEFAULTS as Snapshot))
+      // Mirror the old set exactly: every stage the new mark had but the old
+      // one doesn't goes back to 0.
+      const values = { ...zeroStagesOf(newP), ...restoreProgress(oldP ? snapshotProgress(oldP) : (PROGRESS_DEFAULTS as Snapshot)) }
       changes.push(...this.progressDiff.computeDiff(newP, values))
-      if (newP) await tx.bom_assembly_progress.update({ where: { assembly_id: newId }, data: { ...values, write_uid: uid } as Prisma.bom_assembly_progressUncheckedUpdateInput })
-      else await tx.bom_assembly_progress.create({ data: { assembly_id: newId, ...values, write_uid: uid } as Prisma.bom_assembly_progressUncheckedCreateInput })
+      await writeView(tx, newId, { ...PROGRESS_DEFAULTS, ...values }, uid)
       carried.progress = { created: !newP, before: newSnapshot }
     }
 
@@ -258,7 +261,7 @@ export class MarkRenameService {
       // (progress entered, paint edited, version superseded) before writing.
       const reasonInTx = await this.blockReason(tx, r)
       if (reasonInTx) throw new ConflictException(reasonInTx)
-      const changes = r.kind === 'ASSEMBLY' ? await this.revert(tx, r.to_ref_id, r.carried as unknown as Carried | null, uid) : []
+      const changes = r.kind === 'ASSEMBLY' ? await this.revert(tx, r.to_ref_id, r.carried as unknown as Carried | null, uid, r.project_id) : []
       await tx.bom_mark_rename_event.create({ data: {
         dispatch_id: r.dispatch_id, kind: r.kind, action: 'UNDO', from_mark: r.from_mark, to_mark: r.to_mark, recorded_by: userName,
         keep: (r.carried as unknown as Carried | null)?.keep ?? null,
@@ -270,17 +273,20 @@ export class MarkRenameService {
     return this.list(dispatchId)
   }
 
-  private async revert(tx: Prisma.TransactionClient, newId: number, c: Carried | null, uid: number): Promise<Change[]> {
+  private async revert(tx: Prisma.TransactionClient, newId: number, c: Carried | null, uid: number, projectId: number): Promise<Change[]> {
     const changes: Change[] = []
     if (c?.progress) {
-      const cur = await tx.bom_assembly_progress.findUnique({ where: { assembly_id: newId } })
+      const cur = (await readViews(tx, [newId])).get(newId) ?? null
       if (c.progress.created) {
-        changes.push(...this.progressDiff.computeDiff(cur, PROGRESS_DEFAULTS))
-        if (cur) await tx.bom_assembly_progress.delete({ where: { assembly_id: newId } })
+        changes.push(...this.progressDiff.computeDiff(cur, { ...PROGRESS_DEFAULTS, ...zeroStagesOf(cur) }))
+        await tx.bom_assembly_progress.deleteMany({ where: { assembly_id: newId } })
+        await tx.bom_assembly_stage_progress.deleteMany({ where: { assembly_id: newId } })
       } else if (c.progress.before) {
-        const before = restoreProgress(c.progress.before)
+        // A snapshot taken before 2026-12-08 names stages by their old column.
+        const stages = await loadProjectStages(tx, projectId)
+        const before = { ...zeroStagesOf(cur), ...translateLegacyKeys(restoreProgress(c.progress.before), stages) }
         changes.push(...this.progressDiff.computeDiff(cur, before))
-        await tx.bom_assembly_progress.update({ where: { assembly_id: newId }, data: { ...before, write_uid: uid } as Prisma.bom_assembly_progressUncheckedUpdateInput })
+        await writeView(tx, newId, before, uid)
       }
     }
     if (c?.paint) {
@@ -323,4 +329,10 @@ export class MarkRenameService {
       .map(e => ({ ...e, kind: e.kind as RenameKind, action: e.action as 'PAIR' | 'UNDO', changes: (e.changes as unknown as Change[] | null) ?? [] }))
     return { pairs, history }
   }
+}
+
+// Every stage value a view holds, set to 0 — so a carry/undo leaves no
+// stage of the target behind that the source set doesn't have.
+function zeroStagesOf(view: Record<string, unknown> | null): Record<string, number> {
+  return Object.fromEntries(Object.keys(view ?? {}).filter(isStageField).map(k => [k, 0]))
 }
