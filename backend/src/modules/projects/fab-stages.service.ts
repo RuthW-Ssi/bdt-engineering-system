@@ -117,7 +117,9 @@ function validate(dto: SaveStagesDto): StageInput[] {
 // A row's stage id: its own id (must be this project's), else a REMOVED stage
 // with the same name (restored, values kept), else none (a new stage).
 function resolveIds(rows: StageInput[], existing: StageDef[]): StageInput[] {
-  const claimed = new Set(rows.map(r => r.id).filter((id): id is number => id != null))
+  const ids = rows.map(r => r.id).filter((id): id is number => id != null)
+  const claimed = new Set(ids)
+  if (claimed.size !== ids.length) throw new BadRequestException('Unknown fabrication stage')
   for (const id of claimed) if (!existing.some(s => s.id === id)) throw new BadRequestException('Unknown fabrication stage')
   return rows.map(r => {
     if (r.id != null) return r

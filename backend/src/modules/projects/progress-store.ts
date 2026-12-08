@@ -116,11 +116,13 @@ export function translateLegacyKeys(fields: Record<string, unknown>, stages: Sta
 // The 35-column file still names stages by their old columns, so it only
 // works for a project on exactly the 10 migrated stages, in their order.
 const LEGACY_ORDER = ['cut', 'buildup', 'weld1', 'fitup_drill', 'weld2', 'qc_inspection', 'primer', 'fireproof', 'top_coat', 'qc_final']
+// The file's own Fab % columns use these weights — a changed weight would disagree with the app.
+const LEGACY_WEIGHTS = [10, 10, 15, 10, 15, 10, 10, 5, 10, 5]
 export const EXCEL_CUSTOM_STAGES_MESSAGE = 'โครงการนี้ใช้ขั้นตอนการผลิตที่ปรับเอง — Excel ยังไม่รองรับ'
 
 export function isLegacyDefault(stages: StageDef[]): boolean {
   const active = stages.filter(s => s.active).sort((a, b) => a.seq - b.seq || a.id - b.id)
-  return active.length === LEGACY_ORDER.length && active.every((s, i) => s.legacy_key === LEGACY_ORDER[i])
+  return active.length === LEGACY_ORDER.length && active.every((s, i) => s.legacy_key === LEGACY_ORDER[i] && s.weight === LEGACY_WEIGHTS[i])
 }
 
 // A view with each migrated stage's value also under its old column name

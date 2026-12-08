@@ -132,3 +132,11 @@ describe('ProgressChangeLogService — stage fields', () => {
     expect(svc.coerceForWrite('stage:5', '40')).toBe(40)
   })
 })
+
+describe('ProgressChangeLogService — view with stage values but no fixed row', () => {
+  const svc = new ProgressChangeLogService({} as any)
+  it('a fixed field missing from the view diffs against its default, not null', () => {
+    expect(svc.computeDiff({ 'stage:3': 50 }, { payment_status: 'Not Disbursed', loaded_pcs: 0, plan_load_date: null })).toEqual([])
+    expect(svc.computeDiff({ 'stage:3': 50 }, { loaded_pcs: 2 })).toEqual([{ field: 'loaded_pcs', old: 0, new: 2 }])
+  })
+})

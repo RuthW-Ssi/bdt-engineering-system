@@ -153,6 +153,7 @@ export class ProjectProgressService {
       select: { id: true, qty: true, dispatch: { select: { project_id: true } } },
     })
     if (!assembly) throw new NotFoundException(`Assembly ${assemblyId} not found in project ${projectCode}`)
+    assertNoLegacyStageKeys(dto)
     const q = effectiveQty(assembly.qty)
     const stages = await loadProjectStages(this.prisma, assembly.dispatch.project_id)
 
@@ -256,6 +257,7 @@ export class ProjectProgressService {
   // batch of N without more plumbing than this is worth.
   async bulkUpdateAssemblyProgress(projectCode: string, dto: BulkUpdateAssemblyProgressDto, userId: number, role: string | null) {
     const project = await this.findProjectOrThrow(projectCode)
+    assertNoLegacyStageKeys(dto)
     const owned = await this.prisma.bom_assembly.findMany({
       where: { id: { in: dto.assembly_ids }, dispatch: { project_id: project.id } },
       select: { id: true, qty: true },
@@ -652,6 +654,14 @@ function stageFieldsOf(dtoIn: object, stages: StageDef[]): Record<string, number
     out[k] = clampPct(Number(dto[k]))
   }
   return out
+}
+
+// A tab opened before per-project stages shipped still sends `cut`, `weld1`…;
+// refuse loudly instead of answering 200 with nothing saved.
+function assertNoLegacyStageKeys(dto: object): void {
+  if (FAB_STAGES.some(k => (dto as Record<string, unknown>)[k] !== undefined)) {
+    throw new BadRequestException('This page is out of date — please reload it and enter the fabrication progress again.')
+  }
 }
 
 // Dates arrive as 'YYYY-MM-DD' with explicit null clearing; omitted = unchanged.

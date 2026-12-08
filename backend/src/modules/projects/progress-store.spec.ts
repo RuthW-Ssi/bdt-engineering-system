@@ -94,7 +94,8 @@ describe('translateLegacyKeys', () => {
 
 describe('legacy Excel bridge (until the per-project Excel ships)', () => {
   const LEGACY = ['cut', 'buildup', 'weld1', 'fitup_drill', 'weld2', 'qc_inspection', 'primer', 'fireproof', 'top_coat', 'qc_final']
-  const DEFAULTS = LEGACY.map((k, i) => stage(i + 1, 10, { legacy_key: k, seq: i + 1 }))
+  const W = [10, 10, 15, 10, 15, 10, 10, 5, 10, 5]
+  const DEFAULTS = LEGACY.map((k, i) => stage(i + 1, W[i], { legacy_key: k, seq: i + 1 }))
 
   it('isLegacyDefault: exactly the 10 migrated stages, active, in their original order', () => {
     expect(isLegacyDefault(DEFAULTS)).toBe(true)
@@ -104,6 +105,8 @@ describe('legacy Excel bridge (until the per-project Excel ships)', () => {
     expect(isLegacyDefault([...DEFAULTS, stage(11, 0, { seq: 11 })])).toBe(false)
     expect(isLegacyDefault([DEFAULTS[1], DEFAULTS[0], ...DEFAULTS.slice(2)].map((s, i) => ({ ...s, seq: i + 1 })))).toBe(false)
     expect(isLegacyDefault([])).toBe(false)
+    // same 10 stages but a changed weight → the file's fixed Fab % formula would disagree with the app
+    expect(isLegacyDefault(DEFAULTS.map(s => (s.id === 1 ? { ...s, weight: 20 } : s.id === 2 ? { ...s, weight: 0 } : s)))).toBe(false)
   })
 
   it('legacyViewOf names stage values by their old column (missing = 0), null stays null', () => {

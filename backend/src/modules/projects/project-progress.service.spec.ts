@@ -1211,3 +1211,15 @@ describe('departmentOf', () => {
     expect(await new ProjectProgressService(missing).departmentOf(5)).toBeNull()
   })
 })
+
+describe('a request still using the old fixed stage keys (tab opened before the deploy)', () => {
+  it('is refused with a reload message instead of saving nothing', async () => {
+    const prisma = makePrisma({
+      bom_assembly: { findFirst: jest.fn().mockResolvedValue({ id: 1, qty: 4, dispatch: { project_id: 1 } }), findMany: jest.fn().mockResolvedValue([{ id: 1, qty: 4 }]) },
+    })
+    const svc = new ProjectProgressService(prisma)
+    await expect(svc.updateAssemblyProgress('0X220', 1, { cut: 50 } as any, 1, 'admin')).rejects.toThrow(/reload/i)
+    await expect(svc.bulkUpdateAssemblyProgress('0X220', { assembly_ids: [1], weld1: 50 } as any, 1, 'admin')).rejects.toThrow(/reload/i)
+    expect(prisma.bom_assembly_stage_progress.upsert).not.toHaveBeenCalled()
+  })
+})

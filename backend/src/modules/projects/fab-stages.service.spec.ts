@@ -56,6 +56,11 @@ describe('FabStagesService.save', () => {
     await expect(svc.save('0X999', BODY([[undefined, 'A', 150], [undefined, 'B', -50]]), 7, 'admin')).rejects.toThrow(BadRequestException)
   })
 
+  it('the same stage id twice in one save is refused', async () => {
+    const { svc } = makePrisma([S(5, 'Cut', 100, 1)])
+    await expect(svc.save('0X999', BODY([[5, 'Cut', 50], [5, 'Cut again', 50]]), 7, 'admin')).rejects.toThrow('Unknown fabrication stage')
+  })
+
   it('an id from another project is refused', async () => {
     const { svc } = makePrisma([S(1, 'Cut', 100, 1)])
     await expect(svc.save('0X999', BODY([[555, 'Cut', 100]]), 7, 'admin')).rejects.toThrow('Unknown fabrication stage')

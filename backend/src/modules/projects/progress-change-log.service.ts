@@ -62,8 +62,9 @@ export class ProgressChangeLogService {
     for (const field of keys) {
       const incoming = fields[field]
       if (incoming === undefined) continue
-      // A stage with no row yet is 0%, even when the mark has other progress.
-      const oldRaw = current && (!isStageField(field) || field in current) ? current[field] : defaultFor(field)
+      // A field the view doesn't hold (a stage with no row yet, or the fixed
+      // fields of a mark that only has stage rows) is at its default.
+      const oldRaw = current && field in current ? current[field] : defaultFor(field)
       const oldNorm = normalize(field, oldRaw)
       const newNorm = normalize(field, incoming)
       if (oldNorm === newNorm) continue
