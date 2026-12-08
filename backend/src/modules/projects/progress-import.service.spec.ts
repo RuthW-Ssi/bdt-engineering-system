@@ -328,7 +328,7 @@ describe('ProgressImportService.previewImport', () => {
     const clean = buildWorkbookBuffer('0X220', [{ name: 'Zone-A', rows: [baseRow('TC-CO1', { ...asExported, [ERECTED]: 2 })] }])
     const ok = await svc.previewImport('0X220', clean, 'admin')
     expect(ok.computedEdits).toEqual([])
-    expect(ok.changes).toEqual([{ zone: 'Zone-A', mark: 'TC-CO1', field: 'erected_pcs', old: null, new: 2 }])
+    expect(ok.changes).toEqual([{ zone: 'Zone-A', mark: 'TC-CO1', field: 'erected_pcs', old: 0, new: 2 }])
 
     const typed = buildWorkbookBuffer('0X220', [{ name: 'Zone-A', rows: [baseRow('TC-CO1', { ...asExported, [at('erection_pcs_pct')]: 100 })] }])
     const r = await svc.previewImport('0X220', typed, 'admin')
