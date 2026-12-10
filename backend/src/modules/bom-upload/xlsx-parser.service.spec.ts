@@ -540,9 +540,9 @@ describe('XlsxParserService — raw Tekla layout with alignment whitespace', () 
   it('finds the "Assembly     Part" header and parses the nested Tekla APL', () => {
     const result = svc.parse(makeRawTeklaApl(), 'ASSEMBLY_PART_LIST', '00X227')
     expect(result.assemblyParts).toEqual([
-      { assembly_mark: 'ESB-RF5', part_mark: 'ESB-w2', qty: 1, sequence: 1 },
-      { assembly_mark: 'ESB-RF5', part_mark: 'ESB-p12', qty: 6, sequence: 2 },
-      { assembly_mark: 'ESB-RF8', part_mark: 'ESB-f7', qty: 1, sequence: 3 },
+      { assembly_mark: 'ESB-RF5', part_mark: 'ESB-w2', qty: 1, sequence: 1, profile: 'PL6x850', grade: 'HY370', weight_kg: 190.25 },
+      { assembly_mark: 'ESB-RF5', part_mark: 'ESB-p12', qty: 6, sequence: 2, profile: 'PL8x75', grade: 'HY370', weight_kg: 1.18 },
+      { assembly_mark: 'ESB-RF8', part_mark: 'ESB-f7', qty: 1, sequence: 3, profile: 'PL6x175', grade: 'HY370', weight_kg: 53.17 },
     ])
   })
 
@@ -577,5 +577,32 @@ describe('XlsxParserService — raw Tekla layout with alignment whitespace', () 
     expect(svc.peekContractNo(al)).toBe('00X227')
     const result = svc.parse(makeRawTeklaApl(), 'ASSEMBLY_PART_LIST', svc.peekContractNo(al))
     expect(result.assemblyParts.map(p => p.part_mark)).toEqual(['ESB-w2', 'ESB-p12', 'ESB-f7'])
+  })
+})
+
+// ─── Manual parts (2026-12-10): the APL's own profile / grade / weight feed the prefill ───
+describe('XlsxParserService — Assembly Part List part attributes', () => {
+  const SEP = '------------------------------'
+  function tekla(): Buffer {
+    const ws = XLSX.utils.aoa_to_sheet([
+      ['Contract No: 00X227   Contract Name: X   Date: 09.11.2026'],
+      ['Assembly Part', 'No', 'Profile', '', 'Grade', 'Weight (kg)/1 Pcs.', 'Area/1 Pcs.'],
+      [SEP],
+      ['00X227RF5', 1, 'RAFTER', '', '', 387.79, 14.5],
+      ['', '', '', '', '', '', ''],
+      ['p12', 6, 'PL8x75', 250, 'HY370', 1.18, 0.043],
+      [SEP],
+    ])
+    const wb = XLSX.utils.book_new()
+    XLSX.utils.book_append_sheet(wb, ws, 'S')
+    return Buffer.from(XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' }))
+  }
+  it('Tekla: part rows carry profile, grade and per-piece weight; the assembly header row is not a part', () => {
+    const r = svc.parse(tekla(), 'ASSEMBLY_PART_LIST')
+    expect(r.assemblyParts).toEqual([{ assembly_mark: 'RF5', part_mark: 'p12', qty: 6, sequence: 1, profile: 'PL8x75', grade: 'HY370', weight_kg: 1.18 }])
+  })
+  it('flat: reads the same columns when present', () => {
+    const buf = makeBuffer(['assembly_mark', 'part_mark', 'qty', 'profile', 'grade', 'weight (kg)'], [['A1', 'p1', 2, 'PL10', 'SM490', 3.5]])
+    expect(svc.parse(buf, 'ASSEMBLY_PART_LIST').assemblyParts[0]).toMatchObject({ profile: 'PL10', grade: 'SM490', weight_kg: 3.5 })
   })
 })

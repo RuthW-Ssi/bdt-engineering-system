@@ -10,8 +10,12 @@ import { useProjectSelection } from '../hooks/useProjectSelection'
 import { BomTreeView } from '../components/bom/BomTreeView'
 import { UpdateBomModal } from '../components/bom/UpdateBomModal'
 import { MarkRevHistoryDialog } from '../components/bom/MarkRevHistoryDialog'
+import { NcStatusDialog } from '../components/bom/NcStatusDialog'
+import { UploadNcDialog } from '../components/bom/UploadNcDialog'
 import { formerMarksText, uploadLabel } from '../lib/bom/markRev'
-import type { DispatchSummaryDto, AssemblyDto, AssemblyPartDto } from '../api/dispatches'
+import { manualChangeText } from '../lib/bom/manualParts'
+import { InfoTip } from '../components/bom/InfoTip'
+import type { DispatchSummaryDto, AssemblyDto, AssemblyPartDto, ManualEntryDto } from '../api/dispatches'
 import { usePermission } from '../hooks/usePermission'
 
 type ContentTab = 'tree' | 'assemblies' | 'parts' | 'paint'
@@ -237,6 +241,7 @@ interface AggregatedPart {
   length_mm: number | null
   unit_weight_kg: number | null
   match_status: string | null
+  manual_entry: ManualEntryDto | null
   total_qty: number
 }
 
@@ -254,6 +259,7 @@ function aggregateParts(assemblies: AssemblyDto[], orphanParts: AssemblyPartDto[
         length_mm: p.length_mm,
         unit_weight_kg: p.unit_weight_kg,
         match_status: p.match_status,
+        manual_entry: p.manual_entry ?? null,
         total_qty: qty,
       })
     }
@@ -263,6 +269,9 @@ function aggregateParts(assemblies: AssemblyDto[], orphanParts: AssemblyPartDto[
   for (const p of orphanParts) add(p, p.part_qty)
   return [...map.values()].sort((a, b) => a.part_mark.localeCompare(b.part_mark))
 }
+
+const manualWhen = (iso: string) => new Date(iso).toLocaleString('en-GB', { day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false, timeZone: 'Asia/Bangkok' })
+const manualTipText = (m: ManualEntryDto) => [`Entered by ${m.by.name} · ${manualWhen(m.at)}`, ...m.changes.map(manualChangeText)].join('\n')
 
 function PartsTable({ assemblies, orphanParts }: { assemblies: AssemblyDto[]; orphanParts: AssemblyPartDto[] }) {
   const parts = useMemo(() => aggregateParts(assemblies, orphanParts), [assemblies, orphanParts])
@@ -301,7 +310,15 @@ function PartsTable({ assemblies, orphanParts }: { assemblies: AssemblyDto[]; or
           {parts.map((p, i) => (
             <tr key={p.part_mark} style={{ background: i % 2 === 0 ? '#fff' : '#F9FAFB' }}>
               <td style={{ ...TD, color: '#AAA', width: 32 }}>{i + 1}</td>
-              <td style={{ ...TD, fontWeight: 600, fontFamily: 'monospace', whiteSpace: 'nowrap' }}>{p.part_mark}</td>
+              <td style={{ ...TD, fontWeight: 600, fontFamily: 'monospace', whiteSpace: 'nowrap' }}>
+                {p.part_mark}
+                {p.manual_entry && (
+                  <span className="ml-1.5 inline-flex items-center gap-1 rounded bg-ssi-50 px-1.5 py-0.5 align-middle font-sans text-[10px] font-semibold text-ssi-600">
+                    Manual
+                    <InfoTip label={`Manual part ${p.part_mark}`} size={11} text={manualTipText(p.manual_entry)} />
+                  </span>
+                )}
+              </td>
               <td style={{ ...TD, fontFamily: 'monospace', fontSize: 11 }}>{p.profile ?? '—'}</td>
               <td style={{ ...TD, fontSize: 11, color: '#B45309' }}>{p.grade ?? '—'}</td>
               <td style={{ ...TD, textAlign: 'right' }}>{p.length_mm ?? '—'}</td>
@@ -488,6 +505,8 @@ function DispatchGroup({
 export function BomList() {
   const navigate = useNavigate()
   const canWrite = usePermission('boms', 'create')
+  const canUpdate = usePermission('boms', 'update')
+  const [ncDialog, setNcDialog] = useState<'status' | 'upload' | null>(null)
   const [searchParams, setSearchParams] = useSearchParams()
   const { activeProject, projects, selectProject } = useProjectSelection(searchParams, setSearchParams)
   const location = useLocation()
@@ -688,6 +707,15 @@ export function BomList() {
               <span style={{ background: '#F5F5F5', border: '1px solid #E0E0E0', borderRadius: 999, padding: '2px 10px', fontSize: 12, fontWeight: 500, color: '#555' }}>
                 {detail.part_count ?? 0} part
               </span>
+              {detail.nc_status && detail.nc_status.need > 0 && (() => {
+                const done = detail.nc_status.have >= detail.nc_status.need
+                return (
+                  <button type="button" onClick={() => setNcDialog('status')} title="NC files status"
+                    style={{ background: done ? 'var(--color-chrome-50)' : 'var(--color-molten-50)', border: `1px solid ${done ? 'var(--color-chrome-100)' : 'var(--color-molten-100)'}`, borderRadius: 999, padding: '2px 10px', fontSize: 12, fontWeight: done ? 500 : 600, color: done ? 'var(--color-chrome-600)' : 'var(--color-molten-600)', cursor: 'pointer' }}>
+                    {`NC ${detail.nc_status.have} / ${detail.nc_status.need}`}
+                  </button>
+                )
+              })()}
               {isPreshop && (
                 <span style={{ background: '#FAEEDA', border: '1px solid #F0D9B5', borderRadius: 999, padding: '2px 10px', fontSize: 12, fontWeight: 600, color: '#854F0B' }}>
                   Pre-shop rev {selectedItem!.revision}
@@ -934,6 +962,12 @@ export function BomList() {
           </div>
         </div>
       )}
+
+      {ncDialog === 'status' && detail?.nc_status && (
+        <NcStatusDialog status={detail.nc_status} canUpload={canUpdate && !!selectedItem && selectedItem.source === 'BOM_UPLOAD' && latestIdSet.has(selectedItem.id)}
+          onUpload={() => setNcDialog('upload')} onClose={() => setNcDialog(null)} />
+      )}
+      {ncDialog === 'upload' && selectedItem && <UploadNcDialog dispatchId={selectedItem.id} onDone={() => refetch()} onClose={() => setNcDialog(null)} />}
 
       {showModal && selectedItem && (
         <UpdateBomModal

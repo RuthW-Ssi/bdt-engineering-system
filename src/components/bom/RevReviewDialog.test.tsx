@@ -17,6 +17,8 @@ const review = (over: Partial<RevReviewDto> = {}): RevReviewDto => ({
   ...over,
 })
 
+const NONE = { assemblies: [], parts: [] }
+
 describe('RevReviewDialog', () => {
   // final review fix 3: no closing the dialog mid-save
   it('while saving, ✕ and ยกเลิก are disabled and do not cancel', () => {
@@ -63,7 +65,7 @@ describe('RevReviewDialog', () => {
     fireEvent.change(screen.getByLabelText('Rev ใหม่ของ B1'), { target: { value: '4' } })
     fireEvent.change(screen.getByLabelText('ผลของ G1'), { target: { value: 'delete' } })
     fireEvent.click(screen.getByRole('button', { name: 'บันทึก' }))
-    expect(onConfirm).toHaveBeenCalledWith([{ mark: 'B1', rev: 4 }], [])
+    expect(onConfirm).toHaveBeenCalledWith([{ mark: 'B1', rev: 4 }], [], NONE)
   })
 
   it('DN says cancelled but the mark is still in the Tekla lists → the row shows the ⚠ and counts as a ⚠ row', () => {
@@ -130,7 +132,7 @@ describe('RevReviewDialog — missing marks', () => {
     render(<RevReviewDialog review={rv([removed('CO1'), removed('CO2'), added('CO1A')])} isUploading={false} onCancel={vi.fn()} onConfirm={vi.fn()} allowRename />)
     const save = screen.getByRole('button', { name: 'บันทึก' })
     expect(save).toBeDisabled()
-    expect(screen.getByText('ยังไม่ได้เลือก 2 mark (เปลี่ยน หรือ ลบออกจาก BOM)')).toBeInTheDocument()
+    expect(screen.getByText('ยังไม่ได้เลือก 2 mark (เปลี่ยน, ลบออกจาก BOM หรือ เก็บไว้)')).toBeInTheDocument()
     fireEvent.change(screen.getByLabelText('ผลของ CO1'), { target: { value: 'delete' } })
     expect(save).toBeDisabled()
     fireEvent.change(screen.getByLabelText('ผลของ CO2'), { target: { value: 'delete' } })
@@ -145,7 +147,7 @@ describe('RevReviewDialog — missing marks', () => {
     expect(select).not.toHaveTextContent('เปลี่ยนชื่อ') // it is a mark, not a name (Tao)
     fireEvent.change(select, { target: { value: 'rename:CO1A' } })
     fireEvent.click(screen.getByRole('button', { name: 'บันทึก' }))
-    expect(onConfirm).toHaveBeenCalledWith([], [{ kind: 'ASSEMBLY', from_mark: 'CO1', to_mark: 'CO1A' }])
+    expect(onConfirm).toHaveBeenCalledWith([], [{ kind: 'ASSEMBLY', from_mark: 'CO1', to_mark: 'CO1A' }], NONE)
   })
 
   it('a new mark can be picked for one missing mark only', () => {
@@ -161,7 +163,7 @@ describe('RevReviewDialog — missing marks', () => {
     fireEvent.change(screen.getByLabelText('ผลของ CO1'), { target: { value: 'rename:CO1A' } })
     fireEvent.click(screen.getByRole('button', { name: 'ที่เหลือทั้งหมด: ลบออกจาก BOM' }))
     fireEvent.click(screen.getByRole('button', { name: 'บันทึก' }))
-    expect(onConfirm).toHaveBeenCalledWith([], [{ kind: 'ASSEMBLY', from_mark: 'CO1', to_mark: 'CO1A' }])
+    expect(onConfirm).toHaveBeenCalledWith([], [{ kind: 'ASSEMBLY', from_mark: 'CO1', to_mark: 'CO1A' }], NONE)
     expect((screen.getByLabelText('ผลของ CO2') as HTMLSelectElement).value).toBe('delete')
   })
 
@@ -199,7 +201,7 @@ describe('RevReviewDialog — missing parts', () => {
     expect(screen.queryByLabelText('ผลของ part Xp5')).toBeNull() // new parts are targets, not rows
     const save = screen.getByRole('button', { name: 'บันทึก' })
     expect(save).toBeDisabled()
-    expect(screen.getByText('ยังไม่ได้เลือก 2 part (เปลี่ยน หรือ ลบออกจาก BOM)')).toBeInTheDocument()
+    expect(screen.getByText('ยังไม่ได้เลือก 2 part (เปลี่ยน, ลบออกจาก BOM หรือ เก็บไว้)')).toBeInTheDocument()
     fireEvent.change(screen.getByLabelText('ผลของ part w1'), { target: { value: 'delete' } })
     fireEvent.change(screen.getByLabelText('ผลของ part w2'), { target: { value: 'delete' } })
     expect(save).toBeEnabled()
@@ -214,7 +216,7 @@ describe('RevReviewDialog — missing parts', () => {
     expect((within(screen.getByLabelText('ผลของ part w2')).getByRole('option', { name: /w1b/ }) as HTMLOptionElement).disabled).toBe(true)
     fireEvent.click(screen.getByRole('button', { name: 'ที่เหลือทั้งหมด: ลบออกจาก BOM' }))
     fireEvent.click(screen.getByRole('button', { name: 'บันทึก' }))
-    expect(onConfirm).toHaveBeenCalledWith([], [{ kind: 'PART', from_mark: 'w1', to_mark: 'w1b' }])
+    expect(onConfirm).toHaveBeenCalledWith([], [{ kind: 'PART', from_mark: 'w1', to_mark: 'w1b' }], NONE)
   })
 
   it('separate mode: a missing MAIN part is offered new MAIN parts only', () => {
@@ -246,7 +248,7 @@ describe('RevReviewDialog — missing parts', () => {
   it('marks and parts undecided are counted together; one button deletes the rest of both', () => {
     const removedMark = R({ mark: 'CO1', kind: 'removed', prev_rev: 0, suggested_rev: null, suggested_source: null, warning: null, editable: false, diff: null })
     render(<RevReviewDialog review={review({ rows: [removedMark], parts: [P('w1', 'removed')] })} isUploading={false} onCancel={vi.fn()} onConfirm={vi.fn()} allowRename />)
-    expect(screen.getByText('ยังไม่ได้เลือก 1 mark, 1 part (เปลี่ยน หรือ ลบออกจาก BOM)')).toBeInTheDocument()
+    expect(screen.getByText('ยังไม่ได้เลือก 1 mark, 1 part (เปลี่ยน, ลบออกจาก BOM หรือ เก็บไว้)')).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: 'ที่เหลือทั้งหมด: ลบออกจาก BOM' }))
     expect(screen.getByRole('button', { name: 'บันทึก' })).toBeEnabled()
   })
@@ -273,7 +275,7 @@ describe('RevReviewDialog — filters', () => {
     expect(screen.queryByText('Part ที่หายไป (1)')).toBeNull()
     expect(screen.getByText('B1')).toBeInTheDocument()
     // still counted: hidden rows must be decided before save
-    expect(screen.getByText('ยังไม่ได้เลือก 2 mark, 1 part (เปลี่ยน หรือ ลบออกจาก BOM)')).toBeInTheDocument()
+    expect(screen.getByText('ยังไม่ได้เลือก 2 mark, 1 part (เปลี่ยน, ลบออกจาก BOM หรือ เก็บไว้)')).toBeInTheDocument()
   })
 
   it('unticking Assembly leaves only parts; unticking Part hides the part section', () => {
@@ -338,5 +340,106 @@ describe('RevReviewDialog — plate thickness in Part List ≠ NC file', () => {
     fireEvent.click(head)
     expect(screen.getByText('ESB-px1').parentElement).toHaveTextContent('Part List PL16x200 · NC PL12')
     expect(screen.getByRole('button', { name: 'บันทึก' })).toBeEnabled()
+  })
+})
+
+describe('RevReviewDialog — parts without NC (BDT-D-01)', () => {
+  it('a folded ⚠ box counts them; expanded, one mark per line; save is not blocked', () => {
+    render(<RevReviewDialog review={review({ rows: [], nc_missing: ['P1', 'P2'] })} isUploading={false} onCancel={vi.fn()} onConfirm={vi.fn()} />)
+    const head = screen.getByRole('button', { name: '⚠ 2 part ยังไม่มีไฟล์ NC — บันทึกได้ แล้วค่อยอัปโหลด NC ที่หน้า BOM (ปุ่ม Upload NC)' })
+    expect(screen.queryByText('P1')).toBeNull()
+    fireEvent.click(head)
+    expect(screen.getByText('P1')).toBeInTheDocument()
+    expect(screen.getByText('P2')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'บันทึก' })).toBeEnabled()
+  })
+  it('BDT-D-05: carried parts are listed as info, the qty warning shows', () => {
+    render(<RevReviewDialog review={review({ rows: [], nc_carried: [{ mark: 'P1', from: 'v.1' }], nc_warnings: ['P1: Part List qty 8, NC (previous version) qty 10 — upload a new NC if the quantity changed'] })} isUploading={false} onCancel={vi.fn()} onConfirm={vi.fn()} />)
+    fireEvent.click(screen.getByRole('button', { name: /1 part ใช้ข้อมูล NC จากเวอร์ชันก่อน/ }))
+    expect(screen.getByText('NC from v.1')).toBeInTheDocument()
+    expect(screen.getByText(/Part List qty 8, NC \(previous version\) qty 10/)).toBeInTheDocument()
+  })
+  it('no box when every part has NC', () => {
+    render(<RevReviewDialog review={review({ rows: [], nc_missing: [] })} isUploading={false} onCancel={vi.fn()} onConfirm={vi.fn()} />)
+    expect(screen.queryByText(/ยังไม่มีไฟล์ NC/)).toBeNull()
+  })
+})
+
+// Keep what the upload did not send (Tao 2026-12-10)
+describe('RevReviewDialog — keep (เก็บไว้)', () => {
+  const removed = (mark: string, over: Partial<RevReviewRowDto> = {}) =>
+    R({ mark, kind: 'removed', prev_rev: 0, suggested_rev: null, suggested_source: null, warning: null, editable: false, diff: null, ...over })
+  const P = (mark: string, over: Partial<PartReviewRowDto> = {}): PartReviewRowDto => ({ mark, kind: 'removed', slot: null, rename_hint: null, still_used: false, used_by: [], apl_used_by: [], ...over })
+  const open = (rows: RevReviewRowDto[], parts: PartReviewRowDto[] = [], onConfirm = vi.fn()) => {
+    render(<RevReviewDialog review={review({ rows, parts })} isUploading={false} onCancel={vi.fn()} onConfirm={onConfirm} allowRename />)
+    return onConfirm
+  }
+
+  it('every removed assembly and part offers เก็บไว้ after ลบออกจาก BOM; no default', () => {
+    open([removed('RF1')], [P('p1')])
+    for (const name of ['ผลของ RF1', 'ผลของ part p1']) {
+      const opts = within(screen.getByLabelText(name)).getAllByRole('option').map(o => o.textContent)
+      expect(opts.slice(0, 3)).toEqual(['— เลือก —', 'ลบออกจาก BOM', 'เก็บไว้'])
+      expect((screen.getByLabelText(name) as HTMLSelectElement).value).toBe('')
+    }
+    expect(screen.getByRole('button', { name: 'บันทึก' })).toBeDisabled()
+  })
+
+  it('keep_block: เก็บไว้ is disabled with the part named', () => {
+    open([removed('RF2', { keep_block: 'p7' })])
+    const opt = screen.getByRole('option', { name: 'เก็บไว้ไม่ได้ — part p7 เปลี่ยน' }) as HTMLOptionElement
+    expect(opt.disabled).toBe(true)
+  })
+
+  it('parts of a kept assembly get no select — grey "เก็บไว้ (ตาม RF5, RF8)" — and are not counted as undecided; keep is sent', () => {
+    const onConfirm = open([removed('RF5'), removed('RF8')], [P('p1', { used_by: ['RF5', 'RF8'] }), P('p2', { used_by: ['RF9'] })])
+    expect(screen.getByText('ยังไม่ได้เลือก 2 mark, 2 part (เปลี่ยน, ลบออกจาก BOM หรือ เก็บไว้)')).toBeInTheDocument()
+    fireEvent.change(screen.getByLabelText('ผลของ RF5'), { target: { value: 'keep' } })
+    fireEvent.change(screen.getByLabelText('ผลของ RF8'), { target: { value: 'keep' } })
+    expect(screen.queryByLabelText('ผลของ part p1')).toBeNull()
+    expect(screen.getByText('เก็บไว้ (ตาม RF5, RF8)')).toBeInTheDocument()
+    expect(screen.getByText('ยังไม่ได้เลือก 1 part (เปลี่ยน, ลบออกจาก BOM หรือ เก็บไว้)')).toBeInTheDocument()
+    fireEvent.change(screen.getByLabelText('ผลของ part p2'), { target: { value: 'delete' } })
+    fireEvent.click(screen.getByRole('button', { name: 'บันทึก' }))
+    expect(onConfirm).toHaveBeenCalledWith([], [], { assemblies: ['RF5', 'RF8'], parts: ['p1'] })
+  })
+
+  it('"ที่เหลือทั้งหมด: เก็บไว้" keeps every undecided row where keep is allowed; a blocked mark stays undecided', () => {
+    const onConfirm = open([removed('RF1'), removed('RF2', { keep_block: 'p7' }), removed('RF3')], [P('p9')])
+    fireEvent.change(screen.getByLabelText('ผลของ RF3'), { target: { value: 'delete' } })
+    fireEvent.click(screen.getByRole('button', { name: 'ที่เหลือทั้งหมด: เก็บไว้' }))
+    expect((screen.getByLabelText('ผลของ RF1') as HTMLSelectElement).value).toBe('keep')
+    expect((screen.getByLabelText('ผลของ RF3') as HTMLSelectElement).value).toBe('delete')
+    expect((screen.getByLabelText('ผลของ RF2') as HTMLSelectElement).value).toBe('')
+    expect((screen.getByLabelText('ผลของ part p9') as HTMLSelectElement).value).toBe('keep')
+    expect(screen.getByRole('button', { name: 'บันทึก' })).toBeDisabled()
+    fireEvent.change(screen.getByLabelText('ผลของ RF2'), { target: { value: 'delete' } })
+    fireEvent.click(screen.getByRole('button', { name: 'บันทึก' }))
+    expect(onConfirm).toHaveBeenCalledWith([], [], { assemblies: ['RF1'], parts: ['p9'] })
+  })
+
+  it('the incomplete-export box counts only rows not chosen keep, and tells the user about เก็บไว้', () => {
+    open([removed('CO1', { in_dn: true }), removed('CO2', { in_dn: true })], [P('w1', { still_used: true })])
+    expect(screen.getByText('— 2 mark · 1 part')).toBeInTheDocument()
+    fireEvent.change(screen.getByLabelText('ผลของ CO1'), { target: { value: 'keep' } })
+    fireEvent.change(screen.getByLabelText('ผลของ part w1'), { target: { value: 'keep' } })
+    expect(screen.getByText('— 1 mark')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: /อาจ export ไม่ครบ/ }))
+    expect(screen.getByText('ถ้าไฟล์ชุดนี้ส่งมาเฉพาะ mark ที่แก้ ให้เลือก เก็บไว้')).toBeInTheDocument()
+  })
+
+  it('rule 2: a part still named by the uploaded Assembly Part List is a decision row with that label; a kept mark shows its Dispatch Note rev', () => {
+    open([removed('RF1', { dn_rev: 3, in_dn: true })], [P('p1', { apl_used_by: ['DF5', 'DF6'] })])
+    expect(screen.getByText('ยังใช้ใน Assembly Part List: DF5, DF6')).toBeInTheDocument()
+    expect(screen.getByLabelText('ผลของ part p1')).toBeInTheDocument()
+    expect(screen.getByText('Dispatch Note: Rev 3')).toBeInTheDocument()
+  })
+
+  it('keeping a part chosen first then un-chosen: switching an assembly from keep to delete asks about its parts again', () => {
+    open([removed('RF5')], [P('p1', { used_by: ['RF5'] })])
+    fireEvent.change(screen.getByLabelText('ผลของ RF5'), { target: { value: 'keep' } })
+    expect(screen.queryByLabelText('ผลของ part p1')).toBeNull()
+    fireEvent.change(screen.getByLabelText('ผลของ RF5'), { target: { value: 'delete' } })
+    expect(screen.getByLabelText('ผลของ part p1')).toBeInTheDocument()
   })
 })

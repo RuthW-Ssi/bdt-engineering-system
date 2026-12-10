@@ -1,7 +1,7 @@
 import { useState, type CSSProperties, type ReactNode } from 'react'
 import { X, Loader2, ChevronDown, ChevronRight } from 'lucide-react'
-import type { PartReviewRowDto, RenamePairInput, RevEdit, RevReviewDto } from '../../api/dispatches'
-import { PART_FIELD_LABEL, showValue, cancelledNote, diffGroups, missingDecisions, orderReviewRows, removedStillInDn, renameNote, renamesFrom, revError, rowResult, type MissingDecision } from '../../lib/bom/markRev'
+import type { KeepChoice, PartReviewRowDto, RenamePairInput, RevEdit, RevReviewDto } from '../../api/dispatches'
+import { PART_FIELD_LABEL, showValue, autoKeptParts, cancelledNote, diffGroups, keepFrom, missingDecisions, orderReviewRows, removedStillInDn, renameNote, renamesFrom, revError, rowResult, type MissingDecision } from '../../lib/bom/markRev'
 import { InfoTip } from './InfoTip'
 
 // Per-mark Rev review before save (2026-10-26, spec decision 5) — in the style
@@ -16,11 +16,11 @@ const td: CSSProperties = { padding: '6px 10px', verticalAlign: 'top', fontSize:
 // BOM diff badges' #D1FAE5 / #FEE2E2, text #065F46 / #991B1B).
 const ROW_TINT = { warn: { bg: '#FFFBEB', fg: '#8A5A00' }, added: { bg: '#F0FDF4', fg: '#065F46' }, removed: { bg: '#FEF2F2', fg: '#991B1B' } }
 
-// A missing mark or part is deleted or renamed — the user says which before save (2026-11-23, Tao):
-// no default, save waits until every removed row has a choice. Renames go to the
+// A missing mark or part is deleted, renamed or kept (เก็บไว้, 2026-12-10) — the user says which before save:
+// no default, save waits until every removed row has a choice (a part of a kept assembly is kept with it). Renames go to the
 // rename-pair endpoint right after the upload (needs boms:update → `allowRename`).
 export type RenameChoice = RenamePairInput
-interface Props { review: RevReviewDto; isUploading: boolean; onCancel: () => void; onConfirm: (revs: RevEdit[], renames: RenameChoice[]) => void; allowRename?: boolean }
+interface Props { review: RevReviewDto; isUploading: boolean; onCancel: () => void; onConfirm: (revs: RevEdit[], renames: RenameChoice[], keep: KeepChoice) => void; allowRename?: boolean }
 
 type Slot = 'MAIN' | 'ACC' | null
 
@@ -67,27 +67,31 @@ function DiffCell({ diff }: { diff: RevReviewDto['rows'][number]['diff'] }) {
     </>
   )
 }
-/** Decisions for one kind (marks or parts) — same rules for both. */
-function useMissingDecisions(removed: { mark: string; kind: 'removed' | 'added' | 'changed' | 'unchanged' }[]) {
+/** Decisions for one kind (marks or parts) — same rules for both. `autoKept` rows (parts of a kept assembly) need none. */
+function useMissingDecisions(removed: { mark: string; kind: 'removed' | 'added' | 'changed' | 'unchanged' }[], autoKept: Map<string, string[]> = new Map()) {
   const [decisions, setDecisions] = useState<Record<string, MissingDecision>>({})
-  const undecided = missingDecisions(removed, decisions)
+  const undecided = missingDecisions(removed, decisions, autoKept)
   const takenBy = (except: string) => new Set(Object.entries(decisions).filter(([m, d]) => m !== except && typeof d === 'object').map(([, d]) => (d as { rename: string }).rename))
-  const valueOf = (mark: string) => { const d = decisions[mark]; return !d ? '' : d === 'delete' ? 'delete' : `rename:${d.rename}` }
+  const valueOf = (mark: string) => { const d = decisions[mark]; return !d ? '' : typeof d === 'string' ? d : `rename:${d.rename}` }
   const choose = (mark: string, v: string) => setDecisions(ds => {
     const next = { ...ds }
     if (!v) delete next[mark]
-    else next[mark] = v === 'delete' ? 'delete' : { rename: v.slice('rename:'.length) }
+    else next[mark] = v === 'delete' || v === 'keep' ? v : { rename: v.slice('rename:'.length) }
     return next
   })
-  const deleteRest = () => setDecisions(ds => ({ ...ds, ...Object.fromEntries(undecided.map(m => [m, 'delete' as const])) }))
-  return { decisions, undecided, takenBy, valueOf, choose, deleteRest }
+  /** bulk: every row still undecided (where `allowed`) gets `v` */
+  const setRest = (v: 'delete' | 'keep', allowed: (mark: string) => boolean = () => true) =>
+    setDecisions(ds => ({ ...ds, ...Object.fromEntries(undecided.filter(allowed).map(m => [m, v])) }))
+  return { decisions, undecided, takenBy, valueOf, choose, setRest }
 }
 
 /** Separate mode: a missing MAIN row can only become a new MAIN one (and ACC → ACC); combined has no slot. */
 const sameSlot = (a: Slot, b: Slot) => a == null || b == null || a === b
 
-function DecisionSelect({ label, mark, slot, hint, added, allowRename, unit, d }: {
+function DecisionSelect({ label, mark, slot, hint, added, allowRename, unit, keepBlock, d }: {
   label: string; mark: string; slot: Slot; hint: string | null; added: { mark: string; slot: Slot }[]; allowRename: boolean; unit: string
+  /** the part that changed in this upload — เก็บไว้ is disabled (Tao 2026-12-10, rule 1) */
+  keepBlock?: string | null
   d: ReturnType<typeof useMissingDecisions>
 }) {
   const taken = d.takenBy(mark)
@@ -99,6 +103,7 @@ function DecisionSelect({ label, mark, slot, hint, added, allowRename, unit, d }
       style={{ display: 'block', width: '100%', marginTop: 6, fontSize: 12.5, padding: '3px 4px', color: '#1F1F1F', border: `1px solid ${d.decisions[mark] ? '#C2C2C2' : '#C8202A'}`, borderRadius: 4, background: 'white' }}>
       <option value="">— เลือก —</option>
       <option value="delete">ลบออกจาก BOM</option>
+      <option value="keep" disabled={!!keepBlock}>{keepBlock ? `เก็บไว้ไม่ได้ — part ${keepBlock} เปลี่ยน` : 'เก็บไว้'}</option>
       {suggested && <optgroup label="ระบบแนะนำ"><option value={`rename:${suggested}`} disabled={taken.has(suggested)}>{`เปลี่ยนเป็น ${suggested}`}</option></optgroup>}
       {others.length > 0 && (
         <optgroup label={`เปลี่ยนเป็น ${unit}…`}>
@@ -119,11 +124,17 @@ export function RevReviewDialog({ review, isUploading, onCancel, onConfirm, allo
   const allParts: PartReviewRowDto[] = review.parts ?? []
   const removedParts = allParts.filter(p => p.kind === 'removed')
   const addedParts = allParts.filter(p => p.kind === 'added')
-  const parts = useMissingDecisions(removedParts)
-  const partsStillUsed = removedParts.filter(p => p.still_used).length
+  const autoKept = autoKeptParts(allParts, marks.decisions) // parts of a kept assembly: kept with it, no question
+  const parts = useMissingDecisions(removedParts, autoKept)
+  const blockOf = new Map(review.rows.filter(r => r.kind === 'removed').map(r => [r.mark, r.keep_block ?? null]))
+  const stillInDnNow = stillInDn.filter(m => marks.decisions[m] !== 'keep') // a kept mark is not "missing from the export"
+  const partsStillUsed = removedParts.filter(p => p.still_used && parts.decisions[p.mark] !== 'keep' && !autoKept.has(p.mark)).length
   const [partsOpen, setPartsOpen] = useState(true)
   const conflicts = review.part_conflicts ?? []
   const thickness = review.nc_profile_mismatches ?? []
+  const ncMissing = review.nc_missing ?? []
+  const ncCarried = review.nc_carried ?? []
+  const ncWarnings = review.nc_warnings ?? []
   // Filters (2026-11-23, Tao): they only hide rows — hidden undecided rows still block save and are still counted
   type Kind = RevReviewDto['rows'][number]['kind']
   const [show, setShow] = useState({ asm: true, part: true, added: true, changed: true, removed: true, unchanged: true })
@@ -138,10 +149,12 @@ export function RevReviewDialog({ review, isUploading, onCancel, onConfirm, allo
      { key: 'removed', label: 'Deleted', count: kindCount('removed') }, { key: 'unchanged', label: 'Unchanged', count: kindCount('unchanged') }],
   ] as Filter[][]).map(g => g.filter(f => f.key !== 'unchanged' || f.count > 0))
   const undecidedText = [marks.undecided.length && `${marks.undecided.length} mark`, parts.undecided.length && `${parts.undecided.length} part`].filter(Boolean).join(', ')
-  const deleteRest = () => { marks.deleteRest(); parts.deleteRest() }
+  const deleteRest = () => { marks.setRest('delete'); parts.setRest('delete') }
+  // เก็บไว้ทั้งหมด: only rows where keep is allowed (an assembly whose part changed stays undecided)
+  const keepRest = () => { marks.setRest('keep', m => !blockOf.get(m)); parts.setRest('keep') }
   const renames: RenameChoice[] = [
     ...renamesFrom(marks.decisions).map(r => ({ kind: 'ASSEMBLY' as const, ...r })),
-    ...renamesFrom(parts.decisions).map(r => ({ kind: 'PART' as const, ...r })),
+    ...renamesFrom(parts.decisions, autoKept).map(r => ({ kind: 'PART' as const, ...r })),
   ]
   const blocked = Object.values(errors).some(Boolean) || isUploading || !!undecidedText
   const warns = (r: RevReviewDto['rows'][number]) => !!r.warning || r.dn_cancelled_in_files
@@ -168,12 +181,13 @@ export function RevReviewDialog({ review, isUploading, onCancel, onConfirm, allo
             {`⚠ มี mark ใน Dispatch Note แต่ไม่มีในไฟล์ BOM: ${review.dn_only_marks.join(', ')} — ส่งไฟล์ไม่ครบ หรือผิดชุด?`}
           </div>
         )}
-        {(stillInDn.length > 0 || partsStillUsed > 0) && (
+        {(stillInDnNow.length > 0 || partsStillUsed > 0) && (
           // one box for both incomplete-export signs (Tao: two boxes is cluttered); counts only — the rows show which
-          <FoldWarning title={`⚠ ${[stillInDn.length > 0 && 'Assembly List', partsStillUsed > 0 && 'Part List'].filter(Boolean).join(' / ')} อาจ export ไม่ครบ`}
-            summary={`— ${[stillInDn.length > 0 && `${stillInDn.length} mark`, partsStillUsed > 0 && `${partsStillUsed} part`].filter(Boolean).join(' · ')}`}>
-            {stillInDn.length > 0 && <div>{`${stillInDn.length} mark ที่จะถูกลบยังอยู่ใน Dispatch Note`}</div>}
+          <FoldWarning title={`⚠ ${[stillInDnNow.length > 0 && 'Assembly List', partsStillUsed > 0 && 'Part List'].filter(Boolean).join(' / ')} อาจ export ไม่ครบ`}
+            summary={`— ${[stillInDnNow.length > 0 && `${stillInDnNow.length} mark`, partsStillUsed > 0 && `${partsStillUsed} part`].filter(Boolean).join(' · ')}`}>
+            {stillInDnNow.length > 0 && <div>{`${stillInDnNow.length} mark ที่จะถูกลบยังอยู่ใน Dispatch Note`}</div>}
             {partsStillUsed > 0 && <div>{`${partsStillUsed} part ที่จะถูกลบยังถูกใช้ใน assembly`}</div>}
+            <div>ถ้าไฟล์ชุดนี้ส่งมาเฉพาะ mark ที่แก้ ให้เลือก เก็บไว้</div>
           </FoldWarning>
         )}
         {conflicts.length > 0 && (
@@ -187,6 +201,18 @@ export function RevReviewDialog({ review, isUploading, onCancel, onConfirm, allo
             ))}
           </FoldWarning>
         )}
+        {ncMissing.length > 0 && (
+          // saving without NC is allowed (BDT-D-01, 2026-12-10); the parts are flagged and NC is added later from the BOM page
+          <FoldWarning title={`⚠ ${ncMissing.length} part ยังไม่มีไฟล์ NC — บันทึกได้ แล้วค่อยอัปโหลด NC ที่หน้า BOM (ปุ่ม Upload NC)`}>
+            {ncMissing.map(m => <div key={m} style={{ fontFamily: 'monospace', fontWeight: 600 }}>{m}</div>)}
+          </FoldWarning>
+        )}
+        {ncCarried.length > 0 && (
+          <FoldWarning title={`ℹ ${ncCarried.length} part ใช้ข้อมูล NC จากเวอร์ชันก่อน (ไม่มีไฟล์ NC ใหม่)`}>
+            {ncCarried.map(c => <div key={c.mark}><span style={{ fontFamily: 'monospace', fontWeight: 600, marginRight: 10 }}>{c.mark}</span>{`NC from ${c.from}`}</div>)}
+          </FoldWarning>
+        )}
+        {ncWarnings.map(w => <div key={w} style={warnBox}>{`⚠ ${w}`}</div>)}
         {thickness.length > 0 && (
           // Part List profile is kept (2026-11-25, Tao); warn only, save not blocked
           <FoldWarning title={`⚠ ${thickness.length} part ความหนาใน Part List ไม่ตรงกับไฟล์ NC — ระบบจะใช้ของ Part List`}>
@@ -239,8 +265,9 @@ export function RevReviewDialog({ review, isUploading, onCancel, onConfirm, allo
                     {rowResult(r, review.has_dn)}
                     {cancelledNote(r) && <div style={{ color: '#8A5A00', marginTop: 4, fontSize: 12, lineHeight: 1.4 }}>{cancelledNote(r)}</div>}
                     {renameNote(r) && <div style={{ color: '#555', marginTop: 4, fontSize: 12, lineHeight: 1.4 }}>{renameNote(r)}</div>}
+                    {r.kind === 'removed' && r.dn_rev != null && <div style={{ color: 'var(--color-chrome-600)', marginTop: 4, fontSize: 12, lineHeight: 1.4 }}>{`Dispatch Note: Rev ${r.dn_rev}`}</div>}
                     {r.kind === 'removed' && (
-                      <DecisionSelect label={`ผลของ ${r.mark}`} mark={r.mark} slot={r.slot} hint={r.rename_hint} added={addedMarks} allowRename={allowRename} unit="mark" d={marks} />
+                      <DecisionSelect label={`ผลของ ${r.mark}`} mark={r.mark} slot={r.slot} hint={r.rename_hint} added={addedMarks} allowRename={allowRename} unit="mark" keepBlock={r.keep_block} d={marks} />
                     )}
                   </td>
                   <td style={{ ...td, whiteSpace: 'nowrap' }}>
@@ -279,7 +306,10 @@ export function RevReviewDialog({ review, isUploading, onCancel, onConfirm, allo
                         <td style={{ ...td, color: ROW_TINT.removed.fg }}>
                           ถูกลบออกจาก BOM
                           {p.still_used && <div style={{ color: '#8A5A00', marginTop: 4, fontSize: 12, lineHeight: 1.4 }}>⚠ ยังถูกใช้ใน assembly</div>}
-                          <DecisionSelect label={`ผลของ part ${p.mark}`} mark={p.mark} slot={p.slot} hint={p.rename_hint} added={addedParts} allowRename={allowRename} unit="part" d={parts} />
+                          {(p.apl_used_by?.length ?? 0) > 0 && <div style={{ color: 'var(--color-molten-600)', marginTop: 4, fontSize: 12, lineHeight: 1.4 }}>{`ยังใช้ใน Assembly Part List: ${p.apl_used_by!.join(', ')}`}</div>}
+                          {autoKept.has(p.mark)
+                            ? <div style={{ color: 'var(--color-chrome-400)', marginTop: 6, fontSize: 12.5 }}>{`เก็บไว้ (ตาม ${autoKept.get(p.mark)!.join(', ')})`}</div>
+                            : <DecisionSelect label={`ผลของ part ${p.mark}`} mark={p.mark} slot={p.slot} hint={p.rename_hint} added={addedParts} allowRename={allowRename} unit="part" d={parts} />}
                         </td>
                         <td style={td} />
                       </tr>
@@ -294,12 +324,13 @@ export function RevReviewDialog({ review, isUploading, onCancel, onConfirm, allo
         <div className="flex items-center justify-end" style={{ gap: 8, padding: '14px 20px', borderTop: '1px solid #EEE' }}>
           {undecidedText && (
             <>
-              <span style={{ marginRight: 'auto', fontSize: 12.5, color: '#991B1B' }}>{`ยังไม่ได้เลือก ${undecidedText} (เปลี่ยน หรือ ลบออกจาก BOM)`}</span>
+              <span style={{ marginRight: 'auto', fontSize: 12.5, color: 'var(--color-ssi-800)' }}>{`ยังไม่ได้เลือก ${undecidedText} (เปลี่ยน, ลบออกจาก BOM หรือ เก็บไว้)`}</span>
+              <button onClick={keepRest} disabled={isUploading} style={{ fontSize: 13, padding: '6px 12px', borderRadius: 6, border: '1px solid var(--color-chrome-200)', background: 'white', color: 'var(--color-chrome-900)' }}>ที่เหลือทั้งหมด: เก็บไว้</button>
               <button onClick={deleteRest} disabled={isUploading} style={{ fontSize: 13, padding: '6px 12px', borderRadius: 6, border: '1px solid #F3C7C9', background: '#FDF1F1', color: '#991B1B' }}>ที่เหลือทั้งหมด: ลบออกจาก BOM</button>
             </>
           )}
           <button onClick={onCancel} disabled={isUploading} className="disabled:opacity-40" style={{ fontSize: 13, padding: '6px 16px', borderRadius: 6, border: '1px solid #E0E0E0', background: 'white' }}>ยกเลิก</button>
-          <button onClick={() => onConfirm(editable.map(r => ({ mark: r.mark, rev: Number(values[r.mark]) })), renames)} disabled={blocked}
+          <button onClick={() => onConfirm(editable.map(r => ({ mark: r.mark, rev: Number(values[r.mark]) })), renames, keepFrom(marks.decisions, parts.decisions, autoKept))} disabled={blocked}
             className="flex items-center gap-1.5 rounded-md text-white disabled:opacity-40" style={{ height: 34, padding: '0 20px', fontSize: 13, fontWeight: 600, background: '#185FA5' }}>
             {isUploading && <Loader2 size={13} className="animate-spin" />}บันทึก
           </button>

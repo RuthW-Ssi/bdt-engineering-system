@@ -18,8 +18,11 @@ vi.mock('sonner', () => ({ toast: { warning: vi.fn(), success: vi.fn(), error: v
 const mockedApi = vi.mocked(dispatchesApi)
 
 const emptyReview: RevReviewDto = { base_dispatch_id: 7, has_dn: false, rows: [], dn_only_marks: [], dn_warnings: [] }
-const cleanResult: UploadPreviewDto = { unmatchedAssemblyMarks: [], unmatchedPartMarks: [], review: emptyReview }
-const mismatchResult: UploadPreviewDto = { unmatchedAssemblyMarks: ['A9'], unmatchedPartMarks: [], review: emptyReview }
+const cleanResult: UploadPreviewDto = { unmatchedAssemblyMarks: [], unmatchedPartMarks: [], manual_prefill: [], review: emptyReview }
+const mismatchResult: UploadPreviewDto = { unmatchedAssemblyMarks: ['A9'], unmatchedPartMarks: [], manual_prefill: [], review: emptyReview }
+const prefill = { part_mark: 'p10', slot: null, profile: 'PL10', grade: null, length_mm: null, weight_kg: 1.5, qty: 2, description: null, used_by: ['A1 ×1'], conflicts: [], nc_file: null }
+const partsGap: UploadPreviewDto = { unmatchedAssemblyMarks: [], unmatchedPartMarks: ['p10'], manual_prefill: [prefill], review: emptyReview }
+const manualRows = [{ part_mark: 'p10', profile: 'PL10', length_mm: 300, weight_kg: 1.5, qty: 2 }]
 const reviewRow = { mark: 'B1', kind: 'changed' as const, prev_rev: 1, suggested_rev: 2, suggested_source: 'MANUAL' as const, dn_rev: null, dn_status: null, in_dn: false, warning: 'CHANGED_NO_REV_UP' as const, dn_cancelled_in_files: false, rename_hint: null, editable: true, diff: null, slot: null }
 const reviewResult: UploadPreviewDto = { ...cleanResult, review: { ...emptyReview, rows: [reviewRow] } }
 
@@ -52,6 +55,15 @@ describe('useUploadBomWithPreview', () => {
     expect(result.current.pendingMismatch).toBeNull()
   })
 
+  it('opens the review when only nc_missing is set (BDT-D-01): nothing is saved until the user confirms', async () => {
+    mockedApi.previewUpload.mockResolvedValue({ ...cleanResult, review: { ...emptyReview, nc_missing: ['P1', 'P2'] } })
+    mockedApi.upload.mockResolvedValue({} as never)
+    const { result } = renderHook(() => useUploadBomWithPreview(), { wrapper })
+    await act(async () => { await result.current.submit(makeFormData()) })
+    expect(mockedApi.upload).not.toHaveBeenCalled()
+    expect(result.current.pendingReview?.nc_missing).toEqual(['P1', 'P2'])
+  })
+
   it('mismatch found: upload is held, pendingMismatch is set', async () => {
     mockedApi.previewUpload.mockResolvedValue(mismatchResult)
     mockedApi.upload.mockResolvedValue({} as never)
@@ -67,23 +79,58 @@ describe('useUploadBomWithPreview', () => {
     expect(result.current.pendingMismatch).toEqual(mismatchResult)
   })
 
-  it('confirm(): proceeds with the held upload and clears pendingMismatch', async () => {
-    mockedApi.previewUpload.mockResolvedValue(mismatchResult)
-    mockedApi.upload.mockResolvedValue({} as never)
-
+  it('there is no confirm() any more — a blocked upload cannot be forced through', () => {
     const { result } = renderHook(() => useUploadBomWithPreview(), { wrapper })
+    expect('confirm' in result.current).toBe(false)
+  })
 
-    await act(async () => {
-      await result.current.submit(makeFormData())
-    })
-    expect(result.current.pendingMismatch).toEqual(mismatchResult)
+  it('submitManual(): re-previews with manual_parts, then the upload carries the rows', async () => {
+    mockedApi.previewUpload.mockResolvedValueOnce(partsGap).mockResolvedValueOnce(cleanResult)
+    mockedApi.upload.mockResolvedValue({} as never)
+    const { result } = renderHook(() => useUploadBomWithPreview(), { wrapper })
+    const fd = makeFormData()
+    fd.append('project_id', '1')
+    await act(async () => { await result.current.submit(fd) })
+    expect(result.current.pendingMismatch).toEqual(partsGap)
 
-    await act(async () => {
-      await result.current.confirm()
-    })
+    await act(async () => { await result.current.submitManual(manualRows) })
 
-    expect(mockedApi.upload).toHaveBeenCalledTimes(1)
+    const previewFd = mockedApi.previewUpload.mock.calls[1][0] as FormData
+    expect(JSON.parse(previewFd.get('manual_parts') as string)).toEqual(manualRows)
     expect(result.current.pendingMismatch).toBeNull()
+    expect(mockedApi.upload).toHaveBeenCalledTimes(1)
+    const uploadFd = mockedApi.upload.mock.calls[0][0] as FormData
+    expect(JSON.parse(uploadFd.get('manual_parts') as string)).toEqual(manualRows)
+  })
+
+  it('submitManual(): still blocked → the modal again, nothing uploaded', async () => {
+    mockedApi.previewUpload.mockResolvedValueOnce(partsGap).mockResolvedValueOnce(mismatchResult)
+    const { result } = renderHook(() => useUploadBomWithPreview(), { wrapper })
+    await act(async () => { await result.current.submit(makeFormData()) })
+    await act(async () => { await result.current.submitManual(manualRows) })
+    expect(result.current.pendingMismatch).toEqual(mismatchResult)
+    expect(mockedApi.upload).not.toHaveBeenCalled()
+  })
+
+  it('submitManual(): a 400 rejects, the blocked state stays so the dialog keeps its edits', async () => {
+    mockedApi.previewUpload.mockResolvedValueOnce(partsGap).mockRejectedValueOnce({ response: { status: 400 } })
+    const { result } = renderHook(() => useUploadBomWithPreview(), { wrapper })
+    await act(async () => { await result.current.submit(makeFormData()) })
+    await act(async () => { await expect(result.current.submitManual(manualRows)).rejects.toBeDefined() })
+    expect(result.current.pendingMismatch).toEqual(partsGap)
+    expect(mockedApi.upload).not.toHaveBeenCalled()
+  })
+
+  it('submitManual(): a clean preview with review rows opens the review; cancel() forgets the rows', async () => {
+    mockedApi.previewUpload.mockResolvedValueOnce(partsGap).mockResolvedValueOnce(reviewResult)
+    const { result } = renderHook(() => useUploadBomWithPreview(), { wrapper })
+    await act(async () => { await result.current.submit(makeFormData()) })
+    await act(async () => { await result.current.submitManual(manualRows) })
+    expect(result.current.pendingReview).not.toBeNull()
+    expect(result.current.pendingMismatch).toBeNull()
+    act(() => { result.current.cancel() })
+    await act(async () => { expect(await result.current.submitManual(manualRows)).toBeNull() }) // nothing pending any more
+    expect(mockedApi.previewUpload).toHaveBeenCalledTimes(2)
   })
 
   it('cancel(): clears pendingMismatch without ever uploading', async () => {
@@ -167,6 +214,35 @@ describe('useUploadBomWithPreview', () => {
     await act(async () => { await result.current.submit(new FormData()) })
     await act(async () => { await result.current.confirmReview([]) })
     expect((mockedApi.upload.mock.calls[0][0] as FormData).has('renames')).toBe(false)
+  })
+
+  it('keep: sent as JSON with the upload; nothing kept → no keep field', async () => {
+    mockedApi.previewUpload.mockResolvedValue(reviewResult)
+    mockedApi.upload.mockResolvedValue({ id: 104 } as never)
+    const { result } = renderHook(() => useUploadBomWithPreview(), { wrapper })
+    await act(async () => { await result.current.submit(new FormData()) })
+    await act(async () => { await result.current.confirmReview([], [], { assemblies: ['RF1'], parts: ['p1'] }) })
+    expect(JSON.parse(String((mockedApi.upload.mock.calls[0][0] as FormData).get('keep')))).toEqual({ assemblies: ['RF1'], parts: ['p1'] })
+    mockedApi.previewUpload.mockResolvedValue(reviewResult)
+    await act(async () => { await result.current.submit(new FormData()) })
+    await act(async () => { await result.current.confirmReview([], [], { assemblies: [], parts: [] }) })
+    expect((mockedApi.upload.mock.calls[1][0] as FormData).has('keep')).toBe(false)
+  })
+
+  it('parts-only removal (no mark rows) still opens the review instead of saving without asking', async () => {
+    mockedApi.previewUpload.mockResolvedValue({ ...cleanResult, review: { ...emptyReview, parts: [{ mark: 'w1', kind: 'removed', slot: null, rename_hint: null, still_used: false }] } })
+    const { result } = renderHook(() => useUploadBomWithPreview(), { wrapper })
+    await act(async () => { await result.current.submit(new FormData()) })
+    expect(mockedApi.upload).not.toHaveBeenCalled()
+    expect(result.current.pendingReview?.parts).toHaveLength(1)
+  })
+
+  it('only added parts (nothing to decide) saves straight away as before', async () => {
+    mockedApi.previewUpload.mockResolvedValue({ ...cleanResult, review: { ...emptyReview, parts: [{ mark: 'n1', kind: 'added', slot: null, rename_hint: null, still_used: false }] } })
+    mockedApi.upload.mockResolvedValue({ id: 105 } as never)
+    const { result } = renderHook(() => useUploadBomWithPreview(), { wrapper })
+    await act(async () => { await result.current.submit(new FormData()) })
+    expect(mockedApi.upload).toHaveBeenCalledTimes(1)
   })
 
   it('a failed pairing does not fail the upload — it says so and the post-save dialog can pair', async () => {

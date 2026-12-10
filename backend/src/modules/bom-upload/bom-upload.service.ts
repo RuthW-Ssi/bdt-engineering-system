@@ -13,11 +13,13 @@ import { parseDispatchNoteRevs } from '../manufacturing-orders/mo-part/dispatch-
 import { assertZoneMode } from './zone-mode'
 import { MoBomSyncService } from '../manufacturing-orders/mo-bom-sync.service'
 import { afterBomChange } from './after-bom-change'
-import { decideParts, decideRevs, partConflicts, type PartConflict, finalizeRevs, partLine, reviewRows, snapshot, snapshotsFromUpload, type DnRev, type PartReviewRow, type PrevMark, type PrevPart, type RevDecision, type RevEdit, type RevRow } from './mark-rev'
+import { decideParts, decideRevs, fillMissingParts, keepPlan, partConflicts, type PartConflict, finalizeRevs, partLine, reviewRows, snapshot, snapshotsFromUpload, type DnRev, type PartReviewRow, type PrevMark, type PrevPart, type RevDecision, type KeepChoice, type RevEdit, type RevRow } from './mark-rev'
 import { MarkRenameService, type RenamePairInput } from './mark-rename.service'
 import { SEPARATE_DOC_TYPES, dnSlotOf, isDispatchNote } from './filename-classifier'
 import type { BomDocType } from './filename-classifier'
-import { parseNcDetail } from './nc-parser'
+import { mergeNc, readNcFiles, assertNcHavePart, ncDetailOfRow } from './nc-merge'
+import type { NcCarriedFrom, NcRead } from './nc-merge'
+import { uploadGaps, manualPrefill, manualEntryAttrs, manualMissingLength, manualToParts, type ManualPartInput, type ManualPartPrefill, type ManualEntry } from './manual-parts'
 import { aliasesOf } from '../mark-rename/mark-alias'
 import type { NcDetail } from './nc-parser'
 import type { QueryDispatchDto } from './dto/dispatch.dto'
@@ -52,10 +54,10 @@ export interface JunctionMismatch {
 }
 
 export interface UploadScope { projectId: number; zoneId: number; subZoneId: number | null }
-export interface RevReview { base_dispatch_id: number | null; has_dn: boolean; rows: RevRow[]; parts: PartReviewRow[]; part_conflicts: PartConflict[]; nc_profile_mismatches: NcProfileMismatch[]; dn_only_marks: string[]; dn_warnings: string[] }
-export interface UploadPreview { unmatchedAssemblyMarks: string[]; unmatchedPartMarks: string[]; review: RevReview }
+export interface RevReview { base_dispatch_id: number | null; has_dn: boolean; rows: RevRow[]; parts: PartReviewRow[]; part_conflicts: PartConflict[]; nc_profile_mismatches: NcProfileMismatch[]; nc_missing: string[]; nc_carried: { mark: string; from: string }[]; nc_warnings: string[]; dn_only_marks: string[]; dn_warnings: string[] }
+export interface UploadPreview { unmatchedAssemblyMarks: string[]; unmatchedPartMarks: string[]; manual_prefill: ManualPartPrefill[]; review: RevReview }
 /** `partSlots`: the slots whose ACTIVE parts this upload supersedes — null = all (combined). */
-interface Prepared { parsed: Map<BomDocType, ParsedBomFile>; dedupedParts: ParsedPart[]; partSlots: ('MAIN' | 'ACC')[] | null; dn: { marks: DnRev[]; warnings: string[] } | null; ncProfileMismatches: NcProfileMismatch[] }
+interface Prepared { parsed: Map<BomDocType, ParsedBomFile>; dedupedParts: ParsedPart[]; partSlots: ('MAIN' | 'ACC')[] | null; ncMissing: string[]; ncCarried: Map<string, NcCarriedFrom>; ncWarnings: string[]; dn: { marks: DnRev[]; warnings: string[] } | null; ncProfileMismatches: NcProfileMismatch[]; reads: Map<string, NcRead>; sharedFrom: SlotName | null; manual: ManualPartInput[] }
 
 type SlotName = 'MAIN' | 'ACC'
 /** One Part List in a separate upload is shared by MAIN and ACC (2026-11-23, Tao): each part takes the slot of
@@ -102,7 +104,6 @@ const PROCURED_MARK_PATTERN = /(?:^|-)(?:lpx|px)\d/i
 // export (SD3A PHASE 2) that every in-house-fabricated part with a "PL"
 // (plate) profile has one, while angle/pipe/round-bar/H-beam sections (cut by
 // saw, not CNC) never do.
-const isPlateProfile = (profile: string | null | undefined) => (profile ?? '').trim().toUpperCase().startsWith('PL')
 
 /** Plate thickness from "PL16x200" / "PL16" / "pl 10X150"; null if not a plate profile. */
 const plateThickness = (profile: string | null | undefined): number | null => {
@@ -146,6 +147,54 @@ export function findMismatchedJunctions(
   return mismatches
 }
 
+/** `bom_part.attributes` of a part that took its NC values from the previous version (BDT-D-05). */
+export function carriedAttributes(c: NcCarriedFrom) {
+  return { nc_carried_from: { dispatch_id: c.dispatch_id, upload_label: c.upload_label }, ...(c.nc_history.length ? { nc_history: c.nc_history } : {}) } as Prisma.InputJsonObject
+}
+
+export interface NcFilled { mark: string; file: string; at: string; by: { id: number; name: string } | null; changes: { field: string; old: unknown; new: unknown }[] }
+export interface NcCarried { mark: string; dispatch_id: number; upload_label: string }
+export interface NcStatus { need: number; have: number; missing: string[]; carried: NcCarried[]; filled: NcFilled[] }
+
+/** NC status of a BOM (2026-12-10, features/bom-nc-later-plan): parts that need NC, those flagged `nc_missing`
+ *  (a row without the flag — legacy or filled — counts as having NC) and the fills made later, newest first. */
+export function ncStatusOf(rows: { part_mark: string; profile: string | null; attributes: unknown }[]): NcStatus {
+  const need = new Set<string>(), missing = new Set<string>()
+  const filled = new Map<string, NcFilled>()
+  const carried = new Map<string, NcCarried>()
+  for (const r of rows) {
+    const attrs = (r.attributes && typeof r.attributes === 'object' ? r.attributes : {}) as { nc_missing?: unknown; nc_history?: unknown; nc_carried_from?: { dispatch_id: number; upload_label: string } }
+    for (const h of Array.isArray(attrs.nc_history) ? attrs.nc_history as NcFilled[] : []) {
+      filled.set(`${r.part_mark}|${h.at}|${h.file}`, { mark: r.part_mark, file: h.file, at: h.at, by: h.by ?? null, changes: h.changes ?? [] })
+    }
+    if (!requiresNcFile({ part_mark: r.part_mark, profile: r.profile ?? undefined })) continue
+    need.add(r.part_mark)
+    if (attrs.nc_missing === true) missing.add(r.part_mark)
+    else if (attrs.nc_carried_from) carried.set(r.part_mark, { mark: r.part_mark, ...attrs.nc_carried_from })
+  }
+  return {
+    need: need.size, have: need.size - missing.size, missing: [...missing].sort(),
+    carried: [...carried.values()].sort((a, b) => a.mark.localeCompare(b.mark)),
+    filled: [...filled.values()].sort((a, b) => b.at.localeCompare(a.at)),
+  }
+}
+
+/** `bom_part.attributes` of an uploaded row: nc_missing, or the carried NC origin, plus manual_entry (2026-12-10). {} → no attributes. */
+function partAttributes(mark: string, prep: Pick<Prepared, 'ncMissing' | 'ncCarried'>, manualEntries: Map<string, ManualEntry>) {
+  const attrs = {
+    ...(prep.ncMissing.includes(mark) ? { nc_missing: true } : {}),
+    ...(prep.ncCarried.has(mark) ? carriedAttributes(prep.ncCarried.get(mark)!) : {}),
+    ...(manualEntries.has(mark) ? { manual_entry: manualEntries.get(mark)! } : {}),
+  }
+  return Object.keys(attrs).length ? { attributes: attrs as unknown as Prisma.InputJsonObject } : {}
+}
+
+/** `attributes.manual_entry` of a stored part, or null. */
+export function manualEntryOf(attributes: unknown): ManualEntry | null {
+  const m = attributes && typeof attributes === 'object' && !Array.isArray(attributes) ? (attributes as { manual_entry?: ManualEntry }).manual_entry : undefined
+  return m ?? null
+}
+
 const STALE_PREVIEW_MESSAGE = 'มีคนอัปโหลด BOM ของ zone นี้ไปแล้วระหว่างที่ตรวจ — กดอัปโหลดใหม่อีกครั้ง'
 
 @Injectable()
@@ -172,21 +221,45 @@ export class BomUploadService {
     subZoneId: number | null,
     uid: number,
     uploadMode: 'combined' | 'separate' = 'combined',
-    opts: { revs?: RevEdit[]; baseDispatchId?: number | null; userName?: string; renames?: RenamePairInput[] } = {},
+    opts: { revs?: RevEdit[]; baseDispatchId?: number | null; userName?: string; renames?: RenamePairInput[]; keep?: KeepChoice; manual?: ManualPartInput[] } = {},
   ) {
     // 1–2. Validate + parse everything (fail fast before any I/O) — same path as preview
-    const prep = this.prepare(files, ncFiles, uploadMode)
+    const scope: UploadScope = { projectId, zoneId, subZoneId }
+    await this.assertNcComplete(scope)
+    const prep = await this.carryNc(this.prepare(files, ncFiles, uploadMode, opts.manual ?? []), scope)
     const { parsed, dedupedParts } = prep
     const { zone, subZone } = await this.scopeOf({ projectId, zoneId, subZoneId })
     await assertZoneMode(this.prisma, { projectId, zoneId, subZoneId }, uploadMode)
 
     // 3. Per-mark revs (2026-10-26): recompute the review server-side, refuse a
     //    stale preview, then validate the user's edits — never trust the client.
-    const { decision, baseDispatchId } = await this.decide(prep, uploadMode, { projectId, zoneId, subZoneId })
+    //    Keep (2026-12-10): a removed mark the user kept is copied into the new version; the
+    //    rest is deleted as before. A kept assembly keeps its parts; a rule-2 part the user
+    //    deletes is left out of the snapshots so its rev reflects the dropped link.
+    const keep = opts.keep ?? { assemblies: [], parts: [] }
+    const partBase = await this.loadPartBase(prep, scope)
+    // Manual parts (2026-12-10): parts the Assembly Part List names that no list covers block the save — before any I/O
+    const { gaps, prefill } = this.checkGaps(prep, partBase)
+    if (gaps.unmatchedAssemblyMarks.length || gaps.unmatchedPartMarks.length) {
+      throw new BadRequestException({
+        code: 'APL_UNMATCHED',
+        message: 'The Assembly Part List names assemblies or parts that are not in the other lists — fix the files or enter the parts manually',
+        unmatched_assemblies: gaps.unmatchedAssemblyMarks, unmatched_parts: gaps.unmatchedPartMarks,
+      })
+    }
+    assertNcHavePart(prep.reads, new Set((prep.parsed.get('PART_LIST')?.parts ?? []).map(p => p.part_mark)))
+    const manualEntries = manualEntryAttrs(prep.manual, prefill, { id: uid, name: opts.userName ?? '' }, new Date().toISOString())
+    const partRows = this.partReview(prep, uploadMode, partBase)
+    const keptAsm = new Set(keep.assemblies)
+    const keptPart = new Set([...keep.parts, ...partRows.filter(r => r.kind === 'removed' && r.used_by.some(a => keptAsm.has(a))).map(r => r.mark)])
+    const dropped = new Set(partRows.filter(r => r.kind === 'removed' && !keptPart.has(r.mark)).map(r => r.mark))
+    const { decision, baseDispatchId } = await this.decide(prep, uploadMode, scope, { zoneParts: this.zoneParts(partBase), skip: dropped })
     if (opts.baseDispatchId !== undefined && opts.baseDispatchId !== baseDispatchId) {
       throw new ConflictException(STALE_PREVIEW_MESSAGE)
     }
     const finalRevs = finalizeRevs(decision, opts.revs ?? [])
+    const plan = keepPlan({ decision, partRows, keep, renames: opts.renames ?? [] })
+    if (plan.errors.length) throw new BadRequestException(plan.errors.join(' · '))
 
     // 4. Save files to storage (outside the transaction — I/O first). Key is
     //    `bom/<project_code>/<zone_code>/[<subzone_code>/]<name>-rev<n>.<ext>`
@@ -219,13 +292,15 @@ export class BomUploadService {
       const asmList = parsed.get('ASSEMBLY_LIST')
       const asmPartList = parsed.get('ASSEMBLY_PART_LIST')
 
+      const copiedFrom: number[] = [] // dispatches the kept rows were copied from — their paint / progress carry too
       const { dispatchId, assemblyIdByMark, partIdByMark } = await this.prisma.$transaction(async tx => {
         // Stale check again inside the transaction (the first one runs before the
         // file I/O): an upload that landed meanwhile makes the reviewed revs stale.
-        if (opts.baseDispatchId !== undefined) {
-          const head = await reviewHeadId(tx, { projectId, zoneId, subZoneId })
-          if (head !== opts.baseDispatchId) throw new ConflictException(STALE_PREVIEW_MESSAGE)
-        }
+        const head = await reviewHeadId(tx, { projectId, zoneId, subZoneId })
+        // Same row lock as the NC-later save (nc-fill.service): the two cannot interleave. The NC check re-runs under the lock.
+        if (head != null) await tx.$queryRaw`SELECT id FROM bom_dispatch WHERE id = ${head} FOR UPDATE`
+        if (opts.baseDispatchId !== undefined && head !== opts.baseDispatchId) throw new ConflictException(STALE_PREVIEW_MESSAGE)
+        await this.assertNcComplete(scope, tx)
         const latest = await tx.bom_dispatch.findFirst({
           where: { project_id: projectId, zone_id: zoneId, sub_zone_id: subZoneId },
           orderBy: { revision: 'desc' },
@@ -357,6 +432,7 @@ export class BomUploadService {
               length_mm: p.length_mm,
               weight_kg: p.weight_kg,
               slot: p.slot ?? null,
+              ...partAttributes(p.part_mark, prep, manualEntries),
               create_uid: uid,
               write_uid: uid,
             })),
@@ -364,11 +440,46 @@ export class BomUploadService {
           for (const row of rows) partIdByMark.set(row.part_mark, row.id)
         }
 
+        // Kept parts (2026-12-10): each removed part the user kept is copied into this version as an
+        // ACTIVE row, every column as it was. Never matched or NC-checked — product_id is copied too.
+        const zoneScope = { project_id: projectId, zone_id: zoneId, sub_zone_id: subZoneId }
+        const partCopies = plan.partIds.length ? await tx.bom_part.findMany({ where: { id: { in: plan.partIds }, dispatch: zoneScope } }) : []
+        const copyParts = partCopies.filter((p, i) => !partIdByMark.has(p.part_mark) && partCopies.findIndex(q => q.part_mark === p.part_mark) === i)
+        if (copyParts.length) {
+          const rows = await tx.bom_part.createManyAndReturn({
+            data: copyParts.map(p => ({
+              dispatch_id: d.id, part_mark: p.part_mark, description: p.description, profile: p.profile, grade: p.grade, qty: p.qty,
+              length_mm: p.length_mm, weight_kg: p.weight_kg, attributes: p.attributes ?? {}, status: 'ACTIVE', slot: p.slot,
+              product_id: p.product_id, match_status: p.match_status, create_uid: uid, write_uid: uid,
+            })),
+          })
+          for (const row of rows) partIdByMark.set(row.part_mark, row.id)
+        }
+        const keptAsmSrc = plan.asmIds.length
+          ? await tx.bom_assembly.findMany({ where: { id: { in: plan.asmIds }, dispatch: zoneScope }, include: { assembly_parts: { include: { part: { select: { part_mark: true } } } } } })
+          : []
+        const copyAsm = keptAsmSrc.filter((a, i) => keptAsmSrc.findIndex(q => q.assembly_mark === a.assembly_mark) === i)
+
+        // A part the junctions name that this upload's Part List lacks links to the zone's ACTIVE row of
+        // that mark (a kept copy, or a row of a slot this upload does not replace). Only when a Part List came.
+        const aplRows = asmPartList?.assemblyParts ?? []
+        const wantMarks = new Set<string>([
+          ...(dedupedParts.length ? aplRows.filter(j => assemblyIdByMark.has(j.assembly_mark)).map(j => j.part_mark) : []),
+          ...copyAsm.flatMap(a => a.assembly_parts.map(ap => ap.part.part_mark)),
+        ])
+        const needFallback = [...wantMarks].filter(m => !partIdByMark.has(m))
+        const fallbackId = new Map<string, number>()
+        if (needFallback.length) {
+          const rows = await tx.bom_part.findMany({ where: { status: 'ACTIVE', part_mark: { in: needFallback }, dispatch: zoneScope }, select: { id: true, part_mark: true }, orderBy: { id: 'desc' } })
+          for (const r of rows) if (!fallbackId.has(r.part_mark)) fallbackId.set(r.part_mark, r.id)
+        }
+        const partIdOf = (mark: string) => partIdByMark.get(mark) ?? fallbackId.get(mark)
+
         // bom_assembly_part junctions — batch insert
-        if (asmPartList?.assemblyParts.length) {
+        if (aplRows.length) {
           const assemblyMarks = new Set(assemblyIdByMark.keys())
-          const partMarks = new Set(partIdByMark.keys())
-          const mismatches = findMismatchedJunctions(asmPartList.assemblyParts, assemblyMarks, partMarks)
+          const partMarks = new Set([...partIdByMark.keys(), ...(dedupedParts.length ? fallbackId.keys() : [])])
+          const mismatches = findMismatchedJunctions(aplRows, assemblyMarks, partMarks)
           const mismatchKeys = new Set(mismatches.map(m => `${m.assembly_mark}\0${m.part_mark}`))
           for (const m of mismatches) {
             this.logger.warn(
@@ -383,10 +494,10 @@ export class BomUploadService {
           // whole upload. Keep the first occurrence, log the rest.
           const seenPairs = new Set<string>()
           const junctions: { assembly_id: number; part_id: number; qty: number; sequence?: number; create_uid: number }[] = []
-          for (const ap of asmPartList.assemblyParts) {
+          for (const ap of aplRows) {
             if (mismatchKeys.has(`${ap.assembly_mark}\0${ap.part_mark}`)) continue
             const assembly_id = assemblyIdByMark.get(ap.assembly_mark)!
-            const part_id = partIdByMark.get(ap.part_mark)!
+            const part_id = partIdOf(ap.part_mark)!
             const pairKey = `${assembly_id}\0${part_id}`
             if (seenPairs.has(pairKey)) {
               this.logger.warn(
@@ -400,17 +511,61 @@ export class BomUploadService {
           if (junctions.length) await tx.bom_assembly_part.createMany({ data: junctions })
         }
 
+        // Kept assemblies: copied as ACTIVE rows (rev, qty, size, weight, slot, product as they were) with their links.
+        // Added to assemblyIdByMark after the junctions above so the uploaded Assembly Part List never links to them.
+        if (copyAsm.length) {
+          const rows = await tx.bom_assembly.createManyAndReturn({
+            data: copyAsm.map(a => ({
+              dispatch_id: d.id, assembly_mark: a.assembly_mark, name: a.name, qty: a.qty, weight_kg: a.weight_kg, surface_area_m2: a.surface_area_m2,
+              length_mm: a.length_mm, width_mm: a.width_mm, height_mm: a.height_mm, attributes: a.attributes ?? {}, status: 'ACTIVE', slot: a.slot,
+              rev: a.rev, rev_source: a.rev_source, dn_status: a.dn_status, product_id: a.product_id, match_status: a.match_status, create_uid: uid, write_uid: uid,
+            })),
+          })
+          const newIdOf = new Map(rows.map(r => [r.assembly_mark, r.id]))
+          const links = copyAsm.flatMap(a => a.assembly_parts.flatMap(ap => {
+            const part_id = partIdOf(ap.part.part_mark)
+            if (part_id == null) {
+              this.logger.warn(`kept assembly ${a.assembly_mark}: part ${ap.part.part_mark} has no ACTIVE row — link not copied`)
+              return []
+            }
+            return [{ assembly_id: newIdOf.get(a.assembly_mark)!, part_id, qty: ap.qty, sequence: ap.sequence, create_uid: uid }]
+          }))
+          if (links.length) await tx.bom_assembly_part.createMany({ data: links, skipDuplicates: true })
+          for (const r of rows) assemblyIdByMark.set(r.assembly_mark, r.id)
+          copiedFrom.push(...copyAsm.map(a => a.dispatch_id))
+        }
+        copiedFrom.push(...copyParts.map(p => p.dispatch_id))
+
+        // A kept part's total qty (bom_part.qty = Part List total, pieces for the whole zone) follows the new version:
+        // Σ over ACTIVE assemblies linking it of assembly qty × link qty (link qty = per set). Parts of this upload's
+        // Part List / NC are never touched. No link left → keeps its old qty. (Tao 2026-12-10, option a)
+        if (copyParts.length) {
+          const copyIdBySource = new Map(copyParts.map(p => [p.id, partIdByMark.get(p.part_mark)!]))
+          const targetOf = new Map<number, number>() // any row id of the part (copy or source) → the copy
+          for (const [src, copy] of copyIdBySource) { targetOf.set(src, copy); targetOf.set(copy, copy) }
+          const linked = await tx.bom_assembly_part.findMany({
+            where: { part_id: { in: [...targetOf.keys()] }, assembly: { status: 'ACTIVE' } },
+            select: { part_id: true, qty: true, assembly: { select: { qty: true } } },
+          })
+          const total = new Map<number, number>()
+          for (const l of linked) {
+            const copy = targetOf.get(l.part_id)!
+            total.set(copy, (total.get(copy) ?? 0) + Number(l.assembly.qty ?? 0) * Number(l.qty))
+          }
+          for (const [copy, qty] of total) await tx.bom_part.update({ where: { id: copy }, data: { qty: Math.round(qty * 1000) / 1000 } })
+        }
+
         // Determine initial status based on file presence (matching runs after commit)
-        const hasAssembly = (asmList?.assemblies.length ?? 0) > 0
-        const hasPart = dedupedParts.length > 0
-        const status = hasAssembly && hasPart ? 'complete' : hasAssembly || hasPart ? 'partial' : 'pending'
+        const asmTotal = (asmList?.assemblies.length ?? 0) + copyAsm.length
+        const partTotal = dedupedParts.length + copyParts.length
+        const status = asmTotal > 0 && partTotal > 0 ? 'complete' : asmTotal > 0 || partTotal > 0 ? 'partial' : 'pending'
 
         await tx.bom_dispatch.update({
           where: { id: d.id },
           data: {
             status,
-            assembly_total: asmList?.assemblies.length ?? null,
-            part_total: dedupedParts.length || null,
+            assembly_total: asmList ? asmTotal : null,
+            part_total: partTotal || null,
             write_uid: uid,
           },
         })
@@ -448,11 +603,11 @@ export class BomUploadService {
       await this.matching.autoCreateCustomProducts(dispatchId, projectId, zoneId, uid)
 
       // Carry forward paint config from previous version (same zone)
-      await this.carryForwardPaintConfig(dispatchId, projectId, zoneId, subZoneId, assemblyIdByMark)
+      await this.carryForwardPaintConfig(dispatchId, projectId, zoneId, subZoneId, assemblyIdByMark, [...new Set(copiedFrom)])
 
       // Carry forward manual progress (Sprint 24) — same rationale as paint:
       // without this, every BOM re-upload silently wipes what users entered.
-      await this.carryForwardProgress(dispatchId, projectId, zoneId, subZoneId, assemblyIdByMark)
+      await this.carryForwardProgress(dispatchId, projectId, zoneId, subZoneId, assemblyIdByMark, [...new Set(copiedFrom)])
 
       // WO BOM-Version Hold (T02) used to auto-flip an affected WO to ON_HOLD
       // here, post-commit. Multi-mark redesign (2026-09-17): hold is manual only
@@ -555,30 +710,70 @@ export class BomUploadService {
   }
 
   /** Validate + parse every file the way save stores it (NC-merged parts). Shared by preview and upload. */
-  private prepare(files: FileInput[], ncFiles: NcFileInput[], uploadMode: 'combined' | 'separate'): Prepared {
+  private prepare(files: FileInput[], ncFiles: NcFileInput[], uploadMode: 'combined' | 'separate', manual: ManualPartInput[] = []): Prepared {
     this.validateFiles(files)
     const parsed = this.parseAllFiles(files)
     const sharedFrom = uploadMode === 'separate' ? this.mergeSeparateDocTypes(parsed) : null
 
-    const ncMap = new Map<string, NcDetail>()
-    for (const nc of ncFiles) {
-      const data = parseNcDetail(nc.originalname, nc.buffer.toString('utf-8'))
-      ncMap.set(data.partMark, data)
+    // Manual parts (2026-12-10) stand in for Part List rows: from here every step treats them like file rows
+    if (manual.length) {
+      const partList = parsed.get('PART_LIST') ?? { docType: 'PART_LIST' as const, assemblies: [], parts: [], assemblyParts: [] }
+      const slots = this.slotMapOf(parsed, manual.map(r => r.part_mark), sharedFrom)
+      parsed.set('PART_LIST', { ...partList, parts: [...partList.parts, ...manualToParts(manual, slots)] })
     }
+
+    const reads = readNcFiles(ncFiles)
+    const ncMap = new Map<string, NcDetail>([...reads].map(([m, r]) => [m, r.nc]))
     const rawPartList = parsed.get('PART_LIST')
-    if (rawPartList?.parts.length) {
-      const uniquePartsByMark = new Map<string, ParsedPart>()
-      for (const p of rawPartList.parts) if (!uniquePartsByMark.has(p.part_mark)) uniquePartsByMark.set(p.part_mark, p)
-      const missing = [...uniquePartsByMark.values()].filter(p => requiresNcFile(p) && !ncMap.has(p.part_mark)).map(p => p.part_mark)
-      if (missing.length > 0) throw new BadRequestException(`Missing NC files for part marks: ${missing.join(', ')}`)
-    }
+    // "Part List" = this upload's deduped Part List parts (Separate: MAIN + ACC, or the one shared list)
+    const uniquePartsByMark = new Map<string, ParsedPart>()
+    for (const p of rawPartList?.parts ?? []) if (!uniquePartsByMark.has(p.part_mark)) uniquePartsByMark.set(p.part_mark, p)
+    // An NC file of a part the Part List lacks but the Assembly Part List names is not "no part": the user can still
+    // enter it by hand — the strict check runs again once the gaps are closed (preview / save).
+    const aplPartMarks = (parsed.get('ASSEMBLY_PART_LIST')?.assemblyParts ?? []).map(j => j.part_mark)
+    assertNcHavePart(reads, new Set([...uniquePartsByMark.keys(), ...aplPartMarks]))
+    // Missing NC no longer blocks (BDT-D-01): the review lists it, the rows are flagged, NC comes later from the BOM page
+    const ncMissing = [...uniquePartsByMark.values()].filter(p => requiresNcFile(p) && !ncMap.has(p.part_mark)).map(p => p.part_mark).sort()
     const dedupedParts = this.buildDedupedParts(rawPartList?.parts ?? [], ncMap)
     // a shared Part List stands for every slot this upload sends assemblies for, plus its own box
     const partSlots = uploadMode === 'combined' ? null : [...new Set([
       ...(slotsTouchedOf(dedupedParts, uploadMode) ?? []),
       ...(sharedFrom && dedupedParts.length ? [sharedFrom, ...(slotsTouchedOf(parsed.get('ASSEMBLY_LIST')?.assemblies ?? [], uploadMode) ?? [])] : []),
     ])]
-    return { parsed, dedupedParts, partSlots, dn: this.readDispatchNotes(files), ncProfileMismatches: ncProfileMismatches(rawPartList?.parts ?? [], ncMap) }
+    return { parsed, dedupedParts, partSlots, ncMissing, ncCarried: new Map(), ncWarnings: [], dn: this.readDispatchNotes(files), ncProfileMismatches: ncProfileMismatches(rawPartList?.parts ?? [], ncMap), reads, sharedFrom, manual }
+  }
+
+  /** BDT-D-05 (2026-12-10): a Part List part that needs NC but has no NC file in this upload takes the NC values of the
+   *  zone's current ACTIVE row of the same mark (BOM_UPLOAD; same slot first), if that row has NC data. Runs before
+   *  the review diff, so an unchanged part shows no change. No previous row, or one still `nc_missing` → stays missing. */
+  private async carryNc(prep: Prepared, scope: UploadScope): Promise<Prepared> {
+    if (!prep.ncMissing.length) return prep
+    const prev = await this.prisma.bom_part.findMany({
+      where: { status: 'ACTIVE', part_mark: { in: prep.ncMissing }, dispatch: { project_id: scope.projectId, zone_id: scope.zoneId, sub_zone_id: scope.subZoneId, source: 'BOM_UPLOAD' } },
+      select: { id: true, dispatch_id: true, part_mark: true, slot: true, profile: true, grade: true, qty: true, length_mm: true, weight_kg: true, attributes: true },
+      orderBy: { id: 'desc' },
+    })
+    if (!prev.length) return prep
+    const nos = await uploadNumbersOf(this.prisma, [...new Set(prev.map(r => r.dispatch_id))])
+    const partListQty = new Map<string, number>()
+    for (const p of prep.parsed.get('PART_LIST')?.parts ?? []) partListQty.set(p.part_mark, (partListQty.get(p.part_mark) ?? 0) + (p.qty ?? 0))
+    const carried = new Map<string, NcCarriedFrom>()
+    const warnings = [...prep.ncWarnings]
+    const dedupedParts = prep.dedupedParts.map(p => {
+      if (!prep.ncMissing.includes(p.part_mark)) return p
+      const rows = prev.filter(r => r.part_mark === p.part_mark && (r.attributes as { nc_missing?: unknown } | null)?.nc_missing !== true)
+      const row = rows.find(r => (r.slot ?? null) === (p.slot ?? null)) ?? rows[0]
+      if (!row) return p
+      const attrs = (row.attributes && typeof row.attributes === 'object' && !Array.isArray(row.attributes) ? row.attributes : {}) as { nc_carried_from?: { dispatch_id: number; upload_label: string }; nc_history?: unknown[] }
+      const origin = attrs.nc_carried_from
+      const from = origin ?? { dispatch_id: row.dispatch_id, upload_label: nos.has(row.dispatch_id) ? `v.${nos.get(row.dispatch_id)}` : `#${row.dispatch_id}` }
+      carried.set(p.part_mark, { ...from, nc_history: Array.isArray(attrs.nc_history) ? attrs.nc_history : [] })
+      const qty = row.qty == null ? null : Number(row.qty)
+      const plQty = partListQty.get(p.part_mark) ?? 0
+      if (qty != null && plQty > 0 && plQty !== qty) warnings.push(`${p.part_mark}: Part List qty ${plQty}, NC (previous version) qty ${qty} — upload a new NC if the quantity changed`)
+      return mergeNc(p, ncDetailOfRow(p.part_mark, row))
+    })
+    return { ...prep, dedupedParts, ncCarried: carried, ncWarnings: warnings, ncMissing: prep.ncMissing.filter(m => !carried.has(m)) }
   }
 
   /** Every Dispatch Note of the upload, merged; each row keeps its slot (MAIN / ACC / null = combined). */
@@ -599,14 +794,27 @@ export class BomUploadService {
     return { marks, warnings }
   }
 
-  private junctionMismatchOf(parsed: Map<BomDocType, ParsedBomFile>) {
-    const assemblyMarks = new Set((parsed.get('ASSEMBLY_LIST')?.assemblies ?? []).map(a => a.assembly_mark))
-    const partMarks = new Set((parsed.get('PART_LIST')?.parts ?? []).map(p => p.part_mark))
-    const mismatches = findMismatchedJunctions(parsed.get('ASSEMBLY_PART_LIST')?.assemblyParts ?? [], assemblyMarks, partMarks)
-    return {
-      unmatchedAssemblyMarks: [...new Set(mismatches.filter(m => !m.assembly_found).map(m => m.assembly_mark))],
-      unmatchedPartMarks: [...new Set(mismatches.filter(m => !m.part_found).map(m => m.part_mark))],
+  /** Slot of each mark: Separate takes the slot of the assemblies that use it, else the Part List's box (MAIN when none sent); Combined has none. */
+  private slotMapOf(parsed: Map<BomDocType, ParsedBomFile>, marks: string[], sharedFrom: SlotName | null): Map<string, SlotName | null> {
+    if (!parsed.get('ASSEMBLY_LIST')?.assemblies.some(a => a.slot)) return new Map()
+    const tagged = retagSharedParts(marks.map(part_mark => ({ part_mark, slot: null as SlotName | null })), parsed.get('ASSEMBLY_LIST')?.assemblies ?? [], parsed.get('ASSEMBLY_PART_LIST')?.assemblyParts ?? [], sharedFrom ?? 'MAIN')
+    return new Map(tagged.map(t => [t.part_mark, t.slot ?? null]))
+  }
+
+  /** The gaps of this upload (parts / assemblies nothing covers) and the manual prefill. A manual row nothing needs, a
+   *  mark sent twice, or a missing Length (BDT-D-08) → 400 MANUAL_PARTS_INVALID. `zone parts` = rule 2 of the keep feature. */
+  private checkGaps(prep: Prepared, partBase: Awaited<ReturnType<BomUploadService['loadPartBase']>>) {
+    const gaps = uploadGaps(prep.parsed, this.zoneParts(partBase), prep.manual.map(r => r.part_mark))
+    const missingLength = manualMissingLength(prep.manual, new Set(prep.reads.keys()))
+    if (gaps.manualNotNeeded.length || gaps.duplicates.length || missingLength.length) {
+      throw new BadRequestException({
+        code: 'MANUAL_PARTS_INVALID',
+        message: 'The manual parts do not match what the files need — reopen the manual parts form and try again',
+        not_needed: gaps.manualNotNeeded, duplicates: gaps.duplicates, missing_length: missingLength,
+      })
     }
+    const prefill = manualPrefill(prep.parsed, gaps.needManual, prep.reads, this.slotMapOf(prep.parsed, gaps.needManual, prep.sharedFrom))
+    return { gaps, prefill }
   }
 
   /** The zone's current BOM per mark (its ACTIVE real-upload rows) + which of them this upload removes.
@@ -614,7 +822,7 @@ export class BomUploadService {
   private async loadRevBase(scope: UploadScope, slots: ('MAIN' | 'ACC')[] | null, hasAssemblies: boolean, marks: string[] = []) {
     const dispatchScope = { project_id: scope.projectId, zone_id: scope.zoneId, sub_zone_id: scope.subZoneId, source: 'BOM_UPLOAD' }
     const select = {
-      assembly_mark: true, name: true, qty: true, length_mm: true, width_mm: true, height_mm: true, weight_kg: true, surface_area_m2: true, rev: true, slot: true,
+      id: true, assembly_mark: true, name: true, qty: true, length_mm: true, width_mm: true, height_mm: true, weight_kg: true, surface_area_m2: true, rev: true, slot: true,
       assembly_parts: { select: { qty: true, part: { select: { part_mark: true, description: true, profile: true, grade: true, length_mm: true, weight_kg: true } } } },
     } as const
     const [head, rows, pre] = await Promise.all([
@@ -627,7 +835,7 @@ export class BomUploadService {
     const preRows = pre ? await this.prisma.bom_assembly.findMany({
       where: { dispatch_id: pre.dispatchId, ...(pre.slots ? { OR: [{ slot: { in: pre.slots } }, { status: 'ACTIVE', assembly_mark: { in: marks } }] } : {}) }, select,
     }) : []
-    const toPrev = (r: (typeof rows)[number], preshop: boolean): PrevMark => ({ ...snapshot(r, r.assembly_parts.map(ap => partLine(ap.part, ap.qty))), rev: r.rev, slot: r.slot, ...(preshop && { preshop: true }) })
+    const toPrev = (r: (typeof rows)[number], preshop: boolean): PrevMark => ({ ...snapshot(r, r.assembly_parts.map(ap => partLine(ap.part, ap.qty))), id: r.id, rev: r.rev, slot: r.slot, ...(preshop && { preshop: true }) })
     const previous: PrevMark[] = [...rows.map(r => toPrev(r, false)), ...preRows.map(r => toPrev(r, true))]
     // Same rule as the save's deactivation: no Assembly List → nothing removed;
     // separate mode → only the touched slot(s).
@@ -652,39 +860,48 @@ export class BomUploadService {
     return open.length ? { dispatchId: pre.id, slots: open } : null
   }
 
-  private async decide(prep: Prepared, uploadMode: 'combined' | 'separate', scope: UploadScope): Promise<{ decision: RevDecision; baseDispatchId: number | null }> {
+  private async decide(prep: Prepared, uploadMode: 'combined' | 'separate', scope: UploadScope, opts: { zoneParts?: ParsedPart[]; skip?: Set<string> } = {}): Promise<{ decision: RevDecision; baseDispatchId: number | null }> {
     const assemblies = prep.parsed.get('ASSEMBLY_LIST')?.assemblies ?? []
     const junctions = prep.parsed.get('ASSEMBLY_PART_LIST')
     const base = await this.loadRevBase(scope, slotsTouchedOf(assemblies, uploadMode), assemblies.length > 0, assemblies.map(a => a.assembly_mark))
     // Separate mode: each mark keeps its slot so it reads its own slot's Dispatch Note.
     const slotOf = new Map(assemblies.map(a => [a.assembly_mark, a.slot ?? null]))
-    let current = snapshotsFromUpload(assemblies, junctions?.assemblyParts ?? [], prep.dedupedParts).map(c => ({ ...c, slot: slotOf.get(c.mark) ?? null }))
-    let previous = base.previous
+    // Rule 2 (2026-12-10): a part the Assembly Part List names but the Part List lacks takes the zone's earlier data
+    // (assuming it is kept) so the assembly does not look changed; `skip` = the ones the user deletes (save).
+    const parts = junctions && prep.dedupedParts.length ? fillMissingParts(junctions.assemblyParts, prep.dedupedParts, opts.zoneParts ?? [], opts.skip) : prep.dedupedParts
+    const current = snapshotsFromUpload(assemblies, junctions?.assemblyParts ?? [], parts).map(c => ({ ...c, slot: slotOf.get(c.mark) ?? null }))
     // No Assembly Part List, or no Part List to build the part lines from, in this
     // upload → parts can't be compared; compare assemblies only.
-    if (!junctions || !prep.parsed.get('PART_LIST')) {
-      current = current.map(c => ({ ...c, parts: [] }))
-      previous = previous.map(p => ({ ...p, parts: [] }))
-    }
-    const decision = decideRevs({ current, previous, removable: base.removable, dn: prep.dn?.marks ?? null })
+    const blankParts = !junctions || !prep.parsed.get('PART_LIST')
+    const decision = decideRevs({ current, previous: base.previous, removable: base.removable, dn: prep.dn?.marks ?? null, uploadedParts: prep.dedupedParts, blankParts })
     return { decision, baseDispatchId: base.baseDispatchId }
   }
 
+  /** The zone's current parts: its ACTIVE real-upload rows, plus the BOM-page pre-shop's rows of a slot with no Full shop yet (2026-11-25). */
+  private async loadPartBase(prep: Prepared, scope: UploadScope) {
+    const select = { id: true, part_mark: true, slot: true, description: true, profile: true, grade: true, length_mm: true, weight_kg: true, assembly_parts: { select: { assembly: { select: { assembly_mark: true, status: true, slot: true } } } } } as const
+    const [full, pre] = await Promise.all([
+      this.prisma.bom_part.findMany({ where: { status: 'ACTIVE', dispatch: { project_id: scope.projectId, zone_id: scope.zoneId, sub_zone_id: scope.subZoneId, source: 'BOM_UPLOAD' } }, select }),
+      this.preshopBase(scope, prep.partSlots),
+    ])
+    // first Full shop of a slot: that slot's pre-shop parts are the base too (2026-11-25)
+    return pre ? [...full, ...await this.prisma.bom_part.findMany({
+      where: { dispatch_id: pre.dispatchId, ...(pre.slots ? { OR: [{ slot: { in: pre.slots } }, { status: 'ACTIVE', part_mark: { in: prep.dedupedParts.map(p => p.part_mark) } }] } : {}) }, select,
+    })] : full
+  }
+
+  /** The base rows as Part List rows — what a part the upload does not send still holds (rule 2, 2026-12-10). */
+  private zoneParts(rows: Awaited<ReturnType<BomUploadService['loadPartBase']>>): ParsedPart[] {
+    const num = (v: unknown) => (v == null ? undefined : Number(v))
+    return rows.map(p => ({ part_mark: p.part_mark, description: p.description ?? undefined, profile: p.profile ?? undefined, grade: p.grade ?? undefined, length_mm: num(p.length_mm), weight_kg: num(p.weight_kg) }))
+  }
+
   /** Parts this upload would remove (same supersede rule as save) and new parts — each gets a
-   *  rename-or-delete decision in the review, like marks (2026-11-23, Tao). */
-  private async partReview(prep: Prepared, uploadMode: 'combined' | 'separate', scope: UploadScope): Promise<PartReviewRow[]> {
+   *  rename / delete / keep decision in the review, like marks (2026-11-23, Tao; keep 2026-12-10). */
+  private partReview(prep: Prepared, uploadMode: 'combined' | 'separate', rows: Awaited<ReturnType<BomUploadService['loadPartBase']>>): PartReviewRow[] {
     const assemblies = prep.parsed.get('ASSEMBLY_LIST')?.assemblies ?? []
     const partSlots = prep.partSlots
     const asmSlots = slotsTouchedOf(assemblies, uploadMode)
-    const select = { id: true, part_mark: true, slot: true, profile: true, grade: true, length_mm: true, weight_kg: true, assembly_parts: { select: { assembly: { select: { status: true, slot: true } } } } } as const
-    const [full, pre] = await Promise.all([
-      this.prisma.bom_part.findMany({ where: { status: 'ACTIVE', dispatch: { project_id: scope.projectId, zone_id: scope.zoneId, sub_zone_id: scope.subZoneId, source: 'BOM_UPLOAD' } }, select }),
-      this.preshopBase(scope, partSlots),
-    ])
-    // first Full shop of a slot: that slot's pre-shop parts are the base too (2026-11-25)
-    const rows = pre ? [...full, ...await this.prisma.bom_part.findMany({
-      where: { dispatch_id: pre.dispatchId, ...(pre.slots ? { OR: [{ slot: { in: pre.slots } }, { status: 'ACTIVE', part_mark: { in: prep.dedupedParts.map(p => p.part_mark) } }] } : {}) }, select,
-    })] : full
     const asSlot = (v: string | null | undefined) => (v === 'MAIN' || v === 'ACC' ? v : null)
     // an assembly the save keeps: no Assembly List in this upload, or (separate) its slot isn't uploaded
     const kept = (a: { status: string; slot: string | null }) => a.status === 'ACTIVE' && (!assemblies.length || (asmSlots != null && !(asmSlots as string[]).includes(a.slot ?? '')))
@@ -692,13 +909,18 @@ export class BomUploadService {
       id: p.id, mark: p.part_mark, slot: asSlot(p.slot), profile: p.profile, grade: p.grade,
       length_mm: p.length_mm == null ? null : Number(p.length_mm), weight_kg: p.weight_kg == null ? null : Number(p.weight_kg),
       used_by_kept_assembly: (p.assembly_parts ?? []).some(ap => kept(ap.assembly)),
+      used_by: [...new Set((p.assembly_parts ?? []).filter(ap => ap.assembly.status === 'ACTIVE').map(ap => ap.assembly.assembly_mark))],
     }))
+    const apl = prep.parsed.get('ASSEMBLY_PART_LIST')?.assemblyParts ?? []
+    const aplUsedBy = new Map<string, string[]>()
+    for (const j of apl) aplUsedBy.set(j.part_mark, [...new Set([...(aplUsedBy.get(j.part_mark) ?? []), j.assembly_mark])])
     return decideParts({
       previous,
       current: prep.dedupedParts.map(p => ({ ...p, slot: asSlot(p.slot) })),
       // same as the save: no Part List → nothing removed; separate → only the uploaded slot(s)
       removable: p => prep.dedupedParts.length > 0 && (partSlots == null || (p.slot != null && (partSlots as string[]).includes(p.slot))),
-      referenced: new Set((prep.parsed.get('ASSEMBLY_PART_LIST')?.assemblyParts ?? []).map(j => j.part_mark)),
+      referenced: new Set(apl.map(j => j.part_mark)),
+      aplUsedBy,
     })
   }
 
@@ -716,32 +938,38 @@ export class BomUploadService {
     return { zone, subZone }
   }
 
-  /** Dry run (2026-10-26): junction check + the per-mark Rev review table. No DB writes. */
-  async preview(files: FileInput[], ncFiles: NcFileInput[], uploadMode: 'combined' | 'separate', scope: UploadScope): Promise<UploadPreview> {
-    const prep = this.prepare(files, ncFiles, uploadMode)
-    await this.scopeOf(scope)
-    await assertZoneMode(this.prisma, scope, uploadMode)
-    const { decision, baseDispatchId } = await this.decide(prep, uploadMode, scope)
-    const parts = await this.partReview(prep, uploadMode, scope)
-    return {
-      ...this.junctionMismatchOf(prep.parsed),
-      review: { base_dispatch_id: baseDispatchId, has_dn: decision.has_dn, rows: reviewRows(decision), parts, part_conflicts: partConflicts(prep.parsed.get('PART_LIST')?.parts ?? []), nc_profile_mismatches: prep.ncProfileMismatches, dn_only_marks: decision.dn_only_marks, dn_warnings: prep.dn?.warnings ?? [] },
-    }
+  /** BDT-D-09 (Tao 2026-12-10): a new BOM revision cannot be uploaded while the zone's current BOM still has parts without NC
+   *  (any slot — zone-wide). The first upload of a zone has no BOM yet, so it passes. Runs before any parsing or I/O. */
+  private async assertNcComplete(scope: UploadScope, db: Pick<PrismaService, 'bom_part'> | Prisma.TransactionClient = this.prisma) {
+    const rows = await db.bom_part.findMany({
+      where: { status: 'ACTIVE', attributes: { path: ['nc_missing'], equals: true }, dispatch: { project_id: scope.projectId, zone_id: scope.zoneId, sub_zone_id: scope.subZoneId, source: 'BOM_UPLOAD' } },
+      select: { part_mark: true, attributes: true },
+    })
+    const parts = [...new Set(rows.filter(r => (r.attributes as { nc_missing?: unknown } | null)?.nc_missing === true).map(r => r.part_mark))].sort()
+    if (!parts.length) return
+    throw new ConflictException({ code: 'NC_INCOMPLETE', message: `Upload NC for these parts before uploading a new BOM revision: ${parts.join(', ')}`, parts })
   }
 
-  async previewJunctions(
-    files: FileInput[],
-    uploadMode: 'combined' | 'separate' = 'combined',
-  ): Promise<{ unmatchedAssemblyMarks: string[]; unmatchedPartMarks: string[] }> {
-    this.validateFiles(files)
-
-    const parsed = this.parseAllFiles(files)
-
-    if (uploadMode === 'separate') {
-      this.mergeSeparateDocTypes(parsed)
+  /** Dry run (2026-10-26): junction check + the per-mark Rev review table. No DB writes. */
+  async preview(files: FileInput[], ncFiles: NcFileInput[], uploadMode: 'combined' | 'separate', scope: UploadScope, manual: ManualPartInput[] = []): Promise<UploadPreview> {
+    await this.assertNcComplete(scope)
+    const prep = await this.carryNc(this.prepare(files, ncFiles, uploadMode, manual), scope)
+    await this.scopeOf(scope)
+    await assertZoneMode(this.prisma, scope, uploadMode)
+    const partBase = await this.loadPartBase(prep, scope)
+    const zoneParts = this.zoneParts(partBase)
+    const { gaps, prefill } = this.checkGaps(prep, partBase)
+    // gaps closed → every NC file must have a part (Part List or manual); until then the client blocks and offers manual entry
+    if (!gaps.unmatchedAssemblyMarks.length && !gaps.unmatchedPartMarks.length) {
+      assertNcHavePart(prep.reads, new Set((prep.parsed.get('PART_LIST')?.parts ?? []).map(p => p.part_mark)))
     }
-
-    return this.junctionMismatchOf(parsed)
+    // preview assumes every removed part is kept; save recomputes with the user's choice
+    const { decision, baseDispatchId } = await this.decide(prep, uploadMode, scope, { zoneParts })
+    const parts = this.partReview(prep, uploadMode, partBase)
+    return {
+      unmatchedAssemblyMarks: gaps.unmatchedAssemblyMarks, unmatchedPartMarks: gaps.unmatchedPartMarks, manual_prefill: prefill,
+      review: { base_dispatch_id: baseDispatchId, has_dn: decision.has_dn, rows: reviewRows(decision), parts, part_conflicts: partConflicts(prep.parsed.get('PART_LIST')?.parts ?? []), nc_profile_mismatches: prep.ncProfileMismatches, nc_missing: prep.ncMissing, nc_carried: [...prep.ncCarried].map(([mark, c]) => ({ mark, from: c.upload_label })), nc_warnings: prep.ncWarnings, dn_only_marks: decision.dn_only_marks, dn_warnings: prep.dn?.warnings ?? [] },
+    }
   }
 
   // ─── List ─────────────────────────────────────────────────────
@@ -831,7 +1059,7 @@ export class BomUploadService {
     const versionLabelById = await this.diffService.computeVersionLabels(effectiveIds)
     const nos = await uploadNumbersOf(this.prisma, [id])
 
-    const [docRevisions, assemblies, orphans, partCount, renames] = await Promise.all([
+    const [docRevisions, assemblies, orphans, partCount, renames, ncRows] = await Promise.all([
       // Doc revisions are dispatch-level, not mark-level — each one belongs
       // to exactly one dispatch, nothing to supersede — blind IN is correct.
       this.prisma.bom_doc_revision.findMany({
@@ -857,7 +1085,7 @@ export class BomUploadService {
               part: {
                 select: {
                   id: true, part_mark: true, description: true, profile: true, grade: true,
-                  length_mm: true, weight_kg: true, match_status: true,
+                  length_mm: true, weight_kg: true, match_status: true, attributes: true,
                   product: { select: { id: true, product_code: true, product_type: true, product_kind: true, name: true } },
                 },
               },
@@ -869,7 +1097,7 @@ export class BomUploadService {
       markWhere == null ? Promise.resolve([]) : this.prisma.bom_part.findMany({
         where: { ...markWhere, assembly_parts: { none: {} } },
         orderBy: { part_mark: 'asc' },
-        select: { id: true, dispatch_id: true, part_mark: true, description: true, profile: true, grade: true, length_mm: true, qty: true, weight_kg: true, match_status: true },
+        select: { id: true, dispatch_id: true, part_mark: true, description: true, profile: true, grade: true, length_mm: true, qty: true, weight_kg: true, match_status: true, attributes: true },
       }),
       markWhere == null ? Promise.resolve(0) : this.prisma.bom_part.count({ where: markWhere }),
       // Confirmed BOM renames (not pre-shop, same rule as MarkAliasService) → each mark's former names
@@ -878,10 +1106,16 @@ export class BomUploadService {
         select: { id: true, kind: true, from_mark: true, to_mark: true, dispatch_id: true },
         orderBy: [{ dispatch_id: 'asc' }, { id: 'asc' }],
       }),
+      // NC status (2026-12-10): which parts of the effective group still lack an NC file — none for a pre-shop
+      markWhere == null || preshop ? Promise.resolve([]) : this.prisma.bom_part.findMany({
+        where: markWhere,
+        select: { part_mark: true, profile: true, attributes: true },
+      }),
     ])
 
     return {
       ...this.toSummaryDto(d, nos.get(id) ?? null),
+      nc_status: preshop ? null : ncStatusOf(ncRows),
       assembly_count: assemblies.length,
       part_count: partCount,
       doc_revisions: docRevisions.map(r => ({
@@ -920,6 +1154,7 @@ export class BomUploadService {
           unit_weight_kg: ap.part.weight_kg ? Number(ap.part.weight_kg) : null,
           match_status: ap.part.match_status ?? null,
           product: ap.part.product ?? null,
+          manual_entry: manualEntryOf(ap.part.attributes),
           version_label: versionLabelById.get(a.dispatch_id) ?? null, // a part reached through an assembly always belongs to that assembly's own dispatch
         })),
       })),
@@ -933,6 +1168,7 @@ export class BomUploadService {
         part_qty: Number(p.qty),
         unit_weight_kg: p.weight_kg ? Number(p.weight_kg) : null,
         match_status: p.match_status ?? null,
+        manual_entry: manualEntryOf(p.attributes),
         version_label: versionLabelById.get(p.dispatch_id) ?? null,
       })),
     }
@@ -1132,23 +1368,7 @@ export class BomUploadService {
         )
       }
 
-      // Profile: Part List first (2026-11-25, Tao) — the NC line is only "PL16" for a
-      // "PL16x200" plate, so NC-first made a part "change" once its NC file arrived.
-      const profile = p.profile?.trim() ? p.profile : nc.profileBase ?? p.profile
-      result.push({
-        ...p,
-        qty: nc.qty,
-        grade: nc.grade ?? p.grade,
-        profile,
-        length_mm: nc.lengthMm ?? p.length_mm,
-        // Plates: the NC weight line is kg/m² (7.85 × thickness), not per
-        // piece — keep the Part List's per-piece weight, else the weight
-        // computed from the NC contour. Other profiles unchanged (2026-10-06,
-        // memory project_bom_plate_weight_bug).
-        weight_kg: isPlateProfile(profile)
-          ? p.weight_kg ?? nc.pieceWeightKg ?? undefined
-          : nc.weightKg ?? p.weight_kg,
-      })
+      result.push(mergeNc(p, nc))
     }
 
     return result
@@ -1191,6 +1411,7 @@ export class BomUploadService {
     zoneId: number,
     subZoneId: number | null,
     assemblyIdByMark: Map<string, number>,
+    keptFrom: number[] = [],
   ): Promise<void> {
     if (!assemblyIdByMark.size) return
 
@@ -1207,9 +1428,12 @@ export class BomUploadService {
     })
     if (!prev) return
 
-    const prevConfigs = await this.prisma.mbom_assembly_paint.findMany({
-      where: { dispatch_id: prev.id },
+    // kept rows (2026-12-10) may come from an older version than the previous one — read theirs too, previous first
+    const sources = [...new Set([prev.id, ...keptFrom])]
+    const found = await this.prisma.mbom_assembly_paint.findMany({
+      where: { dispatch_id: { in: sources } },
       select: {
+        dispatch_id: true,
         paint_type: true,
         material_id: true,
         layers: true,
@@ -1217,8 +1441,10 @@ export class BomUploadService {
       },
     })
 
+    const taken = new Set<string>()
+    const prevConfigs = found.sort((a, b) => sources.indexOf(a.dispatch_id) - sources.indexOf(b.dispatch_id))
     const toCreate = prevConfigs
-      .filter(pc => assemblyIdByMark.has(pc.assembly.assembly_mark))
+      .filter(pc => assemblyIdByMark.has(pc.assembly.assembly_mark) && !taken.has(pc.assembly.assembly_mark) && taken.add(pc.assembly.assembly_mark))
       .map(pc => ({
         dispatch_id: dispatchId,
         assembly_id: assemblyIdByMark.get(pc.assembly.assembly_mark)!,
@@ -1256,6 +1482,7 @@ export class BomUploadService {
     zoneId: number,
     subZoneId: number | null,
     assemblyIdByMark: Map<string, number>,
+    keptFrom: number[] = [],
   ): Promise<void> {
     if (!assemblyIdByMark.size) return
 
@@ -1285,7 +1512,8 @@ export class BomUploadService {
     })
 
     // priority on the same mark: previous dispatch, then pre-shop, then placeholder
-    const sourceDispatchIds = [...new Set([prev?.id, preshop?.id, placeholder?.id].filter((id): id is number => id != null))]
+    // + the versions kept rows were copied from (2026-12-10), last: a mark kept from an older version has its data there
+    const sourceDispatchIds = [...new Set([prev?.id, preshop?.id, placeholder?.id, ...keptFrom].filter((id): id is number => id != null))]
     if (!sourceDispatchIds.length) return
 
     // Phase-tracking columns (Sprint 26). Pcs carry forward as absolute
