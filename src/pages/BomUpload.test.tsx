@@ -1,5 +1,5 @@
 import { vi } from 'vitest'
-import { fireEvent, render, screen } from '@testing-library/react'
+import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
 const navigate = vi.fn()
 vi.mock('react-router-dom', async (orig) => ({ ...(await orig<typeof import('react-router-dom')>()), useNavigate: () => navigate }))
@@ -24,13 +24,15 @@ vi.mock('../hooks/useSubZones', () => ({
   useSubZones: () => ({ data: [] }),
 }))
 const submit = vi.fn().mockResolvedValue({ id: 99, hold_summary: null })
+const submitManual = vi.hoisted(() => vi.fn())
+const flowState = vi.hoisted(() => ({ pendingMismatch: null as unknown }))
 vi.mock('../hooks/useBomDispatches', () => ({
   useUploadBomWithPreview: () => ({
     submit,
-    confirm: vi.fn(),
+    submitManual,
     confirmReview: vi.fn(),
     cancel: vi.fn(),
-    pendingMismatch: null,
+    pendingMismatch: flowState.pendingMismatch,
     pendingReview: null,
     uploadMutation: { isPending: false },
     isPreviewing: false,
@@ -54,6 +56,7 @@ vi.mock('sonner', () => ({ toast: { error: vi.fn(), warning: vi.fn(), success: v
 afterEach(() => {
   vi.clearAllMocks()
   zoneMode.value = undefined
+  flowState.pendingMismatch = null
 })
 beforeEach(() => { afterUpload.mockResolvedValue(false) })
 
@@ -114,6 +117,35 @@ describe('BomUpload — Dispatch Note in the same picker', () => {
     )
     const sentNames = (formData.getAll('bom_files') as File[]).map(f => f.name)
     expect(sentNames).toContain('Dispatch Note.xlsx')
+  })
+
+  it('the same NC file name picked twice is listed once', () => {
+    renderPage()
+    const [, ncInput] = fileInputs()
+    fireEvent.change(ncInput, { target: { files: [new File(['x'], 'a.nc1')] } })
+    fireEvent.change(ncInput, { target: { files: [new File(['y'], 'a.nc1'), new File(['z'], 'b.nc1')] } })
+    expect(screen.getByText('NC FILES (2)')).toBeInTheDocument()
+  })
+
+  it('NC is optional: Upload is enabled with BOM files and no NC file', () => {
+    renderPage()
+    selectZone()
+    const [bomInput] = fileInputs()
+    fireEvent.change(bomInput, { target: { files: [makeFile('Assembly List.xlsx'), makeFile('Assembly Part List.xlsx'), makeFile('Part List.xlsx')] } })
+    expect(screen.getByRole('button', { name: /Upload/ })).toBeEnabled()
+  })
+
+  it('NC_NO_PART from the server: shows the message; Remove these files drops only those', async () => {
+    submit.mockRejectedValueOnce({ response: { data: { code: 'NC_NO_PART', message: 'NC files with no matching part in the Part List: b.nc1 — remove them and try again', files: ['b.nc1'] } } })
+    renderPage()
+    selectZone()
+    const [bomInput, ncInput] = fileInputs()
+    fireEvent.change(bomInput, { target: { files: [makeFile('Assembly List.xlsx'), makeFile('Assembly Part List.xlsx'), makeFile('Part List.xlsx')] } })
+    fireEvent.change(ncInput, { target: { files: [new File(['x'], 'a.nc1'), new File(['y'], 'b.nc1')] } })
+    fireEvent.click(screen.getByRole('button', { name: /Upload/ }))
+    expect(await screen.findByText(/b\.nc1 — remove them/)).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Remove these files' }))
+    expect(screen.getByText('NC FILES (1)')).toBeInTheDocument()
   })
 
   it('NC FILES has Clear all: removes every NC file at once', () => {
@@ -378,5 +410,35 @@ describe('BomUpload — opened from Update BOM', () => {
     const [project, zone] = screen.getAllByRole('combobox')
     expect(project).toBeEnabled()
     expect(zone).toBeEnabled()
+  })
+})
+
+// Parts the Part List lacks (2026-12-10): no "Upload anyway"; Cancel, or enter the parts by hand
+describe('BomUpload — blocked by parts the Part List lacks', () => {
+  const prefill = { part_mark: 'p10', slot: null, profile: 'PL10x100', grade: null, length_mm: null, weight_kg: 1.5, qty: 36, description: null, used_by: ['A9 ×2'], conflicts: [], nc_file: null }
+  it('Enter parts manually → dialog → Continue sends the rows to submitManual', async () => {
+    flowState.pendingMismatch = { unmatchedAssemblyMarks: [], unmatchedPartMarks: ['p10'], manual_prefill: [prefill], review: {} }
+    submitManual.mockResolvedValue(null)
+    renderPage()
+    expect(screen.queryByText('Upload anyway')).not.toBeInTheDocument()
+    fireEvent.click(screen.getByText('Enter parts manually'))
+    fireEvent.change(screen.getByLabelText('Length p10'), { target: { value: '1200' } })
+    fireEvent.click(screen.getByText('Continue'))
+    await waitFor(() => expect(submitManual).toHaveBeenCalledWith([{ part_mark: 'p10', profile: 'PL10x100', length_mm: 1200, weight_kg: 1.5, qty: 36 }]))
+  })
+  it('a rejected save keeps the dialog open with the edits and toasts', async () => {
+    flowState.pendingMismatch = { unmatchedAssemblyMarks: [], unmatchedPartMarks: ['p10'], manual_prefill: [prefill], review: {} }
+    submitManual.mockRejectedValue({ response: { data: { message: 'bad rows' } } })
+    renderPage()
+    fireEvent.click(screen.getByText('Enter parts manually'))
+    fireEvent.change(screen.getByLabelText('Length p10'), { target: { value: '1200' } })
+    fireEvent.click(screen.getByText('Continue'))
+    await waitFor(() => expect(toast.error).toHaveBeenCalledWith('bad rows'))
+    expect((screen.getByLabelText('Length p10') as HTMLInputElement).value).toBe('1200')
+  })
+  it('an assembly missing from the Assembly List: Cancel only', () => {
+    flowState.pendingMismatch = { unmatchedAssemblyMarks: ['Z1'], unmatchedPartMarks: [], manual_prefill: [], review: {} }
+    renderPage()
+    expect(screen.queryByText('Enter parts manually')).not.toBeInTheDocument()
   })
 })

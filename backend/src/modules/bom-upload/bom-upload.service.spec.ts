@@ -86,14 +86,18 @@ function buildInnerPrisma(baseDispatch: any, seq: number) {
       // behavior is covered by its own describe block below, which uses a
       // stateful prisma mock instead of this one.
       updateMany: jest.fn().mockResolvedValue({ count: 0 }),
+      findMany: jest.fn().mockResolvedValue([]), // kept rows (2026-12-10)
     },
     bom_part: {
       createManyAndReturn: jest.fn(({ data }: any) =>
         Promise.resolve((data as any[]).map((d: any) => ({ id: id++, ...d }))),
       ),
       updateMany: jest.fn().mockResolvedValue({ count: 0 }),
+      update: jest.fn().mockResolvedValue({}),
+      findMany: jest.fn().mockResolvedValue([]), // kept rows + fallback link targets (2026-12-10)
     },
-    bom_assembly_part: { createMany: jest.fn().mockResolvedValue({ count: 0 }) },
+    bom_assembly_part: { createMany: jest.fn().mockResolvedValue({ count: 0 }), findMany: jest.fn().mockResolvedValue([]) },
+    $queryRaw: jest.fn().mockResolvedValue([]),
   }
 }
 
@@ -516,22 +520,205 @@ describe('BomUploadService.upload()', () => {
     )).resolves.toBeDefined()
   })
 
-  it('still requires an NC file for a plate ("PL") profile part', async () => {
-    const parser = {
+  // NC is no longer required (BDT-D-01, 2026-12-10): a plate part without NC saves flagged, the review lists it
+  describe('missing NC (BDT-D-01)', () => {
+    const plateParser = (marks: string[] = ['P1']) => ({
       peekContractNo: jest.fn().mockReturnValue(''),
       parse: jest.fn().mockImplementation((_buf: Buffer, docType: string) => {
         if (docType === 'ASSEMBLY_LIST') return { docType, assemblies: [{ assembly_mark: 'A1' }], parts: [], assemblyParts: [] }
-        return { docType, assemblies: [], parts: [{ part_mark: 'P1', profile: 'PL10x100' }], assemblyParts: [] }
+        return { docType, assemblies: [], parts: marks.map(m => ({ part_mark: m, profile: 'PL10x100' })), assemblyParts: [] }
       }),
+    })
+    const files = () => [makeFileInput({ docType: 'ASSEMBLY_LIST' }), makeFileInput({ docType: 'PART_LIST', originalname: 'part_list.xlsx' })]
+    const build = (parser: any, inner?: any) => {
+      const prisma: any = makePrisma()
+      if (inner) prisma.$transaction = jest.fn(async (cb: any) => cb(inner))
+      return new BomUploadService(prisma, makeStorage() as any, parser, makeMatching() as any, makeDiffService(prisma) as any, NO_SYNC, NO_RENAMES)
     }
-    const prisma = makePrisma()
-    const svc = new BomUploadService(prisma as any, makeStorage() as any, parser as any, makeMatching() as any, makeDiffService(prisma) as any, NO_SYNC, NO_RENAMES)
 
-    await expect(svc.upload(
-      [makeFileInput({ docType: 'ASSEMBLY_LIST' }), makeFileInput({ docType: 'PART_LIST', originalname: 'part_list.xlsx' })],
-      [],
-      1, 2, null, 1,
-    )).rejects.toThrow('Missing NC files for part marks: P1')
+    // BDT-D-09 (Tao 2026-12-10): no new revision while the zone's current BOM has parts without NC
+    describe('NC must be complete before a new revision (BDT-D-09)', () => {
+      const scope = { projectId: 1, zoneId: 2, subZoneId: null }
+      const blocked = (rows: any[]) => {
+        const prisma: any = makePrisma()
+        prisma.bom_part = { findMany: jest.fn().mockResolvedValue(rows), count: jest.fn().mockResolvedValue(0) }
+        const parser = plateParser(['P1'])
+        const svc = new BomUploadService(prisma, makeStorage() as any, parser as any, makeMatching() as any, makeDiffService(prisma) as any, NO_SYNC, NO_RENAMES)
+        return { svc, prisma, parser }
+      }
+      const missing = [{ part_mark: 'ESB-LP2', attributes: { nc_missing: true } }, { part_mark: 'ESB-LP1', attributes: { nc_missing: true } }, { part_mark: 'ESB-LP1', attributes: { nc_missing: true } }]
+
+      it('preview is refused with 409 NC_INCOMPLETE listing the parts, before any parsing', async () => {
+        const { svc, parser } = blocked(missing)
+        await expect(svc.preview(files(), [], 'combined', scope)).rejects.toMatchObject({ status: 409, response: { code: 'NC_INCOMPLETE', parts: ['ESB-LP1', 'ESB-LP2'], message: 'Upload NC for these parts before uploading a new BOM revision: ESB-LP1, ESB-LP2' } })
+        expect(parser.parse).not.toHaveBeenCalled()
+      })
+
+      it('upload is refused the same way: nothing stored, no transaction', async () => {
+        const { svc, prisma } = blocked(missing)
+        const storage = (svc as any).storage
+        await expect(svc.upload(files(), [], 1, 2, null, 99)).rejects.toMatchObject({ status: 409, response: { code: 'NC_INCOMPLETE' } })
+        expect(storage.putObject).not.toHaveBeenCalled()
+        expect(prisma.$transaction).not.toHaveBeenCalled()
+      })
+
+      it('asks only for ACTIVE rows of this zone (other zones and superseded rows never block)', async () => {
+        const { svc, prisma } = blocked([])
+        await svc.preview(files(), [], 'combined', scope)
+        expect(prisma.bom_part.findMany.mock.calls[0][0].where).toEqual({ status: 'ACTIVE', attributes: { path: ['nc_missing'], equals: true }, dispatch: { project_id: 1, zone_id: 2, sub_zone_id: null, source: 'BOM_UPLOAD' } })
+      })
+
+      it('a zone with no BOM yet: the first upload with missing NC still saves', async () => {
+        const { svc, prisma } = blocked([])
+        await expect(svc.upload(files(), [], 1, 2, null, 99)).resolves.toBeDefined()
+        expect(prisma.$transaction).toHaveBeenCalled()
+      })
+    })
+
+    it('saves a plate part without NC and flags the row nc_missing', async () => {
+      const inner = buildInnerPrisma({ id: 1, project_id: 1, zone_id: 2, sub_zone_id: null, status: 'pending', uploaded_at: new Date(), assembly_total: null, part_total: null }, 300)
+      const svc = build(plateParser(['P1', 'P2']), inner)
+      await svc.upload(files(), [makeNcInput('P2')], 1, 2, null, 1)
+      const data = inner.bom_part.createManyAndReturn.mock.calls[0][0].data
+      expect(data.find((r: any) => r.part_mark === 'P1').attributes).toEqual({ nc_missing: true })
+      expect(data.find((r: any) => r.part_mark === 'P2').attributes).toBeUndefined()
+    })
+
+    it('preview lists the parts without NC, sorted', async () => {
+      const svc = build(plateParser(['P2', 'P1', 'P3']))
+      const r = await svc.preview(files(), [makeNcInput('P3')], 'combined', { projectId: 1, zoneId: 2, subZoneId: null })
+      expect(r.review.nc_missing).toEqual(['P1', 'P2'])
+    })
+
+    it('does not list a part that needs no NC (px mark, section)', async () => {
+      const parser = {
+        peekContractNo: jest.fn().mockReturnValue(''),
+        parse: jest.fn().mockImplementation((_b: Buffer, docType: string) => docType === 'ASSEMBLY_LIST'
+          ? { docType, assemblies: [{ assembly_mark: 'A1' }], parts: [], assemblyParts: [] }
+          : { docType, assemblies: [], parts: [{ part_mark: 'A-px1', profile: 'PL10' }, { part_mark: 'L1', profile: 'L50x50x5' }], assemblyParts: [] }),
+      }
+      const r = await build(parser).preview(files(), [], 'combined', { projectId: 1, zoneId: 2, subZoneId: null })
+      expect(r.review.nc_missing).toEqual([])
+    })
+
+    it('blocks an NC file whose mark is not in the Part List (NC_NO_PART)', async () => {
+      const svc = build(plateParser(['P1']))
+      const err: any = await svc.preview(files(), [makeNcInput('P1'), makeNcInput('Z9'), makeNcInput('Z8')], 'combined', { projectId: 1, zoneId: 2, subZoneId: null }).catch(e => e)
+      expect(err).toBeInstanceOf(BadRequestException)
+      expect(err.getResponse()).toMatchObject({ code: 'NC_NO_PART', files: ['Z9.nc1', 'Z8.nc1'] })
+      expect(err.getResponse().message).toBe('NC files with no matching part in the Part List: Z9.nc1, Z8.nc1 — remove them and try again')
+    })
+
+    it('Separate: an NC for a part of either Part List is fine, one in neither blocks', async () => {
+      const parser = {
+        peekContractNo: jest.fn().mockReturnValue(''),
+        parse: jest.fn().mockImplementation((_b: Buffer, docType: string) => {
+          if (docType === 'MAIN_PART_LIST') return { docType, assemblies: [], parts: [{ part_mark: 'M1', profile: 'PL10' }], assemblyParts: [] }
+          if (docType === 'ACC_PART_LIST') return { docType, assemblies: [], parts: [{ part_mark: 'C1', profile: 'PL10' }], assemblyParts: [] }
+          return { docType, assemblies: [{ assembly_mark: 'A1', slot: null }], parts: [], assemblyParts: [] }
+        }),
+      }
+      const sep = [makeFileInput({ docType: 'MAIN_ASSEMBLY_LIST' }), makeFileInput({ docType: 'MAIN_PART_LIST', originalname: 'm.xlsx' }), makeFileInput({ docType: 'ACC_PART_LIST', originalname: 'a.xlsx' })]
+      const svc = build(parser)
+      const scope = { projectId: 1, zoneId: 2, subZoneId: null }
+      await expect(svc.preview(sep, [makeNcInput('M1'), makeNcInput('C1')], 'separate', scope)).resolves.toBeDefined()
+      await expect(svc.preview(sep, [makeNcInput('M1'), makeNcInput('X1')], 'separate', scope)).rejects.toMatchObject({ response: { code: 'NC_NO_PART', files: ['X1.nc1'] } })
+    })
+
+    it('blocks NC files when the upload has no Part List (every NC is extra)', async () => {
+      const parser = { peekContractNo: jest.fn().mockReturnValue(''), parse: jest.fn().mockReturnValue({ docType: 'ASSEMBLY_LIST', assemblies: [{ assembly_mark: 'A1' }], parts: [], assemblyParts: [] }) }
+      await expect(build(parser).preview([makeFileInput()], [makeNcInput('P1')], 'combined', { projectId: 1, zoneId: 2, subZoneId: null }))
+        .rejects.toMatchObject({ response: { code: 'NC_NO_PART', files: ['P1.nc1'] } })
+    })
+
+    it('keeps one of two identical NC files', async () => {
+      const svc = build(plateParser(['P1']))
+      const r = await svc.preview(files(), [makeNcInput('P1'), makeNcInput('P1')], 'combined', { projectId: 1, zoneId: 2, subZoneId: null })
+      expect(r.review.nc_missing).toEqual([])
+    })
+
+    it('blocks two NC files with the same mark but different content (NC_DUPLICATE)', async () => {
+      const svc = build(plateParser(['P1']))
+      const other = { ...makeNcInput('P1', 5), originalname: 'P1-copy.nc1' }
+      // same mark comes from the file name: use a name that gives the same mark
+      other.originalname = 'P1.nc1'
+      await expect(svc.preview(files(), [makeNcInput('P1', 1), other], 'combined', { projectId: 1, zoneId: 2, subZoneId: null }))
+        .rejects.toMatchObject({ response: { code: 'NC_DUPLICATE', files: ['P1.nc1', 'P1.nc1'] } })
+    })
+
+    // BDT-D-05 (2026-12-10): a part without an NC file here takes the previous version's NC values
+    describe('carry-forward from the previous version (BDT-D-05)', () => {
+      const prevRow = (o: any = {}) => ({ id: 50, dispatch_id: 9, part_mark: 'P1', slot: null, profile: 'PL10x100', grade: 'SS400', qty: 10, length_mm: 100, weight_kg: 7.5, attributes: {}, ...o })
+      const withPrev = (rows: any[], parser: any = plateParser(['P1']), inner?: any) => {
+        const prisma: any = makePrisma()
+        prisma.bom_part = { findMany: jest.fn().mockResolvedValue(rows), count: jest.fn().mockResolvedValue(0) }
+        const dispatchFind = prisma.bom_dispatch.findMany
+        prisma.bom_dispatch.findMany = jest.fn((a: any) => a?.select?.project_id && !a?.select?.revision ? Promise.resolve([{ id: 9, project_id: 1, zone_id: 2, sub_zone_id: null }]) : dispatchFind(a))
+        if (inner) prisma.$transaction = jest.fn(async (cb: any) => cb(inner))
+        return new BomUploadService(prisma, makeStorage() as any, parser, makeMatching() as any, makeDiffService(prisma) as any, NO_SYNC, NO_RENAMES)
+      }
+      const scope = { projectId: 1, zoneId: 2, subZoneId: null }
+
+      it('carries the previous NC values: not missing, shown as carried', async () => {
+        const r = await withPrev([prevRow()]).preview(files(), [], 'combined', scope)
+        expect(r.review.nc_missing).toEqual([])
+        expect(r.review.nc_carried).toEqual([{ mark: 'P1', from: 'v.1' }])
+        expect(r.review.nc_warnings).toEqual([])
+      })
+
+      it('saves the carried qty and nc_carried_from + nc_history on the new row', async () => {
+        const inner = buildInnerPrisma({ id: 1, project_id: 1, zone_id: 2, sub_zone_id: null, status: 'pending', uploaded_at: new Date(), assembly_total: null, part_total: null }, 300)
+        const hist = [{ file: 'P1.nc1', at: '2026-12-01T00:00:00.000Z', by: null, changes: [] }]
+        await withPrev([prevRow({ attributes: { nc_history: hist } })], plateParser(['P1']), inner).upload(files(), [], 1, 2, null, 1)
+        const row = inner.bom_part.createManyAndReturn.mock.calls[0][0].data.find((r: any) => r.part_mark === 'P1')
+        expect(row.qty).toBe(10)
+        expect(row.attributes).toEqual({ nc_carried_from: { dispatch_id: 9, upload_label: 'v.1' }, nc_history: hist })
+      })
+
+      it('a legacy row (no flags) counts as having NC', async () => {
+        const r = await withPrev([prevRow({ attributes: null })]).preview(files(), [], 'combined', scope)
+        expect(r.review.nc_carried).toHaveLength(1)
+        expect(r.review.nc_missing).toEqual([])
+      })
+
+      it('a previous row that is still nc_missing blocks the new revision (BDT-D-09)', async () => {
+        await expect(withPrev([prevRow({ attributes: { nc_missing: true } })]).preview(files(), [], 'combined', scope)).rejects.toMatchObject({ response: { code: 'NC_INCOMPLETE', parts: ['P1'] } })
+      })
+
+      it('a carried or filled previous row does not block (BDT-D-09)', async () => {
+        const r = await withPrev([prevRow({ attributes: { nc_carried_from: { dispatch_id: 3, upload_label: 'v.1' } } }), prevRow({ id: 51, part_mark: 'P2', attributes: { nc_history: [{ file: 'P2.nc' }] } })]).preview(files(), [], 'combined', scope)
+        expect(r.review.nc_missing).toEqual([])
+      })
+
+      it('no previous row: missing', async () => {
+        const r = await withPrev([]).preview(files(), [], 'combined', scope)
+        expect(r.review.nc_missing).toEqual(['P1'])
+      })
+
+      it('warns when the Part List qty differs from the carried qty', async () => {
+        const parser = {
+          peekContractNo: jest.fn().mockReturnValue(''),
+          parse: jest.fn().mockImplementation((_b: Buffer, docType: string) => docType === 'ASSEMBLY_LIST'
+            ? { docType, assemblies: [{ assembly_mark: 'A1' }], parts: [], assemblyParts: [] }
+            : { docType, assemblies: [], parts: [{ part_mark: 'P1', profile: 'PL10x100', qty: 8 }], assemblyParts: [] }),
+        }
+        const r = await withPrev([prevRow()], parser).preview(files(), [], 'combined', scope)
+        expect(r.review.nc_warnings).toEqual(['P1: Part List qty 8, NC (previous version) qty 10 — upload a new NC if the quantity changed'])
+      })
+
+      it('prefers the row of the same slot', async () => {
+        const rows = [prevRow({ id: 51, slot: 'ACC', qty: 3 }), prevRow({ id: 50, slot: 'MAIN', qty: 10 })]
+        const parser = {
+          peekContractNo: jest.fn().mockReturnValue(''),
+          parse: jest.fn().mockImplementation((_b: Buffer, docType: string) => docType === 'MAIN_PART_LIST'
+            ? { docType, assemblies: [], parts: [{ part_mark: 'P1', profile: 'PL10x100', qty: 10 }], assemblyParts: [] }
+            : { docType, assemblies: [{ assembly_mark: 'A1', slot: null }], parts: [], assemblyParts: [] }),
+        }
+        const sep = [makeFileInput({ docType: 'MAIN_ASSEMBLY_LIST' }), makeFileInput({ docType: 'MAIN_PART_LIST', originalname: 'm.xlsx' })]
+        const r = await withPrev(rows, parser).preview(sep, [], 'separate', scope)
+        expect(r.review.nc_warnings).toEqual([])
+      })
+    })
   })
 
   // Mark prefixes no longer gate a BOM upload (2026-10-12): MO type replaced the
@@ -546,68 +733,6 @@ describe('BomUploadService.upload()', () => {
 
     await expect(svc.upload([makeFileInput()], [], 1, 2, null, 1)).resolves.toBeDefined()
     expect(prisma.$transaction).toHaveBeenCalled()
-  })
-
-  it('skips unmatched assembly/part mark pairs but still creates junctions for matched ones, logging each skip', async () => {
-    const innerPrisma = buildInnerPrisma({ id: 1, project_id: 1, zone_id: 2, sub_zone_id: null, status: 'pending', uploaded_at: new Date(), assembly_total: null, part_total: null }, 300)
-    let capturedJunctions: any[] | undefined
-    innerPrisma.bom_assembly_part.createMany = jest.fn(({ data }: any) => {
-      capturedJunctions = data
-      return Promise.resolve({ count: data.length })
-    })
-
-    const prisma = {
-      $transaction: jest.fn(async (cb: any) => cb(innerPrisma)),
-      bom_dispatch: {
-        findUnique: jest.fn().mockResolvedValue(makeDetailRow()),
-        findFirst: jest.fn().mockResolvedValue(null),
-        findMany: jest.fn(({ select }: any = {}) =>
-          select?.revision
-            ? Promise.resolve([{ id: 1, revision: 1 }])
-            : Promise.resolve([{ id: 1, doc_revisions: [{ doc_type: 'ASSEMBLY_LIST' }] }]),
-        ),
-      },
-      bom_doc_revision: { findMany: jest.fn().mockResolvedValue([]) },
-      bom_assembly: { findMany: jest.fn().mockResolvedValue([]) },
-      bom_part: { findMany: jest.fn().mockResolvedValue([]), count: jest.fn().mockResolvedValue(0) },
-      bom_mark_rename: { findMany: jest.fn().mockResolvedValue([]) },
-      ...zoneMocks(),
-    }
-
-    // A1↔P1 and A2↔P2 match; A1↔P3 doesn't (P3 was never in the Part List) —
-    // simulates a mark mismatch between the Assembly Part List and Part List.
-    const parser = {
-      peekContractNo: jest.fn().mockReturnValue(''),
-      parse: jest.fn().mockImplementation((_buf: Buffer, docType: string) => {
-        if (docType === 'ASSEMBLY_LIST') return { docType, assemblies: [{ assembly_mark: 'A1' }, { assembly_mark: 'A2' }], parts: [], assemblyParts: [] }
-        if (docType === 'PART_LIST') return { docType, assemblies: [], parts: [{ part_mark: 'P1' }, { part_mark: 'P2' }], assemblyParts: [] }
-        return {
-          docType,
-          assemblies: [], parts: [],
-          assemblyParts: [
-            { assembly_mark: 'A1', part_mark: 'P1', qty: 1, sequence: 1 },
-            { assembly_mark: 'A2', part_mark: 'P2', qty: 1, sequence: 2 },
-            { assembly_mark: 'A1', part_mark: 'P3', qty: 1, sequence: 3 },
-          ],
-        }
-      }),
-    }
-
-    const warnSpy = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined as any)
-    const svc = new BomUploadService(prisma as any, makeStorage() as any, parser as any, makeMatching() as any, makeDiffService(prisma) as any, NO_SYNC, NO_RENAMES)
-    await svc.upload(
-      [
-        makeFileInput({ docType: 'ASSEMBLY_LIST' }),
-        makeFileInput({ docType: 'PART_LIST', originalname: 'part_list.xlsx' }),
-        makeFileInput({ docType: 'ASSEMBLY_PART_LIST', originalname: 'assembly_part_list.xlsx' }),
-      ],
-      [makeNcInput('P1', 1), makeNcInput('P2', 1)],
-      1, 2, null, 1,
-    )
-
-    expect(capturedJunctions).toHaveLength(2)
-    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('part_mark="P3"'))
-    warnSpy.mockRestore()
   })
 
   it('drops a duplicate (assembly, part) junction pair instead of crashing on the unique constraint, logging the drop', async () => {
@@ -671,73 +796,12 @@ describe('BomUploadService.upload()', () => {
     warnSpy.mockRestore()
   })
 
-  it('does not let a delimiter collision between two mark pairs mask a valid junction', async () => {
-    const innerPrisma = buildInnerPrisma({ id: 1, project_id: 1, zone_id: 2, sub_zone_id: null, status: 'pending', uploaded_at: new Date(), assembly_total: null, part_total: null }, 500)
-    let capturedJunctions: any[] | undefined
-    innerPrisma.bom_assembly_part.createMany = jest.fn(({ data }: any) => {
-      capturedJunctions = data
-      return Promise.resolve({ count: data.length })
-    })
-
-    const prisma = {
-      $transaction: jest.fn(async (cb: any) => cb(innerPrisma)),
-      bom_dispatch: {
-        findUnique: jest.fn().mockResolvedValue(makeDetailRow()),
-        findFirst: jest.fn().mockResolvedValue(null),
-        findMany: jest.fn(({ select }: any = {}) =>
-          select?.revision
-            ? Promise.resolve([{ id: 1, revision: 1 }])
-            : Promise.resolve([{ id: 1, doc_revisions: [{ doc_type: 'ASSEMBLY_LIST' }] }]),
-        ),
-      },
-      bom_doc_revision: { findMany: jest.fn().mockResolvedValue([]) },
-      bom_assembly: { findMany: jest.fn().mockResolvedValue([]) },
-      bom_part: { findMany: jest.fn().mockResolvedValue([]), count: jest.fn().mockResolvedValue(0) },
-      bom_mark_rename: { findMany: jest.fn().mockResolvedValue([]) },
-      ...zoneMocks(),
-    }
-
-    // "A1" and "X P1" both exist (valid pair). "A1 X" does NOT exist as an
-    // assembly (mismatch). Old space-delimited key collided both pairs to
-    // "A1 X P1" — this must not happen with the fixed delimiter.
-    const parser = {
-      peekContractNo: jest.fn().mockReturnValue(''),
-      parse: jest.fn().mockImplementation((_buf: Buffer, docType: string) => {
-        if (docType === 'ASSEMBLY_LIST') return { docType, assemblies: [{ assembly_mark: 'A1' }], parts: [], assemblyParts: [] }
-        if (docType === 'PART_LIST') return { docType, assemblies: [], parts: [{ part_mark: 'X P1' }], assemblyParts: [] }
-        return {
-          docType, assemblies: [], parts: [],
-          assemblyParts: [
-            { assembly_mark: 'A1 X', part_mark: 'P1', qty: 1, sequence: 1 },
-            { assembly_mark: 'A1', part_mark: 'X P1', qty: 2, sequence: 2 },
-          ],
-        }
-      }),
-    }
-
-    const svc = new BomUploadService(prisma as any, makeStorage() as any, parser as any, makeMatching() as any, makeDiffService(prisma) as any, NO_SYNC, NO_RENAMES)
-    await svc.upload(
-      [
-        makeFileInput({ docType: 'ASSEMBLY_LIST' }),
-        makeFileInput({ docType: 'PART_LIST', originalname: 'part_list.xlsx' }),
-        makeFileInput({ docType: 'ASSEMBLY_PART_LIST', originalname: 'assembly_part_list.xlsx' }),
-      ],
-      [makeNcInput('X P1', 2)],
-      1, 2, null, 1,
-    )
-
-    // Only the "A1 X" / "P1" pair is a real mismatch. The "A1" / "X P1" pair
-    // must still produce a junction — this is the assertion that fails on
-    // the old space-delimited key.
-    expect(capturedJunctions).toHaveLength(1)
-    expect(capturedJunctions![0].qty).toBe(2)
-  })
-
   it('rolls back saved files when $transaction throws', async () => {
     const prisma = {
       $transaction: jest.fn().mockRejectedValue(new Error('DB down')),
       bom_dispatch: { findFirst: jest.fn().mockResolvedValue(null) },
       bom_assembly: { findMany: jest.fn().mockResolvedValue([]) },
+      bom_part: { findMany: jest.fn().mockResolvedValue([]) },
       ...zoneMocks(),
     }
     const storage = makeStorage()
@@ -935,6 +999,60 @@ describe('BomUploadService.findOne()', () => {
     expect(r.source).toBe('PRE_SHOP')
   })
 
+  describe('nc_status (2026-12-10)', () => {
+    const row = (part_mark: string, profile: string | null, attributes: any = {}) => ({ part_mark, profile, attributes })
+    const withRows = (rows: any[]) => makeSvc({
+      bom_part: { findMany: jest.fn((a: any) => Promise.resolve(a?.select?.attributes ? rows : [])), count: jest.fn().mockResolvedValue(rows.length) },
+    })
+
+    it('counts parts that need NC; flagged rows are missing, legacy rows (no flag) count as having NC', async () => {
+      const r = await withRows([
+        row('P1', 'PL10x100', { nc_missing: true }), row('P2', 'PL10x100'), row('P3', 'PL10x100', {}), row('P4', 'PL10x100', { nc_missing: true }),
+      ]).findOne(1)
+      expect(r.nc_status).toMatchObject({ need: 4, have: 2, missing: ['P1', 'P4'] })
+    })
+
+    it('does not count px/lpx marks or sections, and counts a mark with two ACTIVE rows once', async () => {
+      const r = await withRows([
+        row('A-px1', 'PL10', { nc_missing: true }), row('L1', 'L50x50x5', { nc_missing: true }),
+        row('P1', 'PL10', { nc_missing: true }), row('P1', 'PL10', { nc_missing: true }),
+      ]).findOne(1)
+      expect(r.nc_status).toMatchObject({ need: 1, have: 0, missing: ['P1'] })
+    })
+
+    it('carried parts count as having NC and are listed', async () => {
+      const r = await withRows([row('P1', 'PL10', { nc_carried_from: { dispatch_id: 9, upload_label: 'v.1' } }), row('P2', 'PL10', { nc_missing: true })]).findOne(1)
+      expect(r.nc_status).toMatchObject({ need: 2, have: 1, missing: ['P2'], carried: [{ mark: 'P1', dispatch_id: 9, upload_label: 'v.1' }] })
+    })
+
+    it('lists the fills made later, newest first', async () => {
+      const h = (at: string) => ({ file: 'P1.nc1', at, by: { id: 1, name: 'Admin' }, changes: [{ field: 'qty', old: 4, new: 6 }] })
+      const r = await withRows([row('P1', 'PL10', { nc_history: [h('2026-12-10T07:05:00.000Z')] }), row('P2', 'PL10', { nc_history: [h('2026-12-11T07:05:00.000Z')] })]).findOne(1)
+      expect(r.nc_status!.filled.map(f => [f.mark, f.at])).toEqual([['P2', '2026-12-11T07:05:00.000Z'], ['P1', '2026-12-10T07:05:00.000Z']])
+      expect(r.nc_status!.missing).toEqual([])
+    })
+
+    it('is null for a pre-shop', async () => {
+      const prisma = makePrisma({ bom_dispatch: { ...makePrisma().bom_dispatch, findUnique: jest.fn().mockResolvedValue({ ...makeDetailRow(), id: 94, source: 'PRE_SHOP', revision: 2 }) } })
+      const svc = new BomUploadService(prisma as any, makeStorage() as any, makeParser() as any, makeMatching() as any, makeDiffService(prisma) as any, NO_SYNC, NO_RENAMES)
+      expect((await svc.findOne(94)).nc_status).toBeNull()
+    })
+  })
+
+  it('manual_entry (2026-12-10): every part DTO — assembly parts and orphans — carries attributes.manual_entry, else null', async () => {
+    const entry = { by: { id: 1, name: 'tao' }, at: '2026-12-10T01:00:00.000Z', changes: [{ field: 'length_mm', old: null, new: 1200 }] }
+    const part = (id: number, part_mark: string, attributes: any) => ({ id, part_mark, description: null, profile: 'PL10', grade: null, length_mm: null, weight_kg: null, match_status: null, product: null, attributes })
+    const asm = { id: 1, dispatch_id: 1, assembly_mark: 'A1', name: null, qty: 1, weight_kg: null, surface_area_m2: null, length_mm: null, width_mm: null, height_mm: null, match_status: null, rev: 0, rev_source: null, product: null,
+      assembly_parts: [{ qty: 1, part: part(1, 'p1', { manual_entry: entry }) }, { qty: 1, part: part(2, 'p2', {}) }] }
+    const svc = makeSvc({
+      bom_assembly: { findMany: jest.fn().mockResolvedValue([asm]) },
+      bom_part: { findMany: jest.fn((a: any) => Promise.resolve(a?.where?.assembly_parts ? [{ ...part(3, 'p3', { manual_entry: entry }), dispatch_id: 1, qty: 1 }] : [])), count: jest.fn().mockResolvedValue(3) },
+    })
+    const r = await svc.findOne(1)
+    expect(r.assemblies[0].parts.map(p => p.manual_entry)).toEqual([entry, null])
+    expect(r.orphan_parts[0].manual_entry).toEqual(entry)
+  })
+
   it('throws NotFoundException when dispatch not found', async () => {
     const prisma = makePrisma({
       bom_dispatch: { ...makePrisma().bom_dispatch, findUnique: jest.fn().mockResolvedValue(null) },
@@ -981,8 +1099,9 @@ describe('BomUploadService.upload() — per-mark revs (2026-10-26)', () => {
       bom_dispatch: { findFirst: jest.fn().mockResolvedValue(latest), create: jest.fn().mockResolvedValue({ id: 50 }), update: jest.fn() },
       bom_doc_revision: { create: jest.fn() },
       bom_assembly: { updateMany: jest.fn(), createManyAndReturn: jest.fn(({ data }: any) => Promise.resolve(data.map((d: any, i: number) => ({ id: 500 + i, ...d })))) },
-      bom_part: { updateMany: jest.fn(), createManyAndReturn: jest.fn(({ data }: any) => Promise.resolve(data.map((d: any, i: number) => ({ id: 600 + i, ...d })))) },
+      bom_part: { updateMany: jest.fn(), findMany: jest.fn().mockResolvedValue([]), createManyAndReturn: jest.fn(({ data }: any) => Promise.resolve(data.map((d: any, i: number) => ({ id: 600 + i, ...d })))) },
       bom_assembly_part: { createMany: jest.fn() },
+      $queryRaw: jest.fn().mockResolvedValue([]),
     }
     const base = buildPrisma()
     const prisma = makePrisma({
@@ -1033,6 +1152,16 @@ describe('BomUploadService.upload() — per-mark revs (2026-10-26)', () => {
     inner.bom_dispatch.findFirst = jest.fn().mockResolvedValue({ id: 8, revision: 2 })
     await expect(svc.upload(files, [], 1, 2, null, 1, 'combined', { revs: [{ mark: 'B1', rev: 2 }], baseDispatchId: 7 }))
       .rejects.toThrow(new ConflictException('มีคนอัปโหลด BOM ของ zone นี้ไปแล้วระหว่างที่ตรวจ — กดอัปโหลดใหม่อีกครั้ง'))
+    expect(inner.bom_dispatch.create).not.toHaveBeenCalled()
+    expect(storage.delete).toHaveBeenCalled()
+  })
+
+  it('NC check inside the transaction: the head is locked, and NC found incomplete under the lock → 409, nothing written, stored files removed', async () => {
+    const { svc, inner, storage } = revPrisma([activeB1(1)], { id: 7, revision: 1 })
+    inner.bom_part.findMany = jest.fn().mockResolvedValue([{ part_mark: 'P1', attributes: { nc_missing: true } }]) // the outer check (this.prisma) saw none
+    await expect(svc.upload(files, [], 1, 2, null, 1, 'combined', { revs: [{ mark: 'B1', rev: 2 }], baseDispatchId: 7 }))
+      .rejects.toMatchObject({ response: { code: 'NC_INCOMPLETE', parts: ['P1'] } })
+    expect(inner.$queryRaw).toHaveBeenCalledTimes(1)
     expect(inner.bom_dispatch.create).not.toHaveBeenCalled()
     expect(storage.delete).toHaveBeenCalled()
   })
@@ -1112,87 +1241,6 @@ describe('BomUploadService — getLatestRevision', () => {
   })
 })
 
-describe('BomUploadService.previewJunctions()', () => {
-  it('returns empty arrays when every row matches', async () => {
-    const parser = {
-      peekContractNo: jest.fn().mockReturnValue(''),
-      parse: jest.fn().mockImplementation((_buf: Buffer, docType: string) => {
-        if (docType === 'ASSEMBLY_LIST') return { docType, assemblies: [{ assembly_mark: 'A1' }], parts: [], assemblyParts: [] }
-        if (docType === 'PART_LIST') return { docType, assemblies: [], parts: [{ part_mark: 'P1' }], assemblyParts: [] }
-        return { docType, assemblies: [], parts: [], assemblyParts: [{ assembly_mark: 'A1', part_mark: 'P1', qty: 1, sequence: 1 }] }
-      }),
-    }
-    const prisma = makePrisma()
-    const svc = new BomUploadService(prisma as any, makeStorage() as any, parser as any, makeMatching() as any, makeDiffService(prisma) as any, NO_SYNC, NO_RENAMES)
-
-    const result = await svc.previewJunctions([
-      makeFileInput({ docType: 'ASSEMBLY_LIST' }),
-      makeFileInput({ docType: 'PART_LIST', originalname: 'part_list.xlsx' }),
-      makeFileInput({ docType: 'ASSEMBLY_PART_LIST', originalname: 'assembly_part_list.xlsx' }),
-    ])
-
-    expect(result).toEqual({ unmatchedAssemblyMarks: [], unmatchedPartMarks: [] })
-  })
-
-  it('returns deduplicated unmatched marks when rows fail to resolve', async () => {
-    const parser = {
-      peekContractNo: jest.fn().mockReturnValue(''),
-      parse: jest.fn().mockImplementation((_buf: Buffer, docType: string) => {
-        if (docType === 'ASSEMBLY_LIST') return { docType, assemblies: [{ assembly_mark: 'A1' }], parts: [], assemblyParts: [] }
-        if (docType === 'PART_LIST') return { docType, assemblies: [], parts: [{ part_mark: 'P1' }], assemblyParts: [] }
-        return {
-          docType, assemblies: [], parts: [],
-          assemblyParts: [
-            { assembly_mark: 'A1', part_mark: 'P9', qty: 1, sequence: 1 },
-            { assembly_mark: 'A1', part_mark: 'P9', qty: 1, sequence: 2 },
-            { assembly_mark: 'A9', part_mark: 'P1', qty: 1, sequence: 3 },
-          ],
-        }
-      }),
-    }
-    const prisma = makePrisma()
-    const svc = new BomUploadService(prisma as any, makeStorage() as any, parser as any, makeMatching() as any, makeDiffService(prisma) as any, NO_SYNC, NO_RENAMES)
-
-    const result = await svc.previewJunctions([
-      makeFileInput({ docType: 'ASSEMBLY_LIST' }),
-      makeFileInput({ docType: 'PART_LIST', originalname: 'part_list.xlsx' }),
-      makeFileInput({ docType: 'ASSEMBLY_PART_LIST', originalname: 'assembly_part_list.xlsx' }),
-    ])
-
-    expect(result.unmatchedPartMarks).toEqual(['P9'])
-    expect(result.unmatchedAssemblyMarks).toEqual(['A9'])
-  })
-
-  it('merges MAIN_*/ACC_* doc types before checking, in separate mode', async () => {
-    const parser = {
-      peekContractNo: jest.fn().mockReturnValue(''),
-      parse: jest.fn().mockImplementation((_buf: Buffer, docType: string) => {
-        if (docType === 'MAIN_ASSEMBLY_LIST') return { docType, assemblies: [{ assembly_mark: 'M1' }], parts: [], assemblyParts: [] }
-        if (docType === 'MAIN_PART_LIST') return { docType, assemblies: [], parts: [{ part_mark: 'P1' }], assemblyParts: [] }
-        if (docType === 'MAIN_ASSEMBLY_PART_LIST') return { docType, assemblies: [], parts: [], assemblyParts: [{ assembly_mark: 'M1', part_mark: 'P1', qty: 1, sequence: 1 }] }
-        return { docType, assemblies: [], parts: [], assemblyParts: [] }
-      }),
-    }
-    const prisma = makePrisma()
-    const svc = new BomUploadService(prisma as any, makeStorage() as any, parser as any, makeMatching() as any, makeDiffService(prisma) as any, NO_SYNC, NO_RENAMES)
-
-    const result = await svc.previewJunctions([
-      makeFileInput({ docType: 'MAIN_ASSEMBLY_LIST' }),
-      makeFileInput({ docType: 'MAIN_ASSEMBLY_PART_LIST', originalname: 'main_assembly_part_list.xlsx' }),
-      makeFileInput({ docType: 'MAIN_PART_LIST', originalname: 'main_part_list.xlsx' }),
-    ], 'separate')
-
-    expect(result).toEqual({ unmatchedAssemblyMarks: [], unmatchedPartMarks: [] })
-  })
-
-  it('never touches NC-file matching — the method signature has no nc_files parameter', async () => {
-    const parser = makeParser({ assemblies: [{ assembly_mark: 'A1' }], parts: [], assemblyParts: [] })
-    const prisma = makePrisma()
-    const svc = new BomUploadService(prisma as any, makeStorage() as any, parser as any, makeMatching() as any, makeDiffService(prisma) as any, NO_SYNC, NO_RENAMES)
-    await expect(svc.previewJunctions([makeFileInput()])).resolves.toBeDefined()
-  })
-})
-
 describe('BomUploadService — contractNo threading (parseAllFiles)', () => {
   it('derives contractNo from the Assembly List file and passes it to Part List / Assembly Part List parsing', async () => {
     const parser = {
@@ -1207,11 +1255,11 @@ describe('BomUploadService — contractNo threading (parseAllFiles)', () => {
     const svc = new BomUploadService(prisma as any, makeStorage() as any, parser as any, makeMatching() as any, makeDiffService(prisma) as any, NO_SYNC, NO_RENAMES)
 
     const asmListFile = makeFileInput({ docType: 'ASSEMBLY_LIST' })
-    await svc.previewJunctions([
+    await svc.preview([
       asmListFile,
       makeFileInput({ docType: 'PART_LIST', originalname: 'part_list.xlsx' }),
       makeFileInput({ docType: 'ASSEMBLY_PART_LIST', originalname: 'assembly_part_list.xlsx' }),
-    ])
+    ], [], 'combined', { projectId: 1, zoneId: 1, subZoneId: null }).catch(() => undefined) // only the parse calls matter here
 
     expect(parser.peekContractNo).toHaveBeenCalledTimes(1)
     expect(parser.peekContractNo).toHaveBeenCalledWith(asmListFile.buffer)
@@ -1230,15 +1278,15 @@ describe('BomUploadService — contractNo threading (parseAllFiles)', () => {
     const prisma = makePrisma()
     const svc = new BomUploadService(prisma as any, makeStorage() as any, parser as any, makeMatching() as any, makeDiffService(prisma) as any, NO_SYNC, NO_RENAMES)
 
-    await svc.previewJunctions(
+    await svc.preview(
       [
         makeFileInput({ docType: 'MAIN_ASSEMBLY_LIST', buffer: Buffer.from('main-asm-list') }),
         makeFileInput({ docType: 'MAIN_PART_LIST', originalname: 'main_part_list.xlsx', buffer: Buffer.from('main-part-list') }),
         makeFileInput({ docType: 'ACC_ASSEMBLY_LIST', originalname: 'acc_assembly_list.xlsx', buffer: Buffer.from('acc-asm-list') }),
         makeFileInput({ docType: 'ACC_PART_LIST', originalname: 'acc_part_list.xlsx', buffer: Buffer.from('acc-part-list') }),
       ],
-      'separate',
-    )
+      [], 'separate', { projectId: 1, zoneId: 1, subZoneId: null },
+    ).catch(() => undefined)
 
     const contractNoFor = (docType: string) =>
       parser.parse.mock.calls.find((c: unknown[]) => c[1] === docType)?.[2]
@@ -1254,7 +1302,7 @@ describe('BomUploadService — contractNo threading (parseAllFiles)', () => {
     const prisma = makePrisma()
     const svc = new BomUploadService(prisma as any, makeStorage() as any, parser as any, makeMatching() as any, makeDiffService(prisma) as any, NO_SYNC, NO_RENAMES)
 
-    await svc.previewJunctions([makeFileInput({ docType: 'PART_LIST' })])
+    await svc.preview([makeFileInput({ docType: 'PART_LIST' })], [], 'combined', { projectId: 1, zoneId: 1, subZoneId: null }).catch(() => undefined)
 
     expect(parser.peekContractNo).not.toHaveBeenCalled()
     expect(parser.parse.mock.calls[0][2]).toBeUndefined()
@@ -1335,6 +1383,7 @@ function makePersistentPrisma() {
         return Promise.resolve(rows)
       }),
       updateMany: updateManyFor(parts),
+      findMany: jest.fn().mockResolvedValue([]), // the NC check inside the transaction
     },
     bom_assembly_part: { createMany: jest.fn().mockResolvedValue({ count: 0 }) },
   }
@@ -2060,7 +2109,7 @@ describe('BomUploadService.preview() — rev review', () => {
   it('identical re-upload (file decimals vs stored scale) → no review rows (Review Focus 1)', async () => {
     const { svc } = svcWith(parserBy(combinedParsed([fileAsm('B1')])), [active('B1', 2)])
     const r = await svc.preview(combinedFiles(), [], 'combined', scope)
-    expect(r.review).toEqual({ base_dispatch_id: 7, has_dn: false, rows: [], parts: [], part_conflicts: [], nc_profile_mismatches: [], dn_only_marks: [], dn_warnings: [] })
+    expect(r.review).toEqual({ base_dispatch_id: 7, has_dn: false, rows: [], parts: [], part_conflicts: [], nc_profile_mismatches: [], nc_missing: [], nc_carried: [], nc_warnings: [], dn_only_marks: [], dn_warnings: [] })
     expect(r.unmatchedAssemblyMarks).toEqual([])
   })
 
@@ -2085,7 +2134,7 @@ describe('BomUploadService.preview() — rev review', () => {
     ]) as any
     const r = await svc.preview(combinedFiles(), [], 'combined', scope)
     expect(r.review.parts.map(p => [p.mark, p.kind, p.still_used])).toEqual([['w1', 'removed', false], ['w2', 'removed', true]])
-    expect((prisma.bom_part.findMany as jest.Mock).mock.calls[0][0].where).toEqual({ status: 'ACTIVE', dispatch: { project_id: 1, zone_id: 2, sub_zone_id: null, source: 'BOM_UPLOAD' } })
+    expect((prisma.bom_part.findMany as jest.Mock).mock.calls.map((c: any) => c[0].where).find((w: any) => !w.attributes)).toEqual({ status: 'ACTIVE', dispatch: { project_id: 1, zone_id: 2, sub_zone_id: null, source: 'BOM_UPLOAD' } })
   })
 
   it('reads the zone\'s ACTIVE real-upload rows as the previous state', async () => {
@@ -2377,6 +2426,381 @@ describe('BomUploadService — carryForwardProgress copies fab stage values', ()
     expect(prisma.bom_assembly_stage_progress.createMany).toHaveBeenCalledWith({
       data: [{ assembly_id: 1001, stage_id: 41, pct: 60, write_uid: 3 }, { assembly_id: 1001, stage_id: 42, pct: 20, write_uid: 3 }],
       skipDuplicates: true,
+    })
+  })
+})
+
+// Keep what the upload did not send (Tao 2026-12-10, wiki features/bom-keep-missing-plan.md)
+describe('Keep missing marks', () => {
+  const scope = { projectId: 1, zoneId: 2, subZoneId: null }
+  const asmRow = (id: number, mark: string, parts: [number, string][], over: object = {}) => ({
+    id, dispatch_id: 100, assembly_mark: mark, name: 'BRACE', qty: '18.000', weight_kg: '104.445', surface_area_m2: '3.2761', length_mm: '650.00',
+    width_mm: null, height_mm: null, attributes: { k: 1 }, status: 'ACTIVE', slot: null, rev: 2, rev_source: 'DISPATCH_NOTE', dn_status: 'changed', product_id: 55, match_status: 'MATCHED_CUSTOM',
+    assembly_parts: parts.map(([qty, pm], i) => ({ qty: `${qty}.000`, sequence: i + 3, part: { part_mark: pm, description: 'PL', profile: 'L50x50', grade: 'SS400', length_mm: '194.00', weight_kg: '0.900' } })),
+    ...over,
+  })
+  const partRow = (id: number, mark: string, usedBy: string[], over: object = {}) => ({
+    id, dispatch_id: 100, part_mark: mark, description: 'PL', profile: 'L50x50', grade: 'SS400', qty: '4.000', length_mm: '194.00', weight_kg: '0.900', attributes: {},
+    status: 'ACTIVE', slot: null, product_id: 66, match_status: 'MATCHED_STANDARD', assembly_parts: usedBy.map(m => ({ assembly: { assembly_mark: m, status: 'ACTIVE', slot: null } })), ...over,
+  })
+  const fileAsm = (mark: string) => ({ assembly_mark: mark, name: 'BRACE', qty: 18, weight_kg: 104.445, surface_area_m2: 3.2761, length_mm: 650 })
+  const filePart = (mark: string, over: object = {}) => ({ part_mark: mark, description: 'PL', profile: 'L50x50', grade: 'SS400', qty: 4, length_mm: 194, weight_kg: 0.9, ...over })
+  const files = [
+    makeFileInput({ docType: 'ASSEMBLY_LIST' }),
+    makeFileInput({ docType: 'PART_LIST', originalname: 'part_list.xlsx' }),
+    makeFileInput({ docType: 'ASSEMBLY_PART_LIST', originalname: 'assembly_part_list.xlsx' }),
+  ]
+  const parserOf = (asms: object[], parts: object[], apl: [string, string, number?][]) => ({
+    peekContractNo: jest.fn().mockReturnValue(''),
+    parse: jest.fn((_b: Buffer, docType: string) => ({
+      docType, assemblies: docType === 'ASSEMBLY_LIST' ? asms : [], parts: docType === 'PART_LIST' ? parts : [],
+      assemblyParts: docType === 'ASSEMBLY_PART_LIST' ? apl.map(([a, p, q]) => ({ assembly_mark: a, part_mark: p, qty: q ?? 1 })) : [],
+    })),
+  })
+
+  /** zone: full-shop rows (dispatch 100), optional pre-shop (dispatch 95) rows; `zoneActive` = ACTIVE parts the transaction finds by mark. */
+  function fixture(o: { asm: any[]; parts: any[]; preAsm?: any[]; preParts?: any[]; parser: any; zoneActive?: any[]; extraLinks?: any[] }) {
+    const hasFull = !o.preAsm
+    const base = buildPrisma()
+    const matching = makeMatching()
+    const findFirst = jest.fn(({ where }: any) => {
+      if (where?.id?.not !== undefined || where?.source === 'BIM_PLACEHOLDER') return Promise.resolve(null)
+      if (where?.source === 'PRE_SHOP') return Promise.resolve(o.preAsm ? { id: 95 } : null)
+      if (where?.source === 'BOM_UPLOAD') return Promise.resolve(hasFull ? { id: 100 } : null)
+      return Promise.resolve({ id: hasFull ? 100 : 95, revision: 1 })
+    })
+    const pick = (rows: any[], pre: any[] | undefined, where: any) => Promise.resolve(where?.dispatch_id === 95 ? (pre ?? []) : where?.dispatch ? rows.filter(r => where.status === undefined || r.status === where.status) : [])
+    const prisma = makePrisma({
+      bom_dispatch: { ...base.bom_dispatch, findFirst } as any,
+      bom_assembly: { findMany: jest.fn(({ where }: any) => pick(o.asm, o.preAsm, where)) } as any,
+      bom_part: { ...base.bom_part, findMany: jest.fn(({ where }: any) => pick(o.parts, o.preParts, where)) } as any,
+      bom_assembly_progress: { findMany: jest.fn().mockResolvedValue([]), createMany: jest.fn() },
+      bom_assembly_stage_progress: { findMany: jest.fn().mockResolvedValue([]), createMany: jest.fn() },
+      mbom_assembly_paint: { findMany: jest.fn().mockResolvedValue([]), createMany: jest.fn() },
+    } as any)
+    const inner = buildInnerPrisma({ id: 1, project_id: 1, zone_id: 2, sub_zone_id: null, status: 'pending', uploaded_at: new Date(), assembly_total: null, part_total: null }, 500)
+    inner.bom_assembly.findMany = jest.fn(({ where }: any) => Promise.resolve([...o.asm, ...(o.preAsm ?? [])].filter(r => where.id.in.includes(r.id)))) as any
+    inner.bom_part.findMany = jest.fn(({ where }: any) => Promise.resolve(
+      where.attributes ? [] : where.id?.in ? [...o.parts, ...(o.preParts ?? [])].filter(r => where.id.in.includes(r.id)) : (o.zoneActive ?? []).filter(r => where.part_mark.in.includes(r.part_mark)),
+    )) as any
+    // links read back for the kept-part qty: the ones this save created + ACTIVE assemblies of the other slot (o.extraLinks)
+    const created: any[] = []
+    let nextAsmId = 9000
+    inner.bom_assembly.createManyAndReturn = jest.fn(({ data }: any) => { const rows = data.map((d: any) => ({ id: nextAsmId++, ...d })); created.push(...rows); return Promise.resolve(rows) }) as any
+    inner.bom_assembly_part.findMany = jest.fn(({ where }: any) => Promise.resolve([
+      ...inner.bom_assembly_part.createMany.mock.calls.flatMap((c: any) => c[0].data).filter((l: any) => where.part_id.in.includes(l.part_id))
+        .map((l: any) => ({ part_id: l.part_id, qty: l.qty, assembly: { qty: created.find(a => a.id === l.assembly_id)?.qty } })),
+      ...(o.extraLinks ?? []).filter((l: any) => where.part_id.in.includes(l.part_id)),
+    ])) as any
+    ;(prisma as any).$transaction = jest.fn(async (cb: any) => cb(inner))
+    const svc = new BomUploadService(prisma as any, makeStorage() as any, o.parser as any, matching as any, makeDiffService(prisma) as any, NO_SYNC, NO_RENAMES)
+    return { svc, inner, matching, prisma }
+  }
+  const savedAsm = (inner: any) => inner.bom_assembly.createManyAndReturn.mock.calls.flatMap((c: any) => c[0].data)
+  const savedParts = (inner: any) => inner.bom_part.createManyAndReturn.mock.calls.flatMap((c: any) => c[0].data)
+  const links = (inner: any) => inner.bom_assembly_part.createMany.mock.calls.flatMap((c: any) => c[0].data)
+  const keepAll = (assemblies: string[], parts: string[] = []) => ({ revs: [], keep: { assemblies, parts } })
+
+  // zone: A1 (p1 ×2, p2) and A2 (p3) are not in the new files; A9 + p9 are new
+  const zone = () => ({
+    asm: [asmRow(11, 'A1', [[2, 'p1'], [1, 'p2']]), asmRow(12, 'A2', [[1, 'p3']])],
+    parts: [partRow(21, 'p1', ['A1']), partRow(22, 'p2', ['A1']), partRow(23, 'p3', ['A2'])],
+    parser: parserOf([fileAsm('A9')], [filePart('p9')], [['A9', 'p9']]),
+  })
+
+  it('preview: removed rows carry prev_id, keep_block null, and the parts say who uses them', async () => {
+    const { svc } = fixture(zone())
+    const r = await svc.preview(files, [], 'combined', scope)
+    expect(r.review.rows.filter(x => x.kind === 'removed').map(x => [x.mark, x.prev_id, x.keep_block])).toEqual([['A1', 11, null], ['A2', 12, null]])
+    expect(r.review.parts.filter(x => x.kind === 'removed').map(x => [x.mark, x.used_by])).toEqual([['p1', ['A1']], ['p2', ['A1']], ['p3', ['A2']]])
+  })
+
+  it('keeping A1 copies it verbatim (rev, qty, size, weight, attributes, slot, product) with its links; its parts p1 p2 come along, p3 is deleted', async () => {
+    const { svc, inner } = fixture(zone())
+    await svc.upload(files, [], 1, 2, null, 1, 'combined', keepAll(['A1']))
+    const asm = savedAsm(inner)
+    expect(asm.map((a: any) => a.assembly_mark)).toEqual(['A9', 'A1'])
+    expect(asm[1]).toMatchObject({ dispatch_id: 500, assembly_mark: 'A1', name: 'BRACE', qty: '18.000', weight_kg: '104.445', surface_area_m2: '3.2761', length_mm: '650.00', attributes: { k: 1 },
+      status: 'ACTIVE', slot: null, rev: 2, rev_source: 'DISPATCH_NOTE', dn_status: 'changed', product_id: 55, match_status: 'MATCHED_CUSTOM' })
+    const parts = savedParts(inner)
+    expect(parts.map((p: any) => p.part_mark)).toEqual(['p9', 'p1', 'p2'])
+    expect(parts[1]).toMatchObject({ part_mark: 'p1', description: 'PL', profile: 'L50x50', grade: 'SS400', qty: '4.000', length_mm: '194.00', weight_kg: '0.900', product_id: 66, match_status: 'MATCHED_STANDARD', status: 'ACTIVE' })
+    // links: A9→p9 (uploaded list), A1→p1 qty 2 seq 3, A1→p2 qty 1 seq 4, onto the NEW row ids
+    const ins = links(inner)
+    const newIds = (await Promise.all(inner.bom_assembly.createManyAndReturn.mock.results.map((r: any) => r.value))).flat()
+    const a1 = newIds.find((r: any) => r.assembly_mark === 'A1').id
+    expect(ins.slice(1).every((l: any) => l.assembly_id === a1)).toBe(true)
+    expect(ins).toHaveLength(3)
+    expect(ins.slice(1).map((l: any) => [l.qty, l.sequence])).toEqual([['2.000', 3], ['1.000', 4]])
+    expect(new Set(ins.map((l: any) => l.part_id)).size).toBe(3)
+  })
+
+  it('save with nothing kept deletes the missing marks like today (no copies)', async () => {
+    const { svc, inner } = fixture(zone())
+    await svc.upload(files, [], 1, 2, null, 1, 'combined', { revs: [] })
+    expect(savedAsm(inner).map((a: any) => a.assembly_mark)).toEqual(['A9'])
+    expect(savedParts(inner).map((p: any) => p.part_mark)).toEqual(['p9'])
+    expect(inner.bom_dispatch.update.mock.calls[0][0].data).toMatchObject({ assembly_total: 1, part_total: 1 })
+  })
+
+  it('totals count the copies; copies are not sent to product matching; no NC file is asked for a kept PL part', async () => {
+    const { svc, inner, matching } = fixture(zone())
+    await svc.upload(files, [], 1, 2, null, 1, 'combined', keepAll(['A1', 'A2']))
+    expect(inner.bom_dispatch.update.mock.calls[0][0].data).toMatchObject({ assembly_total: 3, part_total: 4, status: 'complete' })
+    // no NC file is sent at all and the upload still succeeds: copies skip the NC check
+    expect(matching.matchAssemblies.mock.calls[0][1].map((r: any) => r.assembly_mark)).toEqual(['A9'])
+    expect(matching.matchParts.mock.calls[0][1].map((r: any) => r.part_mark)).toEqual(['p9'])
+  })
+
+  it('a link goes to the zone\'s ACTIVE row when the part is not in this version (slot not replaced)', async () => {
+    // A1 uses p1; p1 is not in the upload and is not a removed row either (it sits in the other slot, still ACTIVE)
+    const z = zone()
+    z.parts = [partRow(22, 'p2', ['A1'])]
+    const { svc, inner } = fixture({ ...z, zoneActive: [partRow(77, 'p1', ['A1'], { dispatch_id: 90, slot: 'ACC' })] })
+    await svc.upload(files, [], 1, 2, null, 1, 'combined', keepAll(['A1']))
+    const ins = links(inner)
+    expect(ins.some((l: any) => l.part_id === 77 && l.qty === '2.000')).toBe(true)
+  })
+
+  it('400: keeping a mark that is not a removed row', async () => {
+    const { svc, inner } = fixture(zone())
+    await expect(svc.upload(files, [], 1, 2, null, 1, 'combined', keepAll(['A9']))).rejects.toThrow(new BadRequestException('A9: เก็บไว้ได้เฉพาะ mark ที่ถูกลบออกจาก BOM'))
+    await expect(svc.upload(files, [], 1, 2, null, 1, 'combined', keepAll([], ['p9']))).rejects.toThrow(BadRequestException)
+    expect(inner.bom_dispatch.create).not.toHaveBeenCalled()
+  })
+
+  it('rule 1: a kept assembly using a part whose data changed in this upload → keep_block + 400', async () => {
+    const z = zone()
+    z.parser = parserOf([fileAsm('A9')], [filePart('p9'), filePart('p1', { profile: 'L60x60' })], [['A9', 'p9']])
+    const { svc } = fixture(z)
+    const r = await svc.preview(files, [], 'combined', scope)
+    expect(r.review.rows.find(x => x.mark === 'A1')!.keep_block).toBe('p1')
+    expect(r.review.rows.find(x => x.mark === 'A2')!.keep_block).toBeNull()
+    await expect(svc.upload(files, [], 1, 2, null, 1, 'combined', keepAll(['A1']))).rejects.toThrow(new BadRequestException('A1: เก็บไว้ไม่ได้ — part p1 เปลี่ยน'))
+    await expect(svc.upload(files, [], 1, 2, null, 1, 'combined', keepAll(['A2']))).resolves.toBeDefined()
+  })
+
+  it('rule 1 uses the same rounding as partConflicts: 0.9 vs 0.9004 kg is not a change', async () => {
+    const z = zone()
+    z.parser = parserOf([fileAsm('A9')], [filePart('p9'), filePart('p1', { weight_kg: 0.9004 })], [['A9', 'p9']])
+    const { svc } = fixture(z)
+    const r = await svc.preview(files, [], 'combined', scope)
+    expect(r.review.rows.find(x => x.mark === 'A1')!.keep_block).toBeNull()
+  })
+
+  it('400: kept and renamed in the same save', async () => {
+    const { svc } = fixture(zone())
+    await expect(svc.upload(files, [], 1, 2, null, 1, 'combined', { ...keepAll(['A1']), renames: [{ kind: 'ASSEMBLY', from_mark: 'A1', to_mark: 'A9' }] }))
+      .rejects.toThrow(new BadRequestException('A1: เลือกทั้ง เก็บไว้ และ เปลี่ยน mark ไม่ได้'))
+  })
+
+  it('rule 2: a part the Assembly Part List names but the Part List lacks is a decision row (not auto-kept); the assembly is not seen as changed', async () => {
+    const z = {
+      asm: [asmRow(11, 'A5', [[1, 'p1']])],
+      parts: [partRow(21, 'p1', ['A5'])],
+      parser: parserOf([fileAsm('A5')], [filePart('p9')], [['A5', 'p1']]),
+    }
+    const { svc } = fixture(z)
+    const r = await svc.preview(files, [], 'combined', scope)
+    const p1 = r.review.parts.find(x => x.mark === 'p1')!
+    expect(p1).toMatchObject({ kind: 'removed', still_used: true, apl_used_by: ['A5'], prev_id: 21 })
+    expect(r.unmatchedPartMarks).toEqual([]) // it has previous data, so it is a decision, not a junction mismatch
+    expect(r.review.rows.find(x => x.mark === 'A5')).toBeUndefined() // unchanged → hidden
+  })
+
+  it('rule 2 save: kept → the new A5 links to the kept copy; deleted → link dropped and A5 rev goes up', async () => {
+    const z = () => ({ asm: [asmRow(11, 'A5', [[1, 'p1']])], parts: [partRow(21, 'p1', ['A5'])], parser: parserOf([fileAsm('A5')], [filePart('p9')], [['A5', 'p1']]) })
+    const kept = fixture(z())
+    await kept.svc.upload(files, [], 1, 2, null, 1, 'combined', keepAll([], ['p1']))
+    expect(savedParts(kept.inner).map((p: any) => p.part_mark)).toEqual(['p9', 'p1'])
+    expect(links(kept.inner)).toHaveLength(1)
+    expect(savedAsm(kept.inner)[0]).toMatchObject({ assembly_mark: 'A5', rev: 2 })
+
+    const dropped = fixture(z())
+    await dropped.svc.upload(files, [], 1, 2, null, 1, 'combined', { revs: [] })
+    expect(savedParts(dropped.inner).map((p: any) => p.part_mark)).toEqual(['p9'])
+    expect(links(dropped.inner)).toHaveLength(0)
+    expect(savedAsm(dropped.inner)[0]).toMatchObject({ assembly_mark: 'A5', rev: 3 }) // parts changed (link dropped) → rev + 1
+  })
+
+  it('rule 2 exception: the same part is also used by a kept assembly → auto-kept even without a part keep', async () => {
+    const z = {
+      asm: [asmRow(11, 'A5', [[1, 'p1']]), asmRow(12, 'A1', [[1, 'p1']])],
+      parts: [partRow(21, 'p1', ['A5', 'A1'])],
+      parser: parserOf([fileAsm('A5')], [filePart('p9')], [['A5', 'p1']]),
+    }
+    const { svc, inner } = fixture(z)
+    await svc.upload(files, [], 1, 2, null, 1, 'combined', keepAll(['A1']))
+    expect(savedParts(inner).map((p: any) => p.part_mark)).toEqual(['p9', 'p1'])
+    expect(savedAsm(inner)[0]).toMatchObject({ assembly_mark: 'A5', rev: 2 }) // A5 still linked to p1 → unchanged
+  })
+
+  it('a part with no previous data anywhere stays a junction mismatch', async () => {
+    const z = { asm: [asmRow(11, 'A5', [[1, 'p1']])], parts: [partRow(21, 'p1', ['A5'])], parser: parserOf([fileAsm('A5')], [filePart('p9')], [['A5', 'ghost']]) }
+    const { svc } = fixture(z)
+    const r = await svc.preview(files, [], 'combined', scope)
+    expect(r.unmatchedPartMarks).toEqual(['ghost'])
+  })
+
+  it('rule 3: rows from the pre-shop can be kept on the first Full shop — copied like any other', async () => {
+    const z = {
+      asm: [], parts: [],
+      preAsm: [asmRow(31, 'A1', [[2, 'p1']], { dispatch_id: 95, rev: 0, rev_source: 'NEW' })],
+      preParts: [partRow(41, 'p1', ['A1'], { dispatch_id: 95 })],
+      parser: parserOf([fileAsm('A9')], [filePart('p9')], [['A9', 'p9']]),
+    }
+    const { svc, inner } = fixture(z)
+    const r = await svc.preview(files, [], 'combined', scope)
+    expect(r.review.rows.find(x => x.mark === 'A1')).toMatchObject({ kind: 'removed', prev_id: 31, keep_block: null, prev_rev: null })
+    await svc.upload(files, [], 1, 2, null, 1, 'combined', keepAll(['A1']))
+    expect(savedAsm(inner).map((a: any) => a.assembly_mark)).toEqual(['A9', 'A1'])
+    expect(savedParts(inner).map((p: any) => p.part_mark)).toEqual(['p9', 'p1'])
+    expect(links(inner)).toHaveLength(2)
+  })
+
+  it('kept rows feed paint / progress carry-forward through assemblyIdByMark and their source version', async () => {
+    const { svc, prisma } = fixture(zone())
+    const progress = jest.spyOn(svc as any, 'carryForwardProgress').mockResolvedValue(undefined)
+    const paint = jest.spyOn(svc as any, 'carryForwardPaintConfig').mockResolvedValue(undefined)
+    await svc.upload(files, [], 1, 2, null, 1, 'combined', keepAll(['A1']))
+    for (const spy of [progress, paint]) {
+      const [, , , , map, from] = spy.mock.calls[0] as any[]
+      expect([...map.keys()]).toEqual(['A9', 'A1'])
+      expect(from).toEqual([100])
+    }
+    expect(prisma).toBeDefined()
+  })
+
+  // Kept part total qty follows the new version (Tao 2026-12-10, option a): bom_part.qty = Σ assembly qty × link qty (per set)
+  describe('kept part qty', () => {
+    const qtyOf = async (inner: any, mark: string) => {
+      const rows = (await Promise.all(inner.bom_part.createManyAndReturn.mock.results.map((r: any) => r.value))).flat()
+      const id = rows.find((r: any) => r.part_mark === mark)?.id
+      const call = inner.bom_part.update.mock.calls.find((c: any) => c[0].where.id === id)
+      return call ? call[0].data.qty : undefined
+    }
+    const withQty = (mark: string, qty: number) => ({ ...fileAsm(mark), qty })
+
+    it('DF1-like: the assembly qty drops 2 → 1, a part it uses and the Part List lacks (kept) halves 4 → 2', async () => {
+      const z = { asm: [asmRow(11, 'A5', [[2, 'p1']], { qty: '2.000' })], parts: [partRow(21, 'p1', ['A5'], { qty: '4.000' })], parser: parserOf([withQty('A5', 1)], [filePart('p9')], [['A5', 'p1', 2]]) }
+      const { svc, inner } = fixture(z)
+      await svc.upload(files, [], 1, 2, null, 1, 'combined', keepAll([], ['p1']))
+      expect(await qtyOf(inner, 'p1')).toBe(2)
+    })
+
+    it('data unchanged → the recomputed qty equals the old one', async () => {
+      // A1 (qty 18) × 2 per set = 36 for p1; × 1 = 18 for p2
+      const z = zone()
+      z.parts = [partRow(21, 'p1', ['A1'], { qty: '36.000' }), partRow(22, 'p2', ['A1'], { qty: '18.000' }), partRow(23, 'p3', ['A2'])]
+      const { svc, inner } = fixture(z)
+      await svc.upload(files, [], 1, 2, null, 1, 'combined', keepAll(['A1']))
+      expect(await qtyOf(inner, 'p1')).toBe(36)
+      expect(await qtyOf(inner, 'p2')).toBe(18)
+    })
+
+    it('shared part: ACTIVE assemblies of the other slot linking it count too', async () => {
+      const z = { ...zone(), extraLinks: [{ part_id: 21, qty: '1.000', assembly: { qty: '5.000' } }] }
+      z.parts = [partRow(21, 'p1', ['A1']), partRow(22, 'p2', ['A1']), partRow(23, 'p3', ['A2'])]
+      const { svc, inner } = fixture(z)
+      await svc.upload(files, [], 1, 2, null, 1, 'combined', keepAll(['A1']))
+      expect(await qtyOf(inner, 'p1')).toBe(41) // 18 × 2 + 5 × 1
+    })
+
+    it('parts of this upload\'s Part List are never recomputed', async () => {
+      const { svc, inner } = fixture(zone())
+      await svc.upload(files, [], 1, 2, null, 1, 'combined', keepAll(['A1']))
+      expect(await qtyOf(inner, 'p9')).toBeUndefined()
+      expect(savedParts(inner).find((p: any) => p.part_mark === 'p9').qty).toBe(4) // as the Part List / NC gave it
+    })
+
+    it('a kept part nothing links to any more keeps its old qty (team call L3)', async () => {
+      const { svc, inner } = fixture(zone())
+      await svc.upload(files, [], 1, 2, null, 1, 'combined', keepAll([], ['p3']))
+      expect(savedParts(inner).find((p: any) => p.part_mark === 'p3')).toMatchObject({ qty: '4.000' })
+      expect(await qtyOf(inner, 'p3')).toBeUndefined()
+    })
+  })
+  // ── Manual parts (2026-12-10, features/bom-manual-parts-plan) ──
+  describe('manual parts', () => {
+    const asmP = [fileAsm('A9')]
+    const withGap = (apl: [string, string, number?][] = [['A9', 'p9'], ['A9', 'p10', 2]]) => fixture({ ...zone(), parser: parserOf(asmP, [filePart('p9')], apl) })
+    const row = (o: object = {}) => ({ part_mark: 'p10', profile: 'L50x50', weight_kg: 1.5, qty: 36, length_mm: 300, ...o })
+    const errOf = async (p: Promise<unknown>) => { try { await p } catch (e: any) { return e.getResponse() } return null }
+
+    it('preview: a part the Part List lacks is unmatched, with a prefill (qty = assembly qty × per-assembly qty)', async () => {
+      const { svc } = withGap()
+      const r = await svc.preview(files, [], 'combined', scope)
+      expect(r.unmatchedPartMarks).toEqual(['p10'])
+      expect(r.manual_prefill).toMatchObject([{ part_mark: 'p10', qty: 36, used_by: ['A9 ×2'], nc_file: null, slot: null }])
+    })
+
+    it('save: unmatched parts → 400 APL_UNMATCHED, nothing written (no transaction, no storage)', async () => {
+      const { svc, prisma } = withGap()
+      const body = await errOf(svc.upload(files, [], 1, 2, null, 1, 'combined', { revs: [] }))
+      expect(body).toMatchObject({ code: 'APL_UNMATCHED', unmatched_assemblies: [], unmatched_parts: ['p10'] })
+      expect(prisma.$transaction).not.toHaveBeenCalled()
+    })
+
+    it('an assembly the Assembly List lacks is still refused when manual rows are sent', async () => {
+      const { svc, prisma } = withGap([['A9', 'p9'], ['Z1', 'p10']])
+      const body = await errOf(svc.upload(files, [], 1, 2, null, 1, 'combined', { revs: [], manual: [row()] }))
+      expect(body).toMatchObject({ code: 'APL_UNMATCHED', unmatched_assemblies: ['Z1'] })
+      expect(prisma.$transaction).not.toHaveBeenCalled()
+      const pv = await svc.preview(files, [], 'combined', scope, [row()])
+      expect(pv.unmatchedAssemblyMarks).toEqual(['Z1'])
+    })
+
+    it('manual rows close the gap: saved like Part List rows (links, qty, manual_entry with changes vs the server prefill, nc_missing for a plate)', async () => {
+      const { svc, inner } = withGap()
+      const pv = await svc.preview(files, [], 'combined', scope, [row()])
+      expect(pv.unmatchedPartMarks).toEqual([])
+      await svc.upload(files, [], 1, 2, null, 1, 'combined', { revs: [], userName: 'tao', manual: [row({ profile: 'PL10x100' })] })
+      const p10 = savedParts(inner).find((p: any) => p.part_mark === 'p10')
+      expect(p10).toMatchObject({ profile: 'PL10x100', qty: 36, length_mm: 300, weight_kg: 1.5 })
+      expect(p10.attributes.nc_missing).toBe(true)
+      expect(p10.attributes.manual_entry).toMatchObject({ by: { id: 1, name: 'tao' } })
+      expect(p10.attributes.manual_entry.changes).toEqual([
+        { field: 'profile', old: null, new: 'PL10x100' }, { field: 'length_mm', old: null, new: 300 }, { field: 'weight_kg', old: null, new: 1.5 },
+      ])
+      expect(typeof p10.attributes.manual_entry.at).toBe('string')
+      expect(links(inner)).toHaveLength(2) // A9→p9 and A9→p10
+    })
+
+    it('an NC file of a manual mark counts as matching: no NC_NO_PART, NC qty wins, not nc_missing', async () => {
+      const { svc, inner } = withGap()
+      const pv = await svc.preview(files, [makeNcInput('p10', 5)], 'combined', scope)
+      expect(pv.manual_prefill[0]).toMatchObject({ part_mark: 'p10', nc_file: 'p10.nc1', qty: 5 }) // first look: the NC is not an error yet
+      await svc.upload(files, [makeNcInput('p10', 5)], 1, 2, null, 1, 'combined', { revs: [], manual: [row({ profile: 'PL10x100', length_mm: undefined })] })
+      const p10 = savedParts(inner).find((p: any) => p.part_mark === 'p10')
+      expect(p10.qty).toBe(5)
+      expect(p10.attributes.nc_missing).toBeUndefined()
+      expect(p10.attributes.manual_entry).toBeDefined()
+    })
+
+    it('an NC file for a mark in no list at all is still NC_NO_PART', async () => {
+      const { svc } = withGap()
+      expect(await errOf(svc.upload(files, [makeNcInput('p77')], 1, 2, null, 1, 'combined', { revs: [], manual: [row()] }))).toMatchObject({ code: 'NC_NO_PART' })
+    })
+
+    it('a manual row for a mark nothing needs, or sent twice → 400 MANUAL_PARTS_INVALID (preview too)', async () => {
+      const { svc, prisma } = withGap()
+      expect(await errOf(svc.upload(files, [], 1, 2, null, 1, 'combined', { revs: [], manual: [row(), row({ part_mark: 'p9' })] }))).toMatchObject({ code: 'MANUAL_PARTS_INVALID', not_needed: ['p9'] })
+      expect(await errOf(svc.preview(files, [], 'combined', scope, [row(), row()]))).toMatchObject({ code: 'MANUAL_PARTS_INVALID', duplicates: ['p10'] })
+      expect(prisma.$transaction).not.toHaveBeenCalled()
+    })
+
+    it('BDT-D-08: Length is required on a manual part without an NC file (MANUAL_LENGTH_REQUIRED)', async () => {
+      const { svc } = withGap()
+      expect(await errOf(svc.preview(files, [], 'combined', scope, [row({ length_mm: undefined })]))).toMatchObject({ code: 'MANUAL_PARTS_INVALID', missing_length: ['p10'] })
+    })
+
+    it('the stored manual part is not unmatched next time when the Part List has it; a kept one stays Manual (rule 2 copies attributes)', async () => {
+      const kept = partRow(31, 'p10', ['A9'], { attributes: { manual_entry: { by: { id: 1, name: 'tao' }, at: 't', changes: [] } } })
+      const { svc, inner } = fixture({ ...zone(), parts: [...zone().parts, kept], parser: parserOf(asmP, [filePart('p9')], [['A9', 'p9'], ['A9', 'p10']]), zoneActive: [kept] })
+      const pv = await svc.preview(files, [], 'combined', scope)
+      expect(pv.unmatchedPartMarks).toEqual([]) // rule 2: the zone still holds it
+      await svc.upload(files, [], 1, 2, null, 1, 'combined', keepAll([], ['p10']))
+      expect(savedParts(inner).find((p: any) => p.part_mark === 'p10').attributes.manual_entry).toBeDefined()
     })
   })
 })

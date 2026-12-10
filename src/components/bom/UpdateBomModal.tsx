@@ -2,10 +2,13 @@ import { useState } from 'react'
 import { Upload, Loader2, X } from 'lucide-react'
 import { toast } from 'sonner'
 import { useQueryClient } from '@tanstack/react-query'
-import { useUploadBomWithPreview } from '../../hooks/useBomDispatches'
+import { useDispatchDetail, useUploadBomWithPreview } from '../../hooks/useBomDispatches'
 import { useRenameStep } from '../../hooks/useRenameStep'
-import type { DispatchDetailDto, RevEdit } from '../../api/dispatches'
+import type { DispatchDetailDto, KeepChoice, ManualPartInput, RevEdit } from '../../api/dispatches'
+import { addNcFiles, ncNoPartOf } from '../../lib/bom/ncFiles'
 import { JunctionMismatchModal } from './JunctionMismatchModal'
+import { ManualPartsDialog } from './ManualPartsDialog'
+import { UploadNcDialog } from './UploadNcDialog'
 import { RenamePairDialog } from './RenamePairDialog'
 import { RevReviewDialog, type RenameChoice } from './RevReviewDialog'
 import { usePermission } from '../../hooks/usePermission'
@@ -122,7 +125,15 @@ export function UpdateBomModal({ dispatchId, projectId, zoneId, subZoneId, uploa
   const [mainFiles, setMainFiles] = useState<FileEntry[]>([])
   const [accFiles, setAccFiles] = useState<FileEntry[]>([])
   const [ncFiles, setNcFiles] = useState<File[]>([])
+  // BDT-D-03: NC files the server found no part for (NC_NO_PART) — listed until removed
+  const [ncBlock, setNcBlock] = useState<{ message: string; files: string[] } | null>(null)
   const [progress, setProgress] = useState<number | null>(null)
+  const [manualOpen, setManualOpen] = useState(false)
+  // BDT-D-09 (Tao 2026-12-10): no new revision while the current BOM has parts without NC — from nc_status, or from a 409 NC_INCOMPLETE if the page was stale
+  const detail = useDispatchDetail(dispatchId, { skipGlobalErrorToast: true })
+  const [staleMissing, setStaleMissing] = useState<string[] | null>(null)
+  const [ncDialogOpen, setNcDialogOpen] = useState(false)
+  const ncIncomplete = staleMissing ?? detail.data?.nc_status?.missing ?? []
 
   const combined = makeFileHandlers(files, setFiles)
   const main = makeFileHandlers(mainFiles, setMainFiles, MAIN_TYPE_MAP, 'MAIN')
@@ -146,7 +157,7 @@ export function UpdateBomModal({ dispatchId, projectId, zoneId, subZoneId, uploa
     && !REQUIRED_ACC_TYPES.some(t => validAcc.map(e => e.detectedType).includes(t))
 
   const bomReady = uploadMode === 'combined' ? hasAllCombined : separate.ready
-  const canSubmit = bomReady && ncFiles.length >= 1 && !mainDnOrphan && !accDnOrphan
+  const canSubmit = bomReady && ncIncomplete.length === 0 && !mainDnOrphan && !accDnOrphan
     && !uploadFlow.uploadMutation.isPending && !uploadFlow.isPreviewing
 
   const handleUploadSuccess = async (res: DispatchDetailDto & { renamesSaved?: boolean }) => {
@@ -164,6 +175,13 @@ export function UpdateBomModal({ dispatchId, projectId, zoneId, subZoneId, uploa
   }
 
   const handleUploadError = (err: unknown) => {
+    const noPart = ncNoPartOf(err)
+    if (noPart) setNcBlock(noPart)
+    const incomplete = (err as { response?: { data?: { code?: string; parts?: unknown } } })?.response?.data
+    if (incomplete?.code === 'NC_INCOMPLETE' && Array.isArray(incomplete.parts)) {
+      setStaleMissing(incomplete.parts.map(String))
+      qc.invalidateQueries({ queryKey: ['dispatch', dispatchId] })
+    }
     const msg = (err as { response?: { data?: { message?: string } } })?.response?.data?.message
     toast.error(Array.isArray(msg) ? msg.join(', ') : (msg ?? 'BOM upload failed — please try again'))
     setProgress(null)
@@ -193,9 +211,11 @@ export function UpdateBomModal({ dispatchId, projectId, zoneId, subZoneId, uploa
     }
   }
 
-  const handleConfirmUpload = async () => {
+  // Enter parts manually (2026-12-10): a 400 keeps the dialog open with its edits; blocked again → the modal is back
+  const handleSubmitManual = async (rows: ManualPartInput[]) => {
     try {
-      const res = await uploadFlow.confirm()
+      const res = await uploadFlow.submitManual(rows)
+      setManualOpen(false)
       if (res == null) return
       await handleUploadSuccess(res)
     } catch (err: unknown) {
@@ -203,9 +223,9 @@ export function UpdateBomModal({ dispatchId, projectId, zoneId, subZoneId, uploa
     }
   }
 
-  const handleConfirmReview = async (revs: RevEdit[], renames: RenameChoice[]) => {
+  const handleConfirmReview = async (revs: RevEdit[], renames: RenameChoice[], keep: KeepChoice) => {
     try {
-      const res = await uploadFlow.confirmReview(revs, renames)
+      const res = await uploadFlow.confirmReview(revs, renames, keep)
       if (res == null) return
       await handleUploadSuccess(res)
     } catch (err: unknown) {
@@ -220,7 +240,7 @@ export function UpdateBomModal({ dispatchId, projectId, zoneId, subZoneId, uploa
     <div style={{ display: 'flex', flexDirection: 'column', gap: 8, minWidth: 0 }}>
       <div>
         <label style={{ fontSize: 12, fontWeight: 600, color: '#555', display: 'block', marginBottom: 6 }}>
-          NC Files <span style={{ color: '#C8202A' }}>*</span>
+          NC Files
           <span style={{ fontSize: 11, fontWeight: 400, color: '#8E8E8E', marginLeft: 6 }}>.nc1 files from Tekla</span>
         </label>
         <FileDropzone
@@ -228,17 +248,25 @@ export function UpdateBomModal({ dispatchId, projectId, zoneId, subZoneId, uploa
           currentCount={ncFiles.length}
           acceptedFormats={NC_FORMATS}
           hint=".nc1 · max 20 MB / file · up to 1500 files"
-          onFilesAdded={(accepted) => setNcFiles(prev => [...prev, ...accepted])}
+          onFilesAdded={(accepted) => { setNcBlock(null); setNcFiles(prev => addNcFiles(prev, accepted)) }}
           disabled={false}
         />
       </div>
+
+      {ncBlock && (
+        <div role="alert" style={{ padding: '8px 12px', background: 'var(--color-ssi-50)', color: 'var(--color-ssi-800)', borderRadius: 6, fontSize: 12 }}>
+          <div>{ncBlock.message}</div>
+          <button type="button" onClick={() => { setNcFiles(prev => prev.filter(f => !ncBlock.files.includes(f.name))); setNcBlock(null) }}
+            style={{ marginTop: 6, fontSize: 12, fontWeight: 600, color: 'var(--color-ssi-800)', background: 'white', border: '1px solid var(--color-ssi-800)', borderRadius: 4, padding: '3px 10px', cursor: 'pointer' }}>Remove these files</button>
+        </div>
+      )}
 
       {ncFiles.length > 0 && (
         <div>
           <div className="flex items-center justify-between" style={{ marginBottom: 6 }}>
             <span style={{ fontSize: 11, fontWeight: 600, color: '#8E8E8E' }}>NC FILES ({ncFiles.length})</span>
             {/* remove every NC file at once (Tao 2026-11-23) */}
-            <button type="button" onClick={() => setNcFiles([])} style={{ fontSize: 11.5, color: '#C8202A', background: 'none', border: 'none', cursor: 'pointer', padding: 0 }}>Clear all</button>
+            <button type="button" onClick={() => { setNcBlock(null); setNcFiles([]) }} style={{ fontSize: 11.5, color: 'var(--color-ssi-600)', background: 'none', border: 'none', cursor: 'pointer', padding: 0 }}>Clear all</button>
           </div>
           <div style={{ maxHeight: 160, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 4, border: '1px solid #E0E0E0', borderRadius: 6, padding: '6px', background: '#FAFAFA' }}>
             {ncFiles.map((f, i) => (
@@ -265,6 +293,15 @@ export function UpdateBomModal({ dispatchId, projectId, zoneId, subZoneId, uploa
             <X size={14} />
           </button>
         </div>
+
+        {ncIncomplete.length > 0 && (
+          <div role="alert" data-testid="nc-incomplete" className="rounded-md bg-ssi-50 px-3 py-2 text-ssi-800" style={{ fontSize: 12 }}>
+            <div style={{ fontWeight: 600 }}>{`Upload NC for ${ncIncomplete.length} ${ncIncomplete.length === 1 ? 'part' : 'parts'} before uploading a new revision`}</div>
+            <div style={{ marginTop: 4, fontFamily: 'monospace', maxHeight: 80, overflowY: 'auto', wordBreak: 'break-word' }}>{ncIncomplete.join(', ')}</div>
+            <button type="button" onClick={() => setNcDialogOpen(true)}
+              className="mt-1.5 rounded-md border border-ssi-800 bg-white px-2.5 py-1 text-[12px] font-semibold text-ssi-800">Upload NC</button>
+          </div>
+        )}
 
         {/* Mode badge */}
         <div style={{ fontSize: 12, color: '#555', display: 'flex', alignItems: 'center', gap: 6 }}>
@@ -349,12 +386,20 @@ export function UpdateBomModal({ dispatchId, projectId, zoneId, subZoneId, uploa
         </div>
       </div>
 
-      {uploadFlow.pendingMismatch && (
+      {uploadFlow.pendingMismatch && !manualOpen && (
         <JunctionMismatchModal
           mismatch={uploadFlow.pendingMismatch}
-          onCancel={uploadFlow.cancel}
-          onConfirm={handleConfirmUpload}
-          isUploading={uploadFlow.uploadMutation.isPending}
+          onCancel={() => { uploadFlow.cancel(); setProgress(null) }}
+          onEnterManually={() => setManualOpen(true)}
+        />
+      )}
+
+      {uploadFlow.pendingMismatch && manualOpen && (
+        <ManualPartsDialog
+          rows={uploadFlow.pendingMismatch.manual_prefill}
+          isBusy={uploadFlow.isPreviewing || uploadFlow.uploadMutation.isPending}
+          onCancel={() => { setManualOpen(false); uploadFlow.cancel(); setProgress(null) }}
+          onContinue={handleSubmitManual}
         />
       )}
 
@@ -366,6 +411,11 @@ export function UpdateBomModal({ dispatchId, projectId, zoneId, subZoneId, uploa
           onConfirm={handleConfirmReview}
           allowRename={canPair}
         />
+      )}
+
+      {ncDialogOpen && (
+        <UploadNcDialog dispatchId={dispatchId} onClose={() => setNcDialogOpen(false)}
+          onDone={() => { setStaleMissing(null); qc.invalidateQueries({ queryKey: ['dispatch', dispatchId] }); qc.invalidateQueries({ queryKey: ['dispatches'] }) }} />
       )}
 
       {renameStep.dispatchId != null && (
