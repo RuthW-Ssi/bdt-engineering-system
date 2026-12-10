@@ -129,6 +129,26 @@ describe('MoBomSyncService.syncZone', () => {
     expect(res).toEqual({ moId: 7, changed: true })
   })
 
+  // Keep (2026-12-10, rule 3): a pre-shop row kept on the first Full shop is copied into the Full shop version unchanged
+  it('a kept pre-shop row copied into the Full shop version is an identical row: moves silently, no mark item in History, only the type flip', async () => {
+    const full: CurrentRow = row(31, 'RF1', 30, 2, 'BOM_UPLOAD')
+    const { svc, moService, tx, reasons } = setup({
+      lines: [{ id: 1, bom_assembly_id: 10, qty: 2, line_seq: 0, removed_at: null, mark: 'RF1', rowQty: 2 }],
+      current: [full],
+      allFullShop: true,
+      dispatches: [{ id: 20, source: 'PRE_SHOP', revision: 2 }, { id: 30, source: 'BOM_UPLOAD', revision: 3 }],
+      successors: { 10: { kind: 'replaced', row: full, renameIds: [] } },
+    })
+    await svc.syncZone(SCOPE, 'eng1')
+    expect(moService.switchToBomVersion).toHaveBeenCalledTimes(1) // line + WO marks follow the copy
+    expect(moService.switchToBomVersion.mock.calls[0][5]).toBe(2)
+    expect(reasons()).toHaveLength(1) // only the type flip is written; RF1 is not mentioned
+    expect(reasons()[0]).not.toContain('RF1')
+    expect(tx.mo_assembly_line.create).not.toHaveBeenCalled() // nothing added, nothing removed
+    expect(moService.bumpRevision.mock.calls[0][2][0]).toBe('ประเภท MO: Full shop (เดิม Pre-shop)') // no line text for RF1
+    expect(moService.syncWos).not.toHaveBeenCalled() // no WO decision
+  })
+
   it('changed mark → line repointed, qty = new qty, WO mark untouched, history has "L 6000 → 6100"', async () => {
     const { svc, tx, moService, reasons } = setup({
       lines: [{ id: 1, bom_assembly_id: 10, qty: 2, line_seq: 0, removed_at: null, mark: 'RF10', rowQty: 2 }],

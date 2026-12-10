@@ -92,6 +92,18 @@ function blockRows(lines: string[], name: string): string[][][] {
 // STARTS there an arc of radius |r| — positive bulges outward (adds area),
 // negative cuts inward (notch, removes area). Convention checked against
 // Tekla Part List weights on 671 real plates (median error 0.09%).
+//
+// Coordinates and r are written with 2 decimals, so on an exact half circle
+// half the chord can come out longer than |r|. Worst case: each end point is
+// off by up to ±0.005 mm in x and y (half chord off by up to √2 x 0.005 ≈
+// 0.0071 mm) and r is off by up to ±0.005 mm, so up to ~0.012 mm in all. A
+// segment whose half chord is longer than |r| by no more than ARC_TOL_MM is
+// still that arc, read as an exact half circle (the asin argument is clamped
+// to 1, so θ = π); a gap of 0.05 mm or more stays a straight line. Before
+// 2026-12-01 the tolerance was 1e-6 and such half circles were read as
+// straight lines (a real PL10 plate: 7.87 kg vs Tekla 6.44 kg).
+export const ARC_TOL_MM = 0.015
+
 function polygon(rows: string[][]): { area: number; perimeter: number } | null {
   const pts = rows
     .map(r => [ncNum(r[0]), ncNum(r[1]), ncNum(r[2]) ?? 0])
@@ -105,7 +117,7 @@ function polygon(rows: string[][]): { area: number; perimeter: number } | null {
     const [x2, y2] = pts[(i + 1) % pts.length]
     a += x1 * y2 - x2 * y1
     const chord = Math.hypot(x2 - x1, y2 - y1) // 0 for the closing segment when the file repeats the first point
-    if (r !== 0 && chord > 0 && Math.abs(r) >= chord / 2 - 1e-6) {
+    if (r !== 0 && chord > 0 && Math.abs(r) >= chord / 2 - ARC_TOL_MM) {
       const theta = 2 * Math.asin(Math.min(1, chord / (2 * Math.abs(r))))
       bulge += Math.sign(r) * (r * r / 2) * (theta - Math.sin(theta))
       per += Math.abs(r) * theta

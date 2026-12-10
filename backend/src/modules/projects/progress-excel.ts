@@ -11,6 +11,8 @@
 // columns (row progress %, zone-weighted contribution %) that exist in their
 // sheet purely for at-a-glance reading — never stored, never re-imported.
 import type { AuditableField } from './progress-change-log.service'
+import { STAGE_WEIGHTS, effectiveQty, type FabStage } from './progress-shared'
+import { computeFabPct, stageKey, type StageDef } from './progress-store'
 
 export const META_SHEET_NAME = '_meta'
 
@@ -44,14 +46,12 @@ export const GROUP_RESPONSIBLE_LABELS: Record<ProgressColumnGroup, string> = {
   erection: 'ผู้รับผิดชอบ : Witthaya BTC',
 }
 
-// Verified against the legacy file's actual cell fills (not guessed) — a
-// light green consistently marks "the site team hand-tracks this" columns.
-// Everything else (readonly BOM reference columns, computed/formula
-// columns) is left unfilled there too. Payment status gets no static fill
-// of its own — the legacy sheet colors it via real Excel conditional
-// formatting (green/yellow/red by value), not a flat fill; see
-// PAYMENT_STATUS_CF_STYLES in progress-export.service.ts.
-export const FAB_TRACKED_FILL = 'FFF4FCA6'
+// Light yellow on every cell the user may edit; every other cell is locked
+// (sheet protection, no password). Payment status keeps its conditional
+// formatting on top — see PAYMENT_STATUS_CF_STYLES in progress-export.service.ts.
+export const EDITABLE_FILL = 'FFFFF2CC'
+const EDITABLE_KINDS: readonly ProgressColumnKind[] = ['fab_stage', 'date', 'pcs', 'status']
+export const isEditableColumn = (col: ProgressColumnSpec): boolean => EDITABLE_KINDS.includes(col.kind)
 
 // Which formula progress-export.service.ts uses to fill a 'computed' column.
 export type ProgressComputedKind =
@@ -74,10 +74,6 @@ export interface ProgressColumnSpec {
   group?: ProgressColumnGroup
   // computed only — which formula fills this column.
   computed?: ProgressComputedKind
-  // ARGB fill applied to this column's DATA cells (not header) — verified
-  // against the legacy sheet, present only on the columns it actually
-  // colors. Undefined means no fill, matching every other column there.
-  dataFillArgb?: string
 }
 
 // Column order IS the contract — import validates both header text AND
@@ -94,25 +90,28 @@ export const PROGRESS_EXPORT_COLUMNS: readonly ProgressColumnSpec[] = [
   { header: 'LENGTH (mm)', kind: 'readonly', field: 'length_mm' },
   { header: 'WIDTH (mm)', kind: 'readonly', field: 'width_mm' },
   { header: 'HEIGHT (mm)', kind: 'readonly', field: 'height_mm' },
-  { header: 'Cut', kind: 'fab_stage', field: 'cut', group: 'fabrication', dataFillArgb: FAB_TRACKED_FILL },
-  { header: 'Build-Up', kind: 'fab_stage', field: 'buildup', group: 'fabrication', dataFillArgb: FAB_TRACKED_FILL },
-  { header: 'Weld', kind: 'fab_stage', field: 'weld1', group: 'fabrication', dataFillArgb: FAB_TRACKED_FILL },
-  { header: 'Fitup/Drill', kind: 'fab_stage', field: 'fitup_drill', group: 'fabrication', dataFillArgb: FAB_TRACKED_FILL },
-  { header: 'Weld (2)', kind: 'fab_stage', field: 'weld2', group: 'fabrication', dataFillArgb: FAB_TRACKED_FILL },
-  { header: 'QC Inspection', kind: 'fab_stage', field: 'qc_inspection', group: 'fabrication', dataFillArgb: FAB_TRACKED_FILL },
-  { header: 'Primer', kind: 'fab_stage', field: 'primer', group: 'fabrication', dataFillArgb: FAB_TRACKED_FILL },
-  { header: 'Fireproof', kind: 'fab_stage', field: 'fireproof', group: 'fabrication', dataFillArgb: FAB_TRACKED_FILL },
-  { header: 'TOP', kind: 'fab_stage', field: 'top_coat', group: 'fabrication', dataFillArgb: FAB_TRACKED_FILL },
-  { header: 'QC Final Inspection', kind: 'fab_stage', field: 'qc_final', group: 'fabrication', dataFillArgb: FAB_TRACKED_FILL },
+  { header: 'Cut', kind: 'fab_stage', field: 'cut', group: 'fabrication' },
+  { header: 'Build-Up', kind: 'fab_stage', field: 'buildup', group: 'fabrication' },
+  { header: 'Weld', kind: 'fab_stage', field: 'weld1', group: 'fabrication' },
+  { header: 'Fitup/Drill', kind: 'fab_stage', field: 'fitup_drill', group: 'fabrication' },
+  { header: 'Weld (2)', kind: 'fab_stage', field: 'weld2', group: 'fabrication' },
+  { header: 'QC Inspection', kind: 'fab_stage', field: 'qc_inspection', group: 'fabrication' },
+  { header: 'Primer', kind: 'fab_stage', field: 'primer', group: 'fabrication' },
+  { header: 'Fireproof', kind: 'fab_stage', field: 'fireproof', group: 'fabrication' },
+  { header: 'TOP', kind: 'fab_stage', field: 'top_coat', group: 'fabrication' },
+  { header: 'QC Final Inspection', kind: 'fab_stage', field: 'qc_final', group: 'fabrication' },
+  { header: 'Plan Finish', kind: 'date', field: 'fab_plan_finish_date', group: 'fabrication' },
+  { header: 'Actual Finish', kind: 'date', field: 'fab_actual_finish_date', group: 'fabrication' },
   { header: 'SUM Progress By PCS.', kind: 'computed', computed: 'fab_overall_pct' },
   { header: 'Progress Overall (%)', kind: 'computed', computed: 'zone_fab_contribution_pct' },
   { header: 'PlanLoad', kind: 'date', field: 'plan_load_date', group: 'transport' },
-  { header: 'Actual Load', kind: 'date', field: 'actual_load_date', group: 'transport', dataFillArgb: FAB_TRACKED_FILL },
-  { header: 'จำนวนที่โหลด (Pcs.)', kind: 'pcs', field: 'loaded_pcs', group: 'transport', dataFillArgb: FAB_TRACKED_FILL },
+  { header: 'Actual Load', kind: 'date', field: 'actual_load_date', group: 'transport' },
+  { header: 'จำนวนที่โหลด (Pcs.)', kind: 'pcs', field: 'loaded_pcs', group: 'transport' },
   { header: 'Progress %', kind: 'computed', computed: 'load_pct', group: 'transport' },
   { header: 'สถานะการเบิกเงิน', kind: 'status', field: 'payment_status', group: 'payment' },
-  { header: 'Erection by Pcs.', kind: 'pcs', field: 'erected_pcs', group: 'erection', dataFillArgb: FAB_TRACKED_FILL },
-  { header: 'Actual Erection', kind: 'date', field: 'erection_actual_finish_date', group: 'erection', dataFillArgb: FAB_TRACKED_FILL },
+  { header: 'Erection by Pcs.', kind: 'pcs', field: 'erected_pcs', group: 'erection' },
+  { header: 'Plan Erection', kind: 'date', field: 'erection_plan_finish_date', group: 'erection' },
+  { header: 'Actual Erection', kind: 'date', field: 'erection_actual_finish_date', group: 'erection' },
   { header: 'Erection by Weight (kg.)', kind: 'computed', computed: 'erection_weight_kg', group: 'erection' },
   { header: 'Progress % by Pcs', kind: 'computed', computed: 'erection_pcs_pct', group: 'erection' },
   { header: 'Progress % by Zone', kind: 'computed', computed: 'zone_erection_contribution_pct', group: 'erection' },
@@ -136,9 +135,30 @@ export interface ColumnGroupRange {
 // list once to find each block's 1-indexed column span, so export (merged
 // header cells) and import (structural validation) derive the same ranges
 // from the same source instead of hardcoding column numbers twice.
-export function computeColumnGroups(): ColumnGroupRange[] {
+// The file's columns for a project (2026-12-08): the fixed layout with the
+// ten old fab columns replaced by the project's ACTIVE stages, in order —
+// header = stage name, field = `stage:<id>`.
+export function buildProgressColumns(stages: StageDef[]): ProgressColumnSpec[] {
+  const active = stages.filter(s => s.active).sort((a, b) => a.seq - b.seq || a.id - b.id)
+  const fab: ProgressColumnSpec[] = active.map(s => ({ header: s.name, kind: 'fab_stage', field: stageKey(s.id), group: 'fabrication' }))
+  const first = PROGRESS_EXPORT_COLUMNS.findIndex(c => c.kind === 'fab_stage')
+  const rest = PROGRESS_EXPORT_COLUMNS.filter(c => c.kind !== 'fab_stage')
+  return [...rest.slice(0, first), ...fab, ...rest.slice(first)]
+}
+
+// A file exported before per-project stages (no stage ids in _meta): the old
+// fixed layout, its fab columns read as the migrated stages (legacy_key).
+export function legacyProgressColumns(stages: StageDef[]): ProgressColumnSpec[] {
+  return PROGRESS_EXPORT_COLUMNS.map(c => {
+    if (c.kind !== 'fab_stage') return c
+    const s = stages.find(st => st.legacy_key === c.field)
+    return { ...c, field: s ? stageKey(s.id) : c.field }
+  })
+}
+
+export function computeColumnGroups(columns: readonly ProgressColumnSpec[] = PROGRESS_EXPORT_COLUMNS): ColumnGroupRange[] {
   const ranges: ColumnGroupRange[] = []
-  PROGRESS_EXPORT_COLUMNS.forEach((col, i) => {
+  columns.forEach((col, i) => {
     const colNum = i + 1
     if (!col.group) return
     const last = ranges[ranges.length - 1]
@@ -169,4 +189,47 @@ export function sanitizeSheetNames(names: string[]): string[] {
     const suffix = `~${n}`
     return base.slice(0, 31 - suffix.length) + suffix
   })
+}
+
+export type ProgressMetrics = Record<ProgressComputedKind, number | null>
+
+// The computed columns' formulas — export writes them, import re-derives them
+// to spot a computed cell the user typed over (it is never imported).
+// `stages` given: `p` carries `stage:<id>` keys and fab % uses the project's
+// weights; without it, the old ten columns and STAGE_WEIGHTS (old files).
+export function computeProgressMetrics(
+  a: { weight_kg: unknown; qty: unknown },
+  p: Record<string, unknown> | null | undefined,
+  totalWeightKg: number,
+  stages?: StageDef[],
+): ProgressMetrics {
+  if (!p) {
+    // no progress row yet — blank, not zero, matches the sheet's own convention
+    return {
+      fab_overall_pct: null, zone_fab_contribution_pct: null, load_pct: null,
+      erection_weight_kg: null, erection_pcs_pct: null, zone_erection_contribution_pct: null,
+    }
+  }
+  const qty = effectiveQty(a.qty)
+  const weightKg = a.weight_kg != null ? Number(a.weight_kg) : 0
+  const rowWeightShare = totalWeightKg > 0 ? (weightKg * qty) / totalWeightKg : 0
+  const fabOverallPct = stages
+    ? Math.round(computeFabPct(p, stages))
+    : Math.round((Object.keys(STAGE_WEIGHTS) as FabStage[]).reduce((sum, stage) => sum + Number(p[stage] ?? 0) * STAGE_WEIGHTS[stage], 0) / 100)
+  const loadedPcs = Number(p.loaded_pcs ?? 0)
+  const erectedPcs = Number(p.erected_pcs ?? 0)
+  const erectionPcsPct = Math.round((erectedPcs / qty) * 100)
+  return {
+    fab_overall_pct: fabOverallPct,
+    zone_fab_contribution_pct: Math.round(rowWeightShare * (fabOverallPct / 100) * 10000) / 100,
+    load_pct: Math.round((loadedPcs / qty) * 100),
+    erection_weight_kg: Math.round(((weightKg * erectedPcs) / qty) * 100) / 100,
+    erection_pcs_pct: erectionPcsPct,
+    zone_erection_contribution_pct: Math.round(rowWeightShare * (erectionPcsPct / 100) * 10000) / 100,
+  }
+}
+
+// Zone total that the zone-share columns divide by — same rows export uses.
+export function zoneTotalWeightKg(rows: { weight_kg: unknown; qty: unknown }[]): number {
+  return rows.reduce((sum, a) => sum + (a.weight_kg != null ? Number(a.weight_kg) : 0) * effectiveQty(a.qty), 0)
 }

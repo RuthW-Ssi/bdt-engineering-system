@@ -14,6 +14,8 @@ vi.mock('../hooks/useBomDispatches', () => ({
   useUndoRename: () => ({ mutateAsync: vi.fn() }),
 }))
 vi.mock('../hooks/usePermission', () => ({ usePermission: () => true }))
+vi.mock('../hooks/useProjects', () => ({ useAllProjects: () => ({ data: [] }) }))
+vi.mock('../hooks/useProjectProgress', () => ({ useFabStages: () => ({}), useStageLabels: () => undefined }))
 
 function BomPage() {
   const loc = useLocation()

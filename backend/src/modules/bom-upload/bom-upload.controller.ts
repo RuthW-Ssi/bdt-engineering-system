@@ -9,12 +9,13 @@ import { ApiTags, ApiOperation, ApiConsumes, ApiBearerAuth, ApiBody } from '@nes
 import { memoryStorage } from 'multer'
 import type { Response } from 'express'
 import { BomUploadService, FileInput, NcFileInput } from './bom-upload.service'
+import { NcFillService } from './nc-fill.service'
 import { BomDiffService } from './bom-diff.service'
 import { BomDiffBimMatchService } from './bom-diff-bim-match.service'
 import { PaintConfigService, SavePaintConfigDto } from './paint-config.service'
 import { MarkRenameService } from './mark-rename.service'
 import { MarkRevHistoryService } from './mark-rev-history.service'
-import { parseBaseField, parseRevsField, parseRenamesField, UPLOAD_FILE_FIELDS } from './upload-body'
+import { parseBaseField, parseRevsField, parseRenamesField, parseKeepField, parseManualPartsField, UPLOAD_FILE_FIELDS, NC_FILE_FIELDS, NC_LATER_FILE_MAX_BYTES, parseDispatchIdField, parseRequiredBaseField, assertNc1Names } from './upload-body'
 import { classifyFilename } from './filename-classifier'
 import type { BomDocType } from './filename-classifier'
 import { QueryDispatchDto, QueryDiffBimModelsDto, QueryLatestRevisionDto } from './dto/dispatch.dto'
@@ -52,6 +53,7 @@ export class BomUploadController {
     private readonly revHistorySvc: MarkRevHistoryService,
     private readonly bomPreshop: BomPreshopService,
     private readonly preshop: PreshopService,
+    private readonly ncFill: NcFillService,
   ) {}
 
   // ── Pre-shop at the BOM page (2026-11-23, wiki features/bom-preshop-upload-plan) ──
@@ -105,7 +107,7 @@ export class BomUploadController {
   @ApiBody({
     schema: {
       type: 'object',
-      required: ['project_id', 'zone_id', 'bom_files', 'doc_types', 'nc_files'],
+      required: ['project_id', 'zone_id', 'bom_files', 'doc_types'],
       properties: {
         project_id: { type: 'integer' },
         zone_id: { type: 'integer' },
@@ -114,6 +116,8 @@ export class BomUploadController {
         revs: { type: 'string', description: 'JSON [{mark, rev}] from the review table' },
         base_dispatch_id: { type: 'string' },
         renames: { type: 'string', description: 'JSON [{kind, from_mark, to_mark, keep?}] — rename pairs from the review page, paired before the MO sync; response gets renames_saved' },
+        manual_parts: { type: 'string', description: 'JSON [{part_mark, profile, grade?, length_mm?, weight_kg, qty, description?}] — parts the Assembly Part List names but the Part List lacks, entered by hand' },
+        keep: { type: 'string', description: 'JSON {assemblies: [mark], parts: [mark]} — missing marks the review keeps (copied into the new version) instead of deleting' },
         bom_files: { type: 'array', maxItems: 8, items: { type: 'string', format: 'binary' } },
         nc_files: { type: 'array', items: { type: 'string', format: 'binary' } },
         doc_types: { type: 'array', items: { type: 'string' }, description: 'One per bom_files entry: ASSEMBLY_LIST | ASSEMBLY_PART_LIST | PART_LIST | DISPATCH_NOTE (combined), or MAIN_*/ACC_* incl. MAIN_DISPATCH_NOTE / ACC_DISPATCH_NOTE (separate). Max 8 files.' },
@@ -133,7 +137,6 @@ export class BomUploadController {
     const ncRaw = uploadedFiles?.nc_files ?? []
 
     if (!bomFiles.length) throw new BadRequestException('No BOM files uploaded')
-    if (!ncRaw.length) throw new BadRequestException('NC files are required — upload at least one .nc1 file')
 
     const projectId = parseInt(String(body['project_id']), 10)
     const zoneId = parseInt(String(body['zone_id']), 10)
@@ -158,7 +161,9 @@ export class BomUploadController {
     const revs = parseRevsField(body['revs'])
     const baseDispatchId = parseBaseField(body['base_dispatch_id'])
     const renames = parseRenamesField(body['renames'])
-    return this.svc.upload(fileInputs, ncInputs, projectId, zoneId, subZoneId, user.sub, uploadMode, { revs, baseDispatchId, userName: user.login, renames })
+    const keep = parseKeepField(body['keep'])
+    const manual = parseManualPartsField(body['manual_parts'])
+    return this.svc.upload(fileInputs, ncInputs, projectId, zoneId, subZoneId, user.sub, uploadMode, { revs, baseDispatchId, userName: user.login, renames, keep, manual })
   }
 
   @Post('bom/upload/preview')
@@ -168,12 +173,13 @@ export class BomUploadController {
   @ApiBody({
     schema: {
       type: 'object',
-      required: ['project_id', 'zone_id', 'bom_files', 'doc_types', 'nc_files'],
+      required: ['project_id', 'zone_id', 'bom_files', 'doc_types'],
       properties: {
         project_id: { type: 'integer' },
         zone_id: { type: 'integer' },
         sub_zone_id: { type: 'integer' },
         upload_mode: { type: 'string', enum: ['combined', 'separate'] },
+        manual_parts: { type: 'string', description: 'JSON — same rows as the upload; the preview checks them against the gaps' },
         bom_files: { type: 'array', maxItems: 8, items: { type: 'string', format: 'binary' } },
         nc_files: { type: 'array', items: { type: 'string', format: 'binary' } },
         doc_types: { type: 'array', items: { type: 'string' }, description: 'One per bom_files entry: ASSEMBLY_LIST | ASSEMBLY_PART_LIST | PART_LIST | DISPATCH_NOTE (combined), or MAIN_*/ACC_* incl. MAIN_DISPATCH_NOTE / ACC_DISPATCH_NOTE (separate). Max 8 files.' },
@@ -198,7 +204,38 @@ export class BomUploadController {
     const fileInputs = this.buildFileInputs(bomFiles, rawDocTypes)
     const ncInputs: NcFileInput[] = (uploadedFiles?.nc_files ?? []).map(f => ({ buffer: f.buffer, originalname: f.originalname }))
     const uploadMode = (body['upload_mode'] === 'separate' ? 'separate' : 'combined') as 'combined' | 'separate'
-    return this.svc.preview(fileInputs, ncInputs, uploadMode, { projectId, zoneId, subZoneId })
+    return this.svc.preview(fileInputs, ncInputs, uploadMode, { projectId, zoneId, subZoneId }, parseManualPartsField(body['manual_parts']))
+  }
+
+  // ── Upload NC later (BDT-D-02, 2026-12-10, wiki features/bom-nc-later-plan) ──
+  @Post('bom/nc/preview')
+  @RequiresPermission('boms', 'update')
+  @ApiOperation({ summary: 'Upload NC later · dry run: what the NC files would fill or change in the zone ACTIVE parts — no DB writes' })
+  @ApiConsumes('multipart/form-data')
+  @UseInterceptors(FileFieldsInterceptor(NC_FILE_FIELDS, { storage: memoryStorage(), limits: { fileSize: NC_LATER_FILE_MAX_BYTES } }))
+  previewNc(@UploadedFiles() uploaded: { nc_files?: MulterFile[] }, @Body() body: Record<string, string>) {
+    return this.ncFill.preview(this.ncInputs(uploaded), this.dispatchIdOf(body))
+  }
+
+  @Post('bom/nc')
+  @RequiresPermission('boms', 'update')
+  @ApiOperation({ summary: 'Upload NC later · fill NC data into the zone ACTIVE parts (same version, rev unchanged, no MO sync)' })
+  @ApiConsumes('multipart/form-data')
+  @UseInterceptors(FileFieldsInterceptor(NC_FILE_FIELDS, { storage: memoryStorage(), limits: { fileSize: NC_LATER_FILE_MAX_BYTES } }))
+  saveNc(@UploadedFiles() uploaded: { nc_files?: MulterFile[] }, @Body() body: Record<string, string>, @CurrentUser() user: JwtPayload) {
+    const base = parseRequiredBaseField(body['base_dispatch_id'])
+    return this.ncFill.save(this.ncInputs(uploaded), this.dispatchIdOf(body), base, user.sub, user.login)
+  }
+
+  private ncInputs(uploaded: { nc_files?: MulterFile[] }): NcFileInput[] {
+    const files = uploaded?.nc_files ?? []
+    if (!files.length) throw new BadRequestException('No NC files uploaded')
+    assertNc1Names(files.map(f => f.originalname))
+    return files.map(f => ({ buffer: f.buffer, originalname: f.originalname }))
+  }
+
+  private dispatchIdOf(body: Record<string, string>): number {
+    return parseDispatchIdField(body['dispatch_id'])
   }
 
   private buildFileInputs(bomFiles: MulterFile[], rawDocTypes: (string | undefined)[]): FileInput[] {

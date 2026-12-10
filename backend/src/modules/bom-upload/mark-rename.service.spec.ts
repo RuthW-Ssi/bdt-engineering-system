@@ -25,8 +25,31 @@ const A = (id: number, d: number, mark: string, status = 'ACTIVE', slot: string 
 const PRT = (id: number, d: number, mark: string, status = 'ACTIVE', slot: string | null = null): Row =>
   ({ id, dispatch_id: d, slot, status, part_mark: mark, profile: 'PL25x400', grade: 'SM520', length_mm: '10550', weight_kg: '828.17' })
 
+// Project 3's stages = the 10 migrated defaults (id 1 = cut … 10 = qc_final).
+const LEGACY = ['cut', 'buildup', 'weld1', 'fitup_drill', 'weld2', 'qc_inspection', 'primer', 'fireproof', 'top_coat', 'qc_final']
+const STAGES = LEGACY.map((k, i) => ({ id: i + 1, name: k, weight: 10, seq: i + 1, active: true, legacy_key: k }))
+
 function make(o: { asm: Row[]; parts?: Row[]; groups: any; progress?: any[]; paint?: any[]; renames?: any[]; entries?: number; sync?: any }) {
-  const progress = [...(o.progress ?? [])]
+  // Fixtures describe progress with the old column names; split them the way
+  // the tables are now: fixed row + one stage row per non-zero value.
+  const progress: any[] = []
+  const stages: { assembly_id: number; stage_id: number; pct: number }[] = []
+  for (const row of o.progress ?? []) {
+    const fixed: any = {}
+    for (const [k, v] of Object.entries(row)) {
+      const i = LEGACY.indexOf(k)
+      if (i < 0) fixed[k] = v
+      else if (Number(v) > 0) stages.push({ assembly_id: row.assembly_id, stage_id: i + 1, pct: Number(v) })
+    }
+    progress.push(fixed)
+  }
+  // A mark's progress under the old names, for assertions (undefined = no data at all).
+  const view = (id: number) => {
+    const fixed = progress.find(p => p.assembly_id === id)
+    const own = stages.filter(st => st.assembly_id === id)
+    if (!fixed && !own.length) return undefined
+    return { ...(fixed ?? {}), ...Object.fromEntries(LEGACY.map((k, i) => [k, own.find(st => st.stage_id === i + 1)?.pct ?? 0])) }
+  }
   const paint = [...(o.paint ?? [])]
   const renames = [...(o.renames ?? [])]
   const events: any[] = []
@@ -49,7 +72,24 @@ function make(o: { asm: Row[]; parts?: Row[]; groups: any; progress?: any[]; pai
       create: jest.fn(({ data }: any) => { progress.push({ ...data }); return Promise.resolve(data) }),
       update: jest.fn(({ where, data }: any) => { Object.assign(progress.find(p => p.assembly_id === where.assembly_id), data); return Promise.resolve() }),
       delete: jest.fn(({ where }: any) => { progress.splice(progress.findIndex(p => p.assembly_id === where.assembly_id), 1); return Promise.resolve() }),
+      deleteMany: jest.fn(({ where }: any) => { const i = progress.findIndex(p => p.assembly_id === where.assembly_id); if (i >= 0) progress.splice(i, 1); return Promise.resolve() }),
+      upsert: jest.fn(({ where, create, update }: any) => {
+        const cur = progress.find(p => p.assembly_id === where.assembly_id)
+        if (cur) Object.assign(cur, update); else progress.push({ ...create })
+        return Promise.resolve()
+      }),
     },
+    bom_assembly_stage_progress: {
+      findMany: jest.fn(({ where }: any) => Promise.resolve(stages.filter(st => where.assembly_id.in.includes(st.assembly_id)))),
+      upsert: jest.fn(({ where, create, update }: any) => {
+        const k = where.assembly_id_stage_id
+        const cur = stages.find(st => st.assembly_id === k.assembly_id && st.stage_id === k.stage_id)
+        if (cur) cur.pct = update.pct; else stages.push({ assembly_id: create.assembly_id, stage_id: create.stage_id, pct: create.pct })
+        return Promise.resolve()
+      }),
+      deleteMany: jest.fn(({ where }: any) => { for (let i = stages.length - 1; i >= 0; i--) if (stages[i].assembly_id === where.assembly_id) stages.splice(i, 1); return Promise.resolve() }),
+    },
+    project_fab_stage: { findMany: jest.fn().mockResolvedValue(STAGES) },
     mbom_assembly_paint: {
       // the include of material is honoured: rows get { material: { name } } like Prisma returns
       findMany: jest.fn(({ where }: any) => Promise.resolve(paint.filter(p => (where.assembly_id?.in ?? [where.assembly_id]).includes(p.assembly_id))
@@ -80,7 +120,7 @@ function make(o: { asm: Row[]; parts?: Row[]; groups: any; progress?: any[]; pai
     $transaction: jest.fn((cb: any) => cb(prisma)),
   }
   const diff: any = { findPreviousGroup: jest.fn().mockResolvedValue(o.groups), renameDispatchIds: jest.fn().mockReturnValue([9]) }
-  return { svc: new MarkRenameService(prisma, diff, o.sync ?? NO_SYNC), prisma, progress, paint, renames, events }
+  return { svc: new MarkRenameService(prisma, diff, o.sync ?? NO_SYNC), prisma, progress, stages, view, paint, renames, events }
 }
 
 const COMBINED = { current: { mainId: 9, accId: 9 }, previous: { mainId: 5, accId: 5 } }
@@ -125,12 +165,12 @@ describe('MarkRenameService.pair', () => {
   it('carries progress + paint onto a new mark with no data of its own, records carried + History', async () => {
     const m = make({ ...base(), progress: [prog(1, { cut: 50 })], paint: [{ id: 1, dispatch_id: 5, assembly_id: 1, paint_type: 'primer', material_id: 1, layers: 2, material: { name: 'Zinc' } }] })
     await m.svc.pair(9, [{ kind: 'ASSEMBLY', from_mark: 'BUH1B-18', to_mark: '3BUH1B-18' }], 7, 'tao')
-    expect(m.progress.find(p => p.assembly_id === 11)).toMatchObject({ cut: 50, write_uid: 7 })
+    expect(m.view(11)).toMatchObject({ cut: 50, write_uid: 7 })
     expect(m.paint.filter(p => p.assembly_id === 11)).toEqual([expect.objectContaining({ dispatch_id: 9, paint_type: 'primer', material_id: 1, layers: 2 })])
     expect(m.renames[0]).toMatchObject({ project_id: 3, zone_id: 6, sub_zone_id: null, dispatch_id: 9, kind: 'ASSEMBLY', from_ref_id: 1, to_ref_id: 11, confirmed_by: 'tao',
       carried: { keep: 'old', progress: { created: true, before: null }, paint: { created_ids: [expect.any(Number)], before: [] } } })
     expect(m.events[0]).toMatchObject({ action: 'PAIR', keep: 'old', recorded_by: 'tao',
-      changes: expect.arrayContaining([{ field: 'ชื่อ mark', old: 'BUH1B-18', new: '3BUH1B-18' }, { field: 'cut', old: 0, new: 50 }, { field: 'สี primer', old: null, new: 'Zinc ×2' }]) })
+      changes: expect.arrayContaining([{ field: 'ชื่อ mark', old: 'BUH1B-18', new: '3BUH1B-18' }, { field: 'stage:1', old: 0, new: 50 }, { field: 'สี primer', old: null, new: 'Zinc ×2' }]) })
   })
 
   it('save calls syncZone with the zone scope and user login after commit (pair + undo)', async () => {
@@ -190,7 +230,7 @@ describe('MarkRenameService.pair', () => {
   it('b2 default: only the new mark has data → defaults to keep "new", nothing touched, no prompt', async () => {
     const m = make({ ...base(), progress: [prog(11, { cut: 20 })] }) // old (1) has no row at all; new (11) has data
     await m.svc.pair(9, [{ kind: 'ASSEMBLY', from_mark: 'BUH1B-18', to_mark: '3BUH1B-18' }], 7, 'tao')
-    expect(m.progress.find(p => p.assembly_id === 11)!.cut).toBe(20)
+    expect(m.view(11)!.cut).toBe(20)
     expect(m.renames[0].carried).toEqual({ keep: 'new' })
   })
 
@@ -201,7 +241,7 @@ describe('MarkRenameService.pair', () => {
     const m = make({ ...base(), progress: [prog(1, { cut: 50 })],
       paint: [{ id: 2, dispatch_id: 9, assembly_id: 11, paint_type: 'topcoat', material_id: 1, layers: 1, material: { name: 'Zinc' } }] })
     await m.svc.pair(9, [{ kind: 'ASSEMBLY', from_mark: 'BUH1B-18', to_mark: '3BUH1B-18', keep: 'old' }], 7, 'tao')
-    expect(m.progress.find(p => p.assembly_id === 11)!.cut).toBe(50)
+    expect(m.view(11)!.cut).toBe(50)
     expect(m.paint.filter(p => p.assembly_id === 11)).toEqual([])
 
     await m.svc.undo(9, 1, 7, 'tao')
@@ -211,7 +251,7 @@ describe('MarkRenameService.pair', () => {
   it('b2 keep "new": nothing copied, carried says so', async () => {
     const m = make({ ...base(), progress: [prog(1, { cut: 50 }), prog(11, { cut: 20 })] })
     await m.svc.pair(9, [{ kind: 'ASSEMBLY', from_mark: 'BUH1B-18', to_mark: '3BUH1B-18', keep: 'new' }], 7, 'tao')
-    expect(m.progress.find(p => p.assembly_id === 11)!.cut).toBe(20)
+    expect(m.view(11)!.cut).toBe(20)
     expect(m.renames[0].carried).toEqual({ keep: 'new' })
   })
 
@@ -222,18 +262,18 @@ describe('MarkRenameService.pair', () => {
       paint: [{ id: 1, dispatch_id: 5, assembly_id: 1, paint_type: 'primer', material_id: 1, layers: 2, material: { name: 'Zinc' } },
         { id: 2, dispatch_id: 9, assembly_id: 11, paint_type: 'topcoat', material_id: 1, layers: 1, material: { name: 'Zinc' } }] })
     await m.svc.pair(9, [{ kind: 'ASSEMBLY', from_mark: 'BUH1B-18', to_mark: '3BUH1B-18', keep: 'old' }], 7, 'tao')
-    expect(m.progress.find(p => p.assembly_id === 11)!.cut).toBe(50)
+    expect(m.view(11)!.cut).toBe(50)
     expect(m.paint.filter(p => p.assembly_id === 11).map(p => p.paint_type)).toEqual(['primer'])
 
     await m.svc.undo(9, 1, 7, 'tao')
-    const back = m.progress.find(p => p.assembly_id === 11)!
+    const back = m.view(11)!
     expect(back.cut).toBe(20)
     expect(back.fab_plan_finish_date).toEqual(new Date('2026-11-02T00:00:00.000Z'))
     expect(m.paint.filter(p => p.assembly_id === 11).map(p => [p.paint_type, p.layers])).toEqual([['topcoat', 1]])
     expect(m.renames).toHaveLength(0)
     expect(m.events.map(e => e.action)).toEqual(['PAIR', 'UNDO'])
     expect(m.events[1].changes).toEqual(expect.arrayContaining([
-      { field: 'ชื่อ mark', old: '3BUH1B-18', new: 'BUH1B-18' }, { field: 'cut', old: 50, new: 20 },
+      { field: 'ชื่อ mark', old: '3BUH1B-18', new: 'BUH1B-18' }, { field: 'stage:1', old: 50, new: 20 },
       { field: 'สี primer', old: 'Zinc ×2', new: null }, { field: 'สี topcoat', old: null, new: 'Zinc ×1' },
     ]))
   })
@@ -242,7 +282,21 @@ describe('MarkRenameService.pair', () => {
     const m = make({ ...base(), progress: [prog(1, { cut: 50 })] })
     await m.svc.pair(9, [{ kind: 'ASSEMBLY', from_mark: 'BUH1B-18', to_mark: '3BUH1B-18' }], 7, 'tao')
     await m.svc.undo(9, 1, 7, 'tao')
-    expect(m.progress.find(p => p.assembly_id === 11)).toBeUndefined()
+    expect(m.view(11)).toBeUndefined()
+    expect(m.stages.filter(st => st.assembly_id === 11)).toEqual([])
+  })
+
+  // Review Focus 2 — a pairing made before the 2026-12-08 migration stored
+  // its snapshot with the old column names.
+  it('undo of a pre-migration snapshot puts the old values on the migrated stages', async () => {
+    const m = make({ ...base(), progress: [prog(1, { cut: 50 }), prog(11, { cut: 20 })] })
+    await m.svc.pair(9, [{ kind: 'ASSEMBLY', from_mark: 'BUH1B-18', to_mark: '3BUH1B-18', keep: 'old' }], 7, 'tao')
+    const legacyBefore = { ...prog(11, { cut: 20, weld1: 35 }) } as any
+    delete legacyBefore.assembly_id
+    delete legacyBefore.write_uid
+    m.renames[0].carried.progress.before = legacyBefore
+    await m.svc.undo(9, 1, 7, 'tao')
+    expect(m.view(11)).toMatchObject({ cut: 20, weld1: 35 })
   })
 
   it('1 : 1 and only real candidates', async () => {
@@ -311,8 +365,8 @@ describe('MarkRenameService.pair', () => {
     expect(m.prisma.bom_assembly_progress.findMany).toHaveBeenCalledTimes(1)
     expect(m.prisma.bom_assembly_progress.findUnique).not.toHaveBeenCalled()
     expect(m.prisma.mbom_assembly_paint.findMany).toHaveBeenCalledTimes(1)
-    expect(m.progress.find(p => p.assembly_id === 11)!.cut).toBe(30)
-    expect(m.progress.find(p => p.assembly_id === 12)!.cut).toBe(40)
+    expect(m.view(11)!.cut).toBe(30)
+    expect(m.view(12)!.cut).toBe(40)
   })
 })
 
@@ -387,6 +441,7 @@ describe('MarkRenameService.candidates — end-to-end with real BomDiffService (
         count: jest.fn(({ where }: any) => Promise.resolve(partRows.filter(r => r.dispatch_id === where.dispatch_id && r.status === 'ACTIVE').length)),
       },
       bom_assembly_progress: { findMany: jest.fn().mockResolvedValue([]) },
+      bom_assembly_stage_progress: { findMany: jest.fn().mockResolvedValue([]) },
       mbom_assembly_paint: { findMany: jest.fn().mockResolvedValue([]) },
       bom_mark_rename: { findMany: jest.fn().mockResolvedValue([]) },
     }
