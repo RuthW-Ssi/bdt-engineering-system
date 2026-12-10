@@ -12,7 +12,7 @@ export type RevWarning = 'CHANGED_NO_REV_UP' | 'REV_UP_NO_CHANGE' | 'DN_REV_LOWE
 export interface Change { field: string; old: string | number | null; new: string | number | null }
 export interface PartLine { part_mark: string; qty: number | null; description: string | null; profile: string | null; grade: string | null; length_mm: number | null; weight_kg: number | null }
 export interface MarkSnapshot { mark: string; qty: number | null; name: string | null; length_mm: number | null; width_mm: number | null; height_mm: number | null; weight_kg: number | null; surface_area_m2: number | null; parts: PartLine[] }
-export interface PrevMark extends MarkSnapshot { rev: number; slot: string | null
+export interface PrevMark extends MarkSnapshot { id?: number; rev: number; slot: string | null
   /** from the zone's pre-shop (first Full shop of the slot, 2026-11-25): its rev never carries */
   preshop?: boolean }
 export interface MarkDiff { fields: Change[]; parts_added: PartLine[]; parts_removed: PartLine[]; parts_changed: { part_mark: string; changes: Change[] }[] }
@@ -37,6 +37,10 @@ export interface RevRow {
   diff: MarkDiff | null
   /** MAIN | ACC in separate mode, null when combined — the review offers renames within one slot (2026-11-23). */
   slot: Slot | null
+  /** removed rows: the bom_assembly row a keep would copy (2026-12-10) */
+  prev_id: number | null
+  /** removed rows: first part of this mark that changed in this upload — a keep is refused (Tao 2026-12-10, rule 1). */
+  keep_block: string | null
 }
 export interface RevDecision { rows: RevRow[]; dn_only_marks: string[]; has_dn: boolean }
 export interface FinalRev { rev: number; rev_source: RevSource; dn_status: string | null }
@@ -104,8 +108,15 @@ export function markDiff(prev: MarkSnapshot, curr: MarkSnapshot): MarkDiff {
 export const isUnchanged = (d: MarkDiff) => !d.fields.length && !d.parts_added.length && !d.parts_removed.length && !d.parts_changed.length
 
 /** Spec decision 3 — the suggested rev of every mark of the upload, plus removed marks. */
-export function decideRevs(input: { current: (MarkSnapshot & { slot?: Slot | null })[]; previous: PrevMark[]; removable: (p: PrevMark) => boolean; dn: DnRev[] | null }): RevDecision {
-  const prevBy = new Map(input.previous.map(p => [p.mark, p]))
+export function decideRevs(input: { current: (MarkSnapshot & { slot?: Slot | null })[]; previous: PrevMark[]; removable: (p: PrevMark) => boolean; dn: DnRev[] | null
+  /** the upload's Part List rows (NC-merged); a removed mark using one whose data changed cannot be kept */
+  uploadedParts?: PartData[]
+  /** no Assembly Part List / Part List in the upload → compare assemblies only (parts blanked after keep_block is read) */
+  blankParts?: boolean }): RevDecision {
+  const full = input.previous
+  const previous = input.blankParts ? full.map(p => ({ ...p, parts: [] })) : full
+  const current = input.blankParts ? input.current.map(c => ({ ...c, parts: [] })) : input.current
+  const prevBy = new Map(previous.map(p => [p.mark, p]))
   const dnRows = input.dn ?? []
   // A mark reads the DN of its own slot. The combined DN (no slot) and a mark
   // with no slot (combined upload) match on the mark alone; first row wins.
@@ -113,11 +124,11 @@ export function decideRevs(input: { current: (MarkSnapshot & { slot?: Slot | nul
     dnRows.find(d => d.mark === mark && (d.slot == null || slot == null || d.slot === slot))
   const currMarks = new Set(input.current.map(c => c.mark))
   const inSlot = (mark: string, slot: Slot | null | undefined) => input.current.some(c => c.mark === mark && (slot == null || c.slot == null || c.slot === slot))
-  const rows: RevRow[] = input.current.map((c): RevRow => {
+  const rows: RevRow[] = current.map((c): RevRow => {
     const p = prevBy.get(c.mark)
     const d = dnOf(c.mark, c.slot)
     const dnRev = d?.rev ?? null
-    const base = { mark: c.mark, dn_rev: dnRev, dn_status: d?.status ?? null, in_dn: !!d, dn_cancelled_in_files: isCancelledStatus(d?.status), rename_hint: null, slot: c.slot ?? null }
+    const base = { mark: c.mark, dn_rev: dnRev, dn_status: d?.status ?? null, in_dn: !!d, dn_cancelled_in_files: isCancelledStatus(d?.status), rename_hint: null, slot: c.slot ?? null, prev_id: null, keep_block: null }
     if (!p) return { ...base, kind: 'added', prev_rev: null, suggested_rev: dnRev ?? 0, suggested_source: dnRev != null ? 'DISPATCH_NOTE' : 'NEW', warning: null, editable: false, diff: null }
     const diff = markDiff(p, c)
     // Against a pre-shop (Tao 2026-11-25): rev = Dispatch Note or 0 like a new mark; the kind is information only.
@@ -135,10 +146,11 @@ export function decideRevs(input: { current: (MarkSnapshot & { slot?: Slot | nul
     if (dnRev === p.rev) return { ...keep, suggested_source: 'DISPATCH_NOTE', warning: null, editable: false }
     return { ...keep, suggested_source: 'CARRIED', warning: dnRev > p.rev ? 'REV_UP_NO_CHANGE' : 'DN_REV_LOWER', editable: true }
   })
-  for (const p of input.previous) {
+  const uploaded = new Map((input.uploadedParts ?? []).map(u => [u.part_mark, u]))
+  for (const p of full) {
     if (currMarks.has(p.mark) || !input.removable(p)) continue
     const d = dnOf(p.mark, p.slot)
-    rows.push({ mark: p.mark, kind: 'removed', prev_rev: p.preshop ? null : p.rev, suggested_rev: null, suggested_source: null, dn_rev: d?.rev ?? null, dn_status: d?.status ?? null, in_dn: !!d, warning: null, dn_cancelled_in_files: false, rename_hint: null, editable: false, diff: null, slot: p.slot === 'MAIN' || p.slot === 'ACC' ? p.slot : null })
+    rows.push({ mark: p.mark, kind: 'removed', prev_rev: p.preshop ? null : p.rev, suggested_rev: null, suggested_source: null, dn_rev: d?.rev ?? null, dn_status: d?.status ?? null, in_dn: !!d, warning: null, dn_cancelled_in_files: false, rename_hint: null, editable: false, diff: null, slot: p.slot === 'MAIN' || p.slot === 'ACC' ? p.slot : null, prev_id: p.id ?? null, keep_block: keepBlockOf(p, uploaded) })
   }
   // DN-only = marks the zone has never had. A removed mark already has its row;
   // a kept mark (slot not uploaded, e.g. MAIN on an ACC-only upload with a
@@ -146,8 +158,23 @@ export function decideRevs(input: { current: (MarkSnapshot & { slot?: Slot | nul
   // Separate mode: per slot — a Main-DN mark missing from the Main lists counts.
   // A cancelled row is a deliberate removal, never "files missing".
   const dnOnly = dnRows.filter(d => !inSlot(d.mark, d.slot) && !prevBy.has(d.mark) && !isCancelledStatus(d.status)).map(d => d.mark)
-  hintRenames(rows, input.current, input.previous)
+  hintRenames(rows, current, previous)
   return { rows, dn_only_marks: [...new Set(dnOnly)], has_dn: input.dn != null }
+}
+
+/** Part Lists rows as save stores them. */
+export interface PartData { part_mark: string; description?: unknown; profile?: unknown; grade?: unknown; length_mm?: unknown; weight_kg?: unknown }
+
+/** Rule 1 (Tao 2026-12-10): a mark whose part changed in this upload cannot be kept — the part keeps its new data, so the old mark
+ *  would silently get it. Same fields and rounding as partConflicts. Returns the first such part mark. */
+function keepBlockOf(p: PrevMark, uploaded: Map<string, PartData>): string | null {
+  for (const line of p.parts) {
+    const u = uploaded.get(line.part_mark)
+    if (!u) continue
+    const n = partLine(u, line.qty)
+    if (CONFLICT_FIELDS.some(f => n[f] !== line[f])) return line.part_mark
+  }
+  return null
 }
 
 const asmRow = (s: MarkSnapshot, i: number): AsmRow => ({
@@ -207,10 +234,18 @@ export function finalizeRevs(d: RevDecision, edits: RevEdit[]): Map<string, Fina
 // ── Missing parts (2026-11-23, Tao): same decision as missing marks, before save ──
 export interface PrevPart { id: number; mark: string; slot: Slot | null; profile: string | null; grade: string | null; length_mm: number | null; weight_kg: number | null
   /** linked from an ACTIVE assembly this upload does not replace (e.g. an ACC assembly using a MAIN plate) */
-  used_by_kept_assembly: boolean }
+  used_by_kept_assembly: boolean
+  /** marks of the ACTIVE assemblies that link this part — those the user keeps pull it along (2026-12-10) */
+  used_by?: string[] }
 export interface PartReviewRow { mark: string; kind: 'removed' | 'added'; slot: Slot | null; rename_hint: string | null
   /** removed but still needed: named in the uploaded Assembly Part List, or used by a kept assembly → the Part List may be incomplete */
-  still_used: boolean }
+  still_used: boolean
+  /** removed rows: the bom_part row a keep would copy */
+  prev_id: number | null
+  /** ACTIVE assemblies linking this part (a kept one keeps it automatically) */
+  used_by: string[]
+  /** assemblies of the uploaded Assembly Part List that name this part (rule 2: "ยังใช้ใน Assembly Part List") */
+  apl_used_by: string[] }
 
 /** `removable` = the save's part supersede rule; `referenced` = part marks the uploaded Assembly Part List names. */
 export function decideParts(input: {
@@ -218,14 +253,16 @@ export function decideParts(input: {
   current: { part_mark: string; slot?: Slot | null; profile?: string | null; grade?: string | null; length_mm?: number | null; weight_kg?: number | null }[]
   removable: (p: PrevPart) => boolean
   referenced: Set<string>
+  /** part mark → uploaded Assembly Part List assemblies naming it */
+  aplUsedBy?: Map<string, string[]>
 }): PartReviewRow[] {
   const currMarks = new Set(input.current.map(c => c.part_mark))
   const prevMarks = new Set(input.previous.map(p => p.mark))
   const removed = input.previous.filter(p => !currMarks.has(p.mark) && input.removable(p))
   const fresh = input.current.filter(c => !prevMarks.has(c.part_mark))
   const rows: PartReviewRow[] = [
-    ...removed.map(p => ({ mark: p.mark, kind: 'removed' as const, slot: p.slot, rename_hint: null, still_used: input.referenced.has(p.mark) || p.used_by_kept_assembly })),
-    ...fresh.map(c => ({ mark: c.part_mark, kind: 'added' as const, slot: c.slot ?? null, rename_hint: null, still_used: false })),
+    ...removed.map(p => ({ mark: p.mark, kind: 'removed' as const, slot: p.slot, rename_hint: null, still_used: input.referenced.has(p.mark) || p.used_by_kept_assembly, prev_id: p.id, used_by: p.used_by ?? [], apl_used_by: input.aplUsedBy?.get(p.mark) ?? [] })),
+    ...fresh.map(c => ({ mark: c.part_mark, kind: 'added' as const, slot: c.slot ?? null, rename_hint: null, still_used: false, prev_id: null, used_by: [], apl_used_by: [] })),
   ]
   // same scorer + minimum as the after-save dialog, one-to-one, best score first, same slot only
   const toRow = (x: { mark: string; profile?: string | null; grade?: string | null; length_mm?: number | null; weight_kg?: number | null }, id: number): PartRow =>
@@ -268,4 +305,52 @@ export function partConflicts(parts: { part_mark: string; slot?: Slot | null; pr
     if (fields.length) out.push({ mark: m.part_mark, fields })
   }
   return out
+}
+
+// ── Keep what the upload did not send (Tao 2026-12-10, wiki features/bom-keep-missing-plan.md) ──
+/** Rule 2: a part the uploaded Assembly Part List names but the uploaded Part List lacks takes the zone's earlier data, so the
+ *  assembly is not seen as changed. `skip` = removed parts the user chose to delete (save); empty = assume all kept (preview). */
+export function fillMissingParts<P extends { part_mark: string }>(junctions: { part_mark: string }[], dedupedParts: P[], zoneParts: P[], skip: Set<string> = new Set()): P[] {
+  const have = new Set(dedupedParts.map(p => p.part_mark))
+  const zone = new Map<string, P>()
+  for (const z of zoneParts) if (!zone.has(z.part_mark)) zone.set(z.part_mark, z)
+  const extra: P[] = []
+  for (const j of junctions) {
+    const z = zone.get(j.part_mark)
+    if (have.has(j.part_mark) || !z || skip.has(j.part_mark)) continue
+    have.add(j.part_mark)
+    extra.push(z)
+  }
+  return extra.length ? [...dedupedParts, ...extra] : dedupedParts
+}
+
+export interface KeepChoice { assemblies: string[]; parts: string[] }
+
+/** Which rows the save copies into the new dispatch. Only `removed` rows can be kept; a kept assembly keeps its parts too. */
+export function keepPlan(input: { decision: RevDecision; partRows: PartReviewRow[]; keep: KeepChoice; renames: { kind: string; from_mark: string }[] }): { asmIds: number[]; partIds: number[]; errors: string[] } {
+  const errors: string[] = []
+  const removedAsm = new Map(input.decision.rows.filter(r => r.kind === 'removed').map(r => [r.mark, r]))
+  const removedPart = new Map(input.partRows.filter(r => r.kind === 'removed').map(r => [r.mark, r]))
+  const renamed = (kind: 'ASSEMBLY' | 'PART') => new Set(input.renames.filter(r => r.kind === kind).map(r => r.from_mark))
+  const asmRenamed = renamed('ASSEMBLY'), partRenamed = renamed('PART')
+  const asmKeep = [...new Set(input.keep.assemblies)]
+  const asmIds: number[] = []
+  for (const m of asmKeep) {
+    const r = removedAsm.get(m)
+    if (!r || r.prev_id == null) errors.push(`${m}: เก็บไว้ได้เฉพาะ mark ที่ถูกลบออกจาก BOM`)
+    else if (r.keep_block) errors.push(`${m}: เก็บไว้ไม่ได้ — part ${r.keep_block} เปลี่ยน`)
+    else if (asmRenamed.has(m)) errors.push(`${m}: เลือกทั้ง เก็บไว้ และ เปลี่ยน mark ไม่ได้`)
+    else asmIds.push(r.prev_id)
+  }
+  const keptAsm = new Set(asmKeep)
+  const partMarks = new Set(input.keep.parts)
+  for (const r of removedPart.values()) if (r.used_by.some(a => keptAsm.has(a))) partMarks.add(r.mark)
+  const partIds: number[] = []
+  for (const m of partMarks) {
+    const r = removedPart.get(m)
+    if (!r || r.prev_id == null) errors.push(`${m}: เก็บไว้ได้เฉพาะ part ที่ถูกลบออกจาก BOM`)
+    else if (partRenamed.has(m)) errors.push(`${m}: เลือกทั้ง เก็บไว้ และ เปลี่ยน mark ไม่ได้`)
+    else partIds.push(r.prev_id)
+  }
+  return { asmIds, partIds, errors }
 }

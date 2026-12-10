@@ -1,5 +1,5 @@
 import { BadRequestException } from '@nestjs/common'
-import { decideRevs, finalizeRevs, isUnchanged, markDiff, partLine, reviewRows, round, snapshot, snapshotsFromUpload, type DnRev, type MarkSnapshot, type PrevMark } from './mark-rev'
+import { decideRevs, finalizeRevs, isUnchanged, markDiff, partLine, reviewRows, round, snapshot, snapshotsFromUpload, type DnRev, type MarkSnapshot, type PrevMark, type RevRow } from './mark-rev'
 
 const P = (m: string, over: object = {}) => partLine({ part_mark: m, profile: 'L50x50', grade: 'SS400', length_mm: 650, weight_kg: 5.8, ...over }, 1)
 const S = (mark: string, over: Partial<MarkSnapshot> = {}): MarkSnapshot => ({ ...snapshot({ assembly_mark: mark, name: 'BRACE', qty: 18, weight_kg: 104.44, length_mm: 650 }, [P('p1')]), ...over })
@@ -333,5 +333,69 @@ describe('decideRevs — base is a pre-shop', () => {
   it('a removed pre-shop mark has prev_rev null', () => {
     const d = decideRevs({ current: [S('RF18')], previous: [PREV('RF10', 0, { preshop: true })], removable: all, dn: null })
     expect(rowOf(d, 'RF10')).toMatchObject({ kind: 'removed', prev_rev: null })
+  })
+})
+
+// Keep what the upload did not send (Tao 2026-12-10)
+import { fillMissingParts, keepPlan, decideParts as decideParts2, type PartReviewRow } from './mark-rev'
+
+describe('keep_block (rule 1)', () => {
+  const prev = (mark: string, id: number) => PREV(mark, 2, { id })
+  it('a removed mark using a part whose data changed in this upload is blocked; an unchanged one is not; rounding as partConflicts', () => {
+    const d = decideRevs({
+      current: [], previous: [prev('A1', 1), PREV('A2', 0, { id: 2, parts: [P('p2')] })], removable: all, dn: null,
+      uploadedParts: [{ part_mark: 'p1', profile: 'L60x60', grade: 'SS400', length_mm: 650, weight_kg: 5.8 }, { part_mark: 'p2', profile: 'L50x50', grade: 'SS400', length_mm: 650, weight_kg: 5.8004 }],
+    })
+    expect(d.rows.map(r => [r.mark, r.prev_id, r.keep_block])).toEqual([['A1', 1, 'p1'], ['A2', 2, null]])
+  })
+  it('is read before the "no Part List → blank parts" branch (blankParts)', () => {
+    const d = decideRevs({ current: [S('B')], previous: [prev('A1', 1), PREV('B', 0, { parts: [P('p1')] })], removable: all, dn: null, blankParts: true,
+      uploadedParts: [{ part_mark: 'p1', profile: 'L60x60', grade: 'SS400', length_mm: 650, weight_kg: 5.8 }] })
+    expect(d.rows.find(r => r.mark === 'A1')!.keep_block).toBe('p1')
+    expect(d.rows.find(r => r.mark === 'B')!.kind).toBe('unchanged') // parts really blanked for the compare
+  })
+})
+
+describe('fillMissingParts (rule 2)', () => {
+  const zp = (m: string): { part_mark: string; profile?: string } => ({ part_mark: m, profile: 'PL8' })
+  it('adds the zone data of a part the junctions name but the Part List lacks; skips ones the user deletes and marks with no zone data', () => {
+    const got = fillMissingParts([{ part_mark: 'a' }, { part_mark: 'b' }, { part_mark: 'ghost' }, { part_mark: 'c' }], [zp('a')], [zp('b'), zp('c'), zp('a')], new Set(['c']))
+    expect(got.map(p => p.part_mark)).toEqual(['a', 'b'])
+  })
+  it('nothing to add → the same list', () => {
+    const l = [zp('a')]
+    expect(fillMissingParts([{ part_mark: 'a' }], l, [zp('a')])).toBe(l)
+  })
+})
+
+describe('decideParts used_by / apl_used_by / prev_id', () => {
+  it('removed rows carry the row id, the assemblies using the part and the uploaded Assembly Part List assemblies naming it', () => {
+    const d = decideParts2({
+      previous: [{ id: 9, mark: 'p1', slot: null, profile: null, grade: null, length_mm: null, weight_kg: null, used_by_kept_assembly: false, used_by: ['RF5', 'RF8'] }],
+      current: [], removable: () => true, referenced: new Set(['p1']), aplUsedBy: new Map([['p1', ['DF5', 'DF6']]]),
+    })
+    expect(d[0]).toMatchObject({ prev_id: 9, used_by: ['RF5', 'RF8'], apl_used_by: ['DF5', 'DF6'], still_used: true })
+  })
+})
+
+describe('keepPlan', () => {
+  const asmRow = (mark: string, id: number | null, keep_block: string | null = null) => ({ mark, kind: 'removed', prev_id: id, keep_block } as RevRow)
+  const decision = { rows: [asmRow('RF1', 1), asmRow('RF2', 2, 'p9'), { mark: 'NEW', kind: 'added', prev_id: null } as RevRow], dn_only_marks: [], has_dn: false }
+  const part = (mark: string, id: number, used_by: string[] = []): PartReviewRow => ({ mark, kind: 'removed', slot: null, rename_hint: null, still_used: false, prev_id: id, used_by, apl_used_by: [] })
+  const parts = [part('p1', 11, ['RF1', 'RF2']), part('p2', 12, ['RF2']), part('p3', 13)]
+
+  it('keeps the chosen assemblies and, automatically, the parts of a kept assembly (plus parts kept on their own)', () => {
+    const r = keepPlan({ decision, partRows: parts, keep: { assemblies: ['RF1'], parts: ['p3'] }, renames: [] })
+    expect(r).toEqual({ asmIds: [1], partIds: [13, 11], errors: [] })
+  })
+  it('errors: not a removed row, keep_block, kept and renamed', () => {
+    expect(keepPlan({ decision, partRows: parts, keep: { assemblies: ['NEW'], parts: ['zz'] }, renames: [] }).errors).toEqual([
+      'NEW: เก็บไว้ได้เฉพาะ mark ที่ถูกลบออกจาก BOM', 'zz: เก็บไว้ได้เฉพาะ part ที่ถูกลบออกจาก BOM'])
+    expect(keepPlan({ decision, partRows: parts, keep: { assemblies: ['RF2'], parts: [] }, renames: [] }).errors).toEqual(['RF2: เก็บไว้ไม่ได้ — part p9 เปลี่ยน'])
+    expect(keepPlan({ decision, partRows: parts, keep: { assemblies: ['RF1'], parts: [] }, renames: [{ kind: 'ASSEMBLY', from_mark: 'RF1' }, { kind: 'PART', from_mark: 'p1' }] }).errors)
+      .toEqual(['RF1: เลือกทั้ง เก็บไว้ และ เปลี่ยน mark ไม่ได้', 'p1: เลือกทั้ง เก็บไว้ และ เปลี่ยน mark ไม่ได้'])
+  })
+  it('nothing kept → empty plan', () => {
+    expect(keepPlan({ decision, partRows: parts, keep: { assemblies: [], parts: [] }, renames: [] })).toEqual({ asmIds: [], partIds: [], errors: [] })
   })
 })
