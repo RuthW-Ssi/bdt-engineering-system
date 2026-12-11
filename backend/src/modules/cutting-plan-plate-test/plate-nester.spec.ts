@@ -447,6 +447,19 @@ const withRule = (i: NestInput): NestInput => ({ ...i, remnant: LEGACY_REMNANT }
 const planS = (r: PlateNestResult, kerf: number) => r.plates.reduce((a, p) => a + (p.plateAreaM2 * 1e6 - p.leftover!.remnantAreaM2 * 1e6 - p.leftover!.cutMm * kerf) * p.repeat, 0)
 const scrapM2 = (r: PlateNestResult) => r.plates.reduce((a, p) => a + p.leftover!.scrapAreaM2 * p.repeat, 0)
 
+// CPP-D-133 a: each mode picks plates by its own rule (Most parts by steel used, mode 2 by its own score), so mode 2 is not compared with Most parts
+// on plate area, plates, S or scrap. Its own totals are pinned here from a run on 2026-12-11, so a later change of mode 2 is still caught.
+const MODE2_PINS: Record<string, { plateAreaM2: number; plates: number }> = {
+  'one size, few big parts': { plateAreaM2: 9, plates: 1 },
+  'one size, many small parts': { plateAreaM2: 18, plates: 2 },
+  'two sizes, mixed parts': { plateAreaM2: 18, plates: 2 },
+  'three sizes, own margin on one': { plateAreaM2: 16, plates: 1 },
+  'one part kind': { plateAreaM2: 18, plates: 2 },
+  'a mark too big for one size': { plateAreaM2: 12.125, plates: 2 },
+  'strips and squares': { plateAreaM2: 9, plates: 1 },
+  'thin kerf, wide spacing': { plateAreaM2: 18, plates: 2 },
+}
+
 describe('CPP-ST-033: Most parts + remnants', () => {
   it('Most parts without remnant: the reply is byte for byte the one before this story', async () => {
     for (const g of NEST_GROUPS) {
@@ -474,14 +487,17 @@ describe('CPP-ST-033: Most parts + remnants', () => {
     }
   })
 
-  it('mode 2 vs mode 1, every group: same plate area and plates, same net, both pass assertResult', async () => {
+  it('mode 2 vs mode 1, every group: same pieces, net and too-big marks, both pass assertResult; mode 2 plate area and plates pinned (CPP-D-133 a)', async () => {
     for (const g of NEST_GROUPS) {
       const i = withRule(g.input)
       // the shape pass runs on Most parts only (CPP-D-132 a): mode 2 is compared with the Most parts box plan both modes start from
       const a = await nestPlates(i, BOX_ONLY)
       const b = await nestPlates(i, { mode: 'parts-offcut' })
-      expect(Math.abs(b.totals.plateAreaM2 - a.totals.plateAreaM2)).toBeLessThan(1e-6)
-      expect(b.totals.plates).toBe(a.totals.plates)
+      // CPP-D-133 a: plates and plate area may differ between the modes by design; mode 2's own values are pinned in MODE2_PINS
+      expect(b.totals.plateAreaM2).toBeCloseTo(MODE2_PINS[g.name].plateAreaM2, 6)
+      expect(b.totals.plates).toBe(MODE2_PINS[g.name].plates)
+      expect(b.totals.pieces).toBe(a.totals.pieces)
+      expect(b.tooBig).toEqual(a.tooBig)
       // CPP-ST-058 re-baseline: the S and scrap comparison is dropped. Reason: Most parts now cuts and compacts (steel-used rules), mode 2
       // still uses plateLeftover, so their S and scrap are no longer on one scale.
       expect(b.totals.netAreaM2).toBe(a.totals.netAreaM2)
@@ -492,14 +508,13 @@ describe('CPP-ST-033: Most parts + remnants', () => {
 
   // 1,500 x 6,000, margin 10, spacing 10, kerf 3, LEGACY_REMNANT: 8 x 400 x 700, 6 x 300 x 300, 5 x 1,200 x 150.
   // Found by trying: Most parts leaves S = 4.4220 m² (scrap 0.7465), this mode 4.3547 m² (scrap 0.6841), same one plate.
-  it('a strict gain: the constructed group leaves less scrap in this mode', async () => {
+  it("mode 2 on 'strips and squares': plate area, S and scrap pinned (CPP-D-133 a)", async () => {
+    // CPP-D-133 a: the old "strict gain over Most parts" no longer holds by design (each mode picks plates by its own rule); pinned mode 2 values instead.
     const g = NEST_GROUPS.find(x => x.name === 'strips and squares')!
-    const i = withRule(g.input)
-    const a = await nestPlates(i, BOX_ONLY) // the Most parts box plan (the shape pass is Most parts only)
-    const b = await nestPlates(i, { mode: 'parts-offcut' })
-    expect(b.totals.plateAreaM2).toBe(a.totals.plateAreaM2)
-    expect(planS(b, 3)).toBeLessThan(planS(a, 3) - 1e4)
-    expect(scrapM2(b)).toBeLessThan(scrapM2(a) - 0.01)
+    const b = await nestPlates(withRule(g.input), { mode: 'parts-offcut' })
+    expect(b.totals.plateAreaM2).toBe(9)
+    expect(planS(b, 3)).toBeCloseTo(4225311.48, 0)
+    expect(scrapM2(b)).toBeCloseTo(0.557399, 5)
   })
 
   it('better(): S within 1 mm² the bigger single off-cut wins, equal again fewer plates, equal again the earlier', () => {
@@ -512,13 +527,15 @@ describe('CPP-ST-033: Most parts + remnants', () => {
     expect(better(s(100, 5, 2), s(100, 5, 2))).toBe(false) // equal again: the earlier stays
   })
 
-  it('work budget out: still a valid plan, cutShort true, same plate area as Most parts', async () => {
+  it('work budget out: still a valid plan, cutShort true, same pieces and net as Most parts (CPP-D-133 a)', async () => {
     for (const g of NEST_GROUPS) {
       const i = withRule(g.input)
       const a = await nestPlates(i, { budget: 1, ...BOX_ONLY }) // the Most parts box plan (the shape pass is Most parts only)
       const b = await nestPlates(i, { budget: 1, mode: 'parts-offcut' })
       expect(b.cutShort).toBe(true)
-      expect(b.totals.plateAreaM2).toBe(a.totals.plateAreaM2)
+      // CPP-D-133 a: plate area is each mode's own choice, so only pieces and net are compared with the Most parts run
+      expect(b.totals.pieces).toBe(a.totals.pieces)
+      expect(b.totals.netAreaM2).toBe(a.totals.netAreaM2)
       // CPP-ST-058 re-baseline: S compare dropped, same reason as the mode 2 vs mode 1 test
       expect(() => assertResult(i, b, 'parts-offcut')).not.toThrow()
     }
