@@ -1,4 +1,4 @@
-import { Body, Controller, Param, Get, HttpCode, ParseIntPipe, Post, Query, UploadedFiles, UseGuards, UseInterceptors } from '@nestjs/common'
+import { Body, Controller, Param, Get, HttpCode, HttpException, HttpStatus, ParseIntPipe, Post, Query, UploadedFiles, UseGuards, UseInterceptors } from '@nestjs/common'
 import { FilesInterceptor } from '@nestjs/platform-express'
 import { ApiBearerAuth, ApiBody, ApiConsumes, ApiOperation, ApiTags } from '@nestjs/swagger'
 import { memoryStorage } from 'multer'
@@ -21,12 +21,15 @@ import { PlateRemnantsService } from './plate-remnants'
 // the count REACHES it (files only when it is passed), so parts is MAX_FILES + 1: 500 files pass, 501 get a 400.
 const MAX_FILES = PLATE_NC_MAX_FILES
 const MAX_BYTES = PLATE_NC_MAX_BYTES
+/** POST /nest runs at once per instance (CPP-T01 security #6). A run keeps a CPU busy for seconds; a third gets 429. */
+export const NEST_MAX_RUNNING = 2
 
 @ApiTags('cutting-plan-test')
 @ApiBearerAuth()
 @UseGuards(JwtAuthGuard, PermissionGuard)
 @Controller('cutting-plan-test/plate')
 export class CuttingPlanPlateTestController {
+  private nestRunning = 0 // in-process only: Cloud Run instances do not share it
   constructor(private readonly svc: CuttingPlanPlateTestService, private readonly bom: PlateBomService, private readonly sizes: PlateSizesService, private readonly baseline: PlateBaselineService, private readonly sp: PlateSpService, private readonly storedNc: PlateStoredNcService, private readonly remnants: PlateRemnantsService) {}
 
   @Post('parse')
@@ -107,7 +110,13 @@ export class CuttingPlanPlateTestController {
   @HttpCode(200)
   @RequiresPermission('cutting-plan', 'view')
   @ApiOperation({ summary: 'CP-Plate-Test: nest one grade + thickness group on its checked stock sizes (least plate area) — nothing is stored' })
-  nest(@Body() dto: PlateNestDto) {
-    return this.svc.nest(dto)
+  async nest(@Body() dto: PlateNestDto) {
+    if (this.nestRunning >= NEST_MAX_RUNNING) throw new HttpException('Nesting is busy, try again', HttpStatus.TOO_MANY_REQUESTS)
+    this.nestRunning++
+    try {
+      return await this.svc.nest(dto)
+    } finally {
+      this.nestRunning--
+    }
   }
 }

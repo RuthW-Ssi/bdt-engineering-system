@@ -319,3 +319,30 @@ describe('CuttingPlanPlateTestController remnants (CPP-ST-057)', () => {
     expect(res.status).toBe(200)
   })
 })
+
+// CPP-T01 security #6: at most NEST_MAX_RUNNING (2) nest runs at once per instance; one more gets 429, a slot frees when a run ends
+describe('POST nest: concurrent runs per instance', () => {
+  it('a 3rd run while 2 are busy → 429 "Nesting is busy, try again"; after one ends a new run starts; a failed run frees its slot', async () => {
+    const { NEST_MAX_RUNNING } = require('./cutting-plan-plate-test.controller')
+    expect(NEST_MAX_RUNNING).toBe(2)
+    const ends: (() => void)[] = []
+    const svc = { nest: jest.fn(() => new Promise(res => ends.push(() => res({ ok: true })))) }
+    const ctl = new CuttingPlanPlateTestController(svc as never, {} as never, {} as never, {} as never, {} as never, {} as never, {} as never)
+    const a = ctl.nest({} as never)
+    const b = ctl.nest({} as never)
+    await expect(ctl.nest({} as never)).rejects.toMatchObject({ status: 429, message: 'Nesting is busy, try again' })
+    expect(svc.nest).toHaveBeenCalledTimes(2)
+    ends[0]()
+    await expect(a).resolves.toEqual({ ok: true })
+    const c = ctl.nest({} as never)
+    expect(svc.nest).toHaveBeenCalledTimes(3)
+    ends[1](); ends[2]()
+    await Promise.all([b, c])
+    svc.nest.mockImplementationOnce(() => Promise.reject(new Error('boom')))
+    await expect(ctl.nest({} as never)).rejects.toThrow('boom')
+    const d = ctl.nest({} as never), e = ctl.nest({} as never) // both slots free again
+    expect(svc.nest).toHaveBeenCalledTimes(6)
+    ends[3](); ends[4]()
+    await Promise.all([d, e])
+  })
+})
