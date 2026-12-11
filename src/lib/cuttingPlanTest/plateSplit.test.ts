@@ -8,7 +8,7 @@ const plate = { no: 1, widthMm: 1000, lengthMm: 2000, repeat: 1, pieces: 3, plat
 const lo = (over: Partial<PlateLeftover> = {}): PlateLeftover => ({
   remnants: [{ no: 1 }, { no: 2 }] as PlateLeftover['remnants'],
   cuts: [{ a: { x: 0, y: 0 }, b: { x: 600, y: 800 }, remnant: 1 }, { a: { x: 0, y: 0 }, b: { x: 0, y: 500 }, remnant: 2 }], // 1,000 + 500 mm
-  remnantAreaM2: 1.2, remnantKg: 0, scrapAreaM2: 0.3, scrapKg: 0, kgPerM2: 0, ...over,
+  remnantAreaM2: 1.2, remnantKg: 0, scrapAreaM2: 0.3, scrapKg: 0, kgPerM2: 0, cutMm: 1500, ...over,
 })
 const cut = (m: string) => ({ A: 400, B: 300 } as Record<string, number>)[m]
 

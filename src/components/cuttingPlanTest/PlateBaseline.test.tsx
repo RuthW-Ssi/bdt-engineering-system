@@ -46,6 +46,7 @@ describe('PlateBaseline card (CPP-ST-006)', () => {
     vi.mocked(api.getPlateBaseline).mockResolvedValue(BASE)
     render(<PlateBaseline groups={[G1]} results={results} />)
     await screen.findByText('90.0%')
+    fireEvent.click(screen.getByRole('button', { name: /Compare with uploaded plates/ })) // layout C: folded; a tooltip shows only when open
     fireEvent.mouseEnter(screen.getByLabelText('About uploaded plates'))
     expect(screen.getByRole('tooltip').textContent).toBe(BASELINE_TIP)
     expect(BASELINE_TIP).toContain('include remnant-size plates')
@@ -58,7 +59,8 @@ describe('PlateBaseline card (CPP-ST-006)', () => {
   it('loading shows Reading uploaded plates…, our figure at once', () => {
     vi.mocked(api.getPlateBaseline).mockReturnValue(new Promise(() => {}))
     render(<PlateBaseline groups={[G1]} results={results} />)
-    expect(screen.getByText('Reading uploaded plates…')).toBeTruthy()
+    expect(screen.getByTestId('plate-baseline-summary').textContent).toBe('Reading uploaded plates…') // layout C: the folded line says it too
+    expect(screen.getAllByText('Reading uploaded plates…')).toHaveLength(2)
     expect(screen.getAllByText('75.0%').length).toBe(1)
   })
 

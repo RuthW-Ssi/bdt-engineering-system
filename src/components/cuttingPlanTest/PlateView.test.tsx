@@ -41,28 +41,35 @@ const result = (lo: PlateLeftover[] = LO.def): PlateNestResult => ({
 })
 // CPP-ST-031: cut length per piece (mm) of the three marks, for Loss
 const CUT = new Map([['A-1', 1400], ['B-2', 1200], ['C-3', 540]])
-const view = (results: Record<string, GroupRun>) => <PlateResult groups={[GROUP]} results={results} running={null} blockers={[]} geometry={GEO} cutMm={CUT} onRun={() => {}} />
+const view = (results: Record<string, GroupRun>) => <PlateResult groups={[GROUP]} results={results} running={null} geometry={GEO} cutMm={CUT} />
 const setup = () => {
   const res = result()
   const utils = render(view({ [K]: { result: res } }))
   return { ...utils, res }
 }
-const row = (no: number) => screen.getByTestId(`plate-HY370-12-${no}`)
-const openView = (no: number) => screen.queryByTestId(`plate-view-HY370-12-${no}`)
+// layout C (Tao 2026-12-11): a group row opens to its plate rows; [View] opens one plate in a dialog (one at a time)
+const groupRow = (tag = 'HY370-12') => screen.getByTestId(`result-group-${tag}`)
+const openGroup = (tag = 'HY370-12') => { if (groupRow(tag).getAttribute('aria-expanded') !== 'true') fireEvent.click(groupRow(tag)) }
+const row = (no: number, tag = 'HY370-12') => { openGroup(tag); return screen.getByTestId(`plate-${tag}-${no}`) }
+const openPlate = (no: number, tag = 'HY370-12') => { openGroup(tag); fireEvent.click(screen.getByTestId(`view-${tag}-${no}`)) }
+const openView = (no: number) => screen.queryByRole('dialog', { name: new RegExp(`^Plate ${no} · `) }) as HTMLElement | null
 
 describe('PlateView (CPP-ST-005)', () => {
   it('closed by default: no plate view, no SVG', () => {
     setup()
-    expect(row(1).getAttribute('aria-expanded')).toBe('false')
+    expect(groupRow().getAttribute('aria-expanded')).toBe('false') // layout C: the group is folded, its plate rows hidden
+    expect(screen.queryByTestId('plate-HY370-12-1')).toBeNull()
+    openGroup()
+    expect(row(1)).toBeTruthy()
+    expect(screen.queryByRole('dialog')).toBeNull()
     expect(document.querySelector('svg[data-testid=plate-svg]')).toBeNull()
   })
 
-  it('a click on a plate row opens the view right under it: plate, band inset by margin + kerf, one path per placement', () => {
+  it('View on a plate row opens the plate in a dialog: plate, band inset by margin + kerf, one path per placement', () => {
     setup()
-    fireEvent.click(row(1))
-    expect(row(1).getAttribute('aria-expanded')).toBe('true')
+    openPlate(1)
     const pv = openView(1)!
-    expect(row(1).nextElementSibling).toBe(pv)
+    expect(pv.getAttribute('aria-label')).toBe('Plate 1 · HY370 · 12 mm')
     const plate = within(pv).getByTestId('plate-rect')
     expect([plate.getAttribute('width'), plate.getAttribute('height')]).toEqual(['6000', '1524'])
     const inner = within(pv).getByTestId('plate-band-inner')
@@ -85,42 +92,47 @@ describe('PlateView (CPP-ST-005)', () => {
     const res = result()
     res.plates[0] = { ...res.plates[0], marginMm: 2 }
     render(view({ [K]: { result: res } }))
-    fireEvent.click(row(1))
+    openPlate(1)
     const pv = openView(1)!
     expect(within(pv).getByTestId('plate-band-inner').getAttribute('x')).toBe('5') // 2 + kerf 3
     expect(within(pv).getByText('Edge margin 2 mm (this size) + kerf 3 mm')).toBeTruthy()
-    fireEvent.click(row(2))
+    openPlate(2)
     expect(within(openView(2)!).getByText('Edge margin 10 mm + kerf 3 mm')).toBeTruthy()
   })
 
   it('CPP-ST-054 AC5: each thickness group legend shows its own edge margin and kerf', () => {
     const r12 = { ...result(), marginMm: 5, kerfMm: 10 }
     const r16 = { ...result(), grade: 'SM520', thicknessMm: 16, marginMm: 0, kerfMm: 15 }
-    render(<PlateResult groups={[GROUP, { grade: 'SM520', thicknessMm: 16, pieces: 7 }]} results={{ [K]: { result: r12 }, 'SM520|16': { result: r16 } }} running={null} blockers={[]} geometry={GEO} cutMm={CUT} onRun={() => {}} />)
-    fireEvent.click(row(1))
+    render(<PlateResult groups={[GROUP, { grade: 'SM520', thicknessMm: 16, pieces: 7 }]} results={{ [K]: { result: r12 }, 'SM520|16': { result: r16 } }} running={null} geometry={GEO} cutMm={CUT} />)
+    openPlate(1)
     expect(within(openView(1)!).getByText('Edge margin 5 mm + kerf 10 mm')).toBeTruthy()
-    fireEvent.click(screen.getByTestId('plate-SM520-16-1'))
-    expect(within(screen.getByTestId('plate-view-SM520-16-1')).getByText('Edge margin 0 mm + kerf 15 mm')).toBeTruthy()
+    openPlate(1, 'SM520-16')
+    expect(within(screen.getByRole('dialog', { name: 'Plate 1 · SM520 · 16 mm' })).getByText('Edge margin 0 mm + kerf 15 mm')).toBeTruthy()
   })
 
-  it('several open at once, each under its own row; Close or the row closes one, the other stays', () => {
+  it('one plate at a time: View on another plate replaces it; Close, Esc or a click outside closes it; Enter / Space on the group row folds it', () => {
     setup()
-    fireEvent.click(row(1))
-    fireEvent.click(row(2))
-    expect(openView(1)).toBeTruthy()
-    expect(row(2).nextElementSibling).toBe(openView(2))
-    fireEvent.click(within(openView(1)!).getByRole('button', { name: 'Close' }))
+    openPlate(1)
+    openPlate(2)
     expect(openView(1)).toBeNull()
     expect(openView(2)).toBeTruthy()
-    fireEvent.keyDown(row(2), { key: 'Enter' })
-    expect(openView(2)).toBeNull()
-    fireEvent.keyDown(row(2), { key: ' ' })
-    expect(openView(2)).toBeTruthy()
+    fireEvent.click(within(openView(2)!).getByRole('button', { name: 'Close' }))
+    expect(screen.queryByRole('dialog')).toBeNull()
+    openPlate(1)
+    fireEvent.keyDown(document, { key: 'Escape' })
+    expect(screen.queryByRole('dialog')).toBeNull()
+    openPlate(1)
+    fireEvent.click(screen.getByTestId('plate-view-dialog'))
+    expect(screen.queryByRole('dialog')).toBeNull()
+    fireEvent.keyDown(groupRow(), { key: 'Enter' })
+    expect(screen.queryByTestId('plate-HY370-12-1')).toBeNull()
+    fireEvent.keyDown(groupRow(), { key: ' ' })
+    expect(screen.getByTestId('plate-HY370-12-1')).toBeTruthy()
   })
 
   it('hover a piece: its table row is selected and the info line shows mark, size, pcs and turn', () => {
     setup()
-    fireEvent.click(row(1))
+    openPlate(1)
     const pv = openView(1)!
     const info = within(pv).getByTestId('plate-info')
     expect(info.textContent).toBe('Hover or click a part to see its mark and size')
@@ -134,8 +146,8 @@ describe('PlateView (CPP-ST-005)', () => {
   })
 
   it('CPP-ST-035: a squared-up part says so on the info line, with the nester turn after it; Size (mm) has its ⓘ', () => {
-    render(<PlateResult groups={[GROUP]} results={{ [K]: { result: result() } }} running={null} blockers={[]} geometry={GEO} turnDeg={new Map([['B-2', -4.289918]])} onRun={() => {}} />)
-    fireEvent.click(row(1))
+    render(<PlateResult groups={[GROUP]} results={{ [K]: { result: result() } }} running={null} geometry={GEO} turnDeg={new Map([['B-2', -4.289918]])} />)
+    openPlate(1)
     const pv = openView(1)!
     fireEvent.mouseEnter(within(pv).getByTestId('part-B-2-2'))
     expect(within(pv).getByTestId('plate-info').textContent).toBe('B-2 · 300 × 300 mm · 1 pcs on this plate · squared 4.3° · turned 90°')
@@ -148,7 +160,7 @@ describe('PlateView (CPP-ST-005)', () => {
 
   it('hover a table row lights every piece of that mark; a click pins it; click again, empty plate or Esc unpins', () => {
     setup()
-    fireEvent.click(row(1))
+    openPlate(1)
     const pv = openView(1)!
     const fills = () => within(pv).getAllByTestId(/^part-/).map(p => p.getAttribute('fill'))
     const steel = 'var(--color-steel-100)'
@@ -170,12 +182,12 @@ describe('PlateView (CPP-ST-005)', () => {
     fireEvent.keyDown(a1, { key: 'Enter' })
     expect(a1.getAttribute('aria-selected')).toBe('true')
     fireEvent.keyDown(document, { key: 'Escape' })
-    expect(a1.getAttribute('aria-selected')).toBe('false')
+    expect(screen.queryByRole('dialog')).toBeNull() // layout C: Esc closes the plate dialog (the pin goes with it)
   })
 
   it('part table: mark, pcs on this plate, unturned size, natural order; pcs add up to the plate pieces and placements', () => {
     const { res } = setup()
-    fireEvent.click(row(1))
+    openPlate(1)
     const t = within(openView(1)!).getByTestId('plate-parts-table')
     const body = within(t).getAllByRole('row').slice(1, -1).map(r => r.textContent)
     expect(body).toEqual(['A-12480 × 200', 'B-21300 × 300'])
@@ -187,7 +199,7 @@ describe('PlateView (CPP-ST-005)', () => {
 
   it('a repeat row: one drawing, the "× 3 plates, same layout" pill and the per-plate caption', () => {
     setup()
-    fireEvent.click(row(2))
+    openPlate(2)
     const pv = openView(2)!
     expect(within(pv).getByTestId('plate-repeat').textContent).toBe('× 3 plates, same layout')
     expect(within(pv).getAllByTestId('plate-svg')).toHaveLength(1)
@@ -197,7 +209,7 @@ describe('PlateView (CPP-ST-005)', () => {
 
   it('a placement with no outline in the parse: dashed box and a note, the rest still drawn', () => {
     setup()
-    fireEvent.click(row(2))
+    openPlate(2)
     const pv = openView(2)!
     expect(within(pv).getByTestId('plate-missing').textContent).toBe('No outline for C-3: drawn as its box')
     const c3 = within(pv).getByTestId('part-C-3-1')
@@ -210,7 +222,7 @@ describe('PlateView (CPP-ST-005)', () => {
     const res = result()
     res.plates[0].placements.push({ mark: 'ZZ', x: 0, y: 0, rotation: 0 })
     render(view({ [K]: { result: res } }))
-    fireEvent.click(row(1))
+    openPlate(1)
     const pv = openView(1)!
     expect(within(pv).getByTestId('plate-draw-error').textContent).toBe('Could not draw this plate.')
     expect(within(pv).queryByTestId('plate-svg')).toBeNull()
@@ -220,7 +232,7 @@ describe('PlateView (CPP-ST-005)', () => {
 
   it('a cleared group result closes its views; a new result for the group opens closed', () => {
     const { rerender, res } = setup()
-    fireEvent.click(row(1))
+    openPlate(1)
     expect(openView(1)).toBeTruthy()
     rerender(view({ [K]: { result: res } })) // same result (e.g. while another group re-runs): stays open
     expect(openView(1)).toBeTruthy()
@@ -228,14 +240,13 @@ describe('PlateView (CPP-ST-005)', () => {
     expect(openView(1)).toBeNull()
     rerender(view({ [K]: { result: result() } }))
     expect(openView(1)).toBeNull()
-    expect(row(1).getAttribute('aria-expanded')).toBe('false')
   })
 
   describe('remnants, scrap-of-cut lines, planned path (CPP-ST-012, ST-014, CPP-D-26..28)', () => {
     // plate 1: A-1 x2 up to x 493, B-2 turned at 510..810 x 13..313. Clearance = gap 18 + kerf 3 = 21 mm.
     it('the strip beyond the parts and the empty corner above B-2 are drawn as remnants with their cut lines; table and stats', () => {
       setup()
-      fireEvent.click(row(1))
+      openPlate(1)
       const pv = openView(1)!
       const rem = within(pv).getAllByTestId(/^remnant-\d/)
       expect(rem.map(r => [r.getAttribute('data-shape'), r.getAttribute('fill')])).toEqual([['rectangle', 'var(--color-green-50)'], ['rectangle', 'var(--color-green-50)']])
@@ -254,15 +265,14 @@ describe('PlateView (CPP-ST-005)', () => {
       expect(stats).toContain('Steel used0.89 m² · 84 kg')
       fireEvent.mouseEnter(within(pv).getByLabelText('About steel used'))
       expect(screen.getByRole('tooltip').textContent).toBe('Plate area minus kept remnants (≥ 0.4 m², ≥ 106 × 1,000 mm)')
-      // the plate row: sizes per plate, area and weight; the group total adds them
-      expect(within(row(1)).getByTestId('remnants-HY370-12-1').textContent).toBe('1,524 × 5,169314 × 1,190')
-      expect(within(row(1)).getByTestId('split-remnants-HY370-12-1').textContent).toBe('8.25 m²90.2%')
-      expect(screen.getByTestId('result-total-remnant').textContent).toMatch(/^\d+\.\d\d m²\d+\.\d%$/)
+      // layout C: the group's Total row counts the remnants of all its plates: 2 on plate 1 + 2 x 3 on plate 2 = 8
+      fireEvent.click(within(pv).getByRole('button', { name: 'Close' }))
+      expect(screen.getByTestId('result-total-machine-HY370-12').textContent).toContain('8 remnants')
     })
 
     it('two toggles like the legacy viewer, both off by default: rapids + pierces + arrows on one, the cut path on the other', () => {
       setup()
-      fireEvent.click(row(1))
+      openPlate(1)
       const pv = openView(1)!
       expect(within(pv).queryByTestId('cut-path')).toBeNull()
       expect(within(pv).queryByTestId('path-summary')).toBeNull()
@@ -300,7 +310,7 @@ describe('PlateView (CPP-ST-005)', () => {
 
     it('with the path on, hover and pin still work (the path takes no clicks) and the ⓘ says it is not the NC program', () => {
       setup()
-      fireEvent.click(row(1))
+      openPlate(1)
       const pv = openView(1)!
       fireEvent.click(within(pv).getByTestId('show-cut'))
       fireEvent.click(within(pv).getByTestId('show-rapids'))
@@ -315,10 +325,10 @@ describe('PlateView (CPP-ST-005)', () => {
     it('machine time (CPP-D-34 / D-36): "–" with no values; with the 12 mm values cut + rapid + pierce; marking adds its own line', () => {
       const res = result() // one result object: the view stays open across the rerenders
       const { rerender } = render(view({ [K]: { result: res } }))
-      fireEvent.click(row(1))
+      openPlate(1)
       expect(within(openView(1)!).getByTestId('plate-time').textContent).toBe('Machine time –· enter cut feed, rapid feed and pierce for 12 mm')
       const m12 = { cutFeedMmMin: 2200, rapidFeedMmMin: 10000, pierceMin: 0.1 }
-      const withMachine = (marking: boolean) => <PlateResult groups={[GROUP]} results={{ [K]: { result: res } }} running={null} blockers={[]} geometry={GEO} machine={{ byThickness: { 12: m12 }, marking }} onRun={() => {}} />
+      const withMachine = (marking: boolean) => <PlateResult groups={[GROUP]} results={{ [K]: { result: res } }} running={null} geometry={GEO} machine={{ byThickness: { 12: m12 }, marking }} />
       rerender(withMachine(false))
       const text = () => within(openView(1)!).getByTestId('plate-time').textContent!
       expect(text()).toMatch(/^Machine time [\d.]+ min· cut [\d.]+ · rapid [\d.]+ · pierce 1\.1 min \(planned, per plate\)$/) // 11 pierces x 0.1
@@ -335,8 +345,8 @@ describe('PlateView (CPP-ST-005)', () => {
     })
 
     it('a remnant value from the run settings is used: min long side 7,000 (longer than the plate) leaves only scrap', () => {
-      render(<PlateResult groups={[GROUP]} results={{ [K]: { result: result(LO.long) } }} running={null} blockers={[]} geometry={GEO} cutMm={CUT} onRun={() => {}} />)
-      fireEvent.click(row(1))
+      render(<PlateResult groups={[GROUP]} results={{ [K]: { result: result(LO.long) } }} running={null} geometry={GEO} cutMm={CUT} />)
+      openPlate(1)
       const pv = openView(1)!
       expect(within(pv).queryAllByTestId(/^remnant-\d/)).toHaveLength(0)
       expect(within(pv).queryAllByTestId('cut-line')).toHaveLength(0)
@@ -347,12 +357,12 @@ describe('PlateView (CPP-ST-005)', () => {
 
   it('colours are theme tokens only: no # or rgb in style, fill or stroke', () => {
     setup()
-    fireEvent.click(row(1))
-    fireEvent.click(row(2))
-    for (const no of [1, 2]) for (const id of ['show-rapids', 'show-cut']) fireEvent.click(within(openView(no)!).getByTestId(id)) // path colours too
-    // the cut path, rapids and pierces use the legacy viewer's palette on purpose (Tao 2026-12-02); everything else is a token
+    // the cut path, rapids and pierces use the legacy viewer's palette on purpose (Tao 2026-12-02); everything else is a token.
+    // The dialog's dark backdrop (rgba) is outside the dialog element and left for now (designer, 2026-12-11).
     const legacy = new Set([COLORS.rapid, COLORS.cut])
     for (const no of [1, 2]) {
+      openPlate(no) // one plate dialog at a time (layout C)
+      for (const id of ['show-rapids', 'show-cut']) fireEvent.click(within(openView(no)!).getByTestId(id)) // path colours too
       for (const el of openView(no)!.querySelectorAll('*')) {
         for (const a of ['style', 'fill', 'stroke']) {
           let val = el.getAttribute(a) ?? ''
@@ -373,7 +383,7 @@ describe('PlateView (CPP-ST-005)', () => {
     it('1,000 px wide: every piece gets its label, at its own place, in the unflipped group', () => {
       drawnAt(1000, 1000)
       setup()
-      fireEvent.click(row(1))
+      openPlate(1)
       const pv = openView(1)!
       expect(labels(pv)).toEqual(['A-1', 'A-1', 'B-2'])
       const a = pv.querySelector('svg text')!
@@ -382,7 +392,7 @@ describe('PlateView (CPP-ST-005)', () => {
     it('100 px wide: no label fits, so none is drawn (none can overlap); zoomed in, the labels come back, none under 8 px', () => {
       drawnAt(100, 1000) // 0.016 px/mm: A-1 is 7.7 x 3.2 px
       setup()
-      fireEvent.click(row(1))
+      openPlate(1)
       const pv = openView(1)!
       expect(labels(pv)).toEqual([])
       for (let i = 0; i < 20; i++) fireEvent.click(within(pv).getByLabelText('Zoom in'))
@@ -396,7 +406,7 @@ describe('PlateView (CPP-ST-005)', () => {
     it('a tall piece is turned -90 degrees; a long one is not', () => {
       drawnAt(1000, 1000)
       setup()
-      fireEvent.click(row(1))
+      openPlate(1)
       const ts = [...openView(1)!.querySelectorAll('svg text')].filter(t => !t.textContent!.endsWith(' mm') && !/^R\d+$/.test(t.textContent!))
       for (const t of ts) {
         const tr = t.getAttribute('transform')
@@ -406,7 +416,7 @@ describe('PlateView (CPP-ST-005)', () => {
     it('zoom in and out with the wheel (on the drawing only) and the buttons; Fit shows the whole plate again', () => {
       drawnAt(1000, 300)
       setup()
-      fireEvent.click(row(1))
+      openPlate(1)
       const pv = openView(1)!
       const svg = within(pv).getByTestId('plate-svg')
       const pct = () => within(pv).getByTestId('plate-zoom-pct').textContent
@@ -430,7 +440,7 @@ describe('PlateView (CPP-ST-005)', () => {
     it('zoomed: hover and click still light the right part and its row; a drag pans and does not pin', () => {
       drawnAt(1000, 300)
       setup()
-      fireEvent.click(row(1))
+      openPlate(1)
       const pv = openView(1)!
       const svg = within(pv).getByTestId('plate-svg')
       for (let i = 0; i < 6; i++) fireEvent.click(within(pv).getByLabelText('Zoom in'))
@@ -457,24 +467,24 @@ describe('PlateView (CPP-ST-005)', () => {
     })
     it('a new view starts at Fit: Close and open again resets the zoom', () => {
       setup()
-      fireEvent.click(row(1))
+      openPlate(1)
       fireEvent.click(within(openView(1)!).getByLabelText('Zoom in'))
       expect(within(openView(1)!).getByTestId('plate-zoom-pct').textContent).toBe('125%')
       fireEvent.click(within(openView(1)!).getByRole('button', { name: 'Close' }))
-      fireEvent.click(row(1))
+      openPlate(1)
       expect(within(openView(1)!).getByTestId('plate-zoom-pct').textContent).toBe('100%')
       expect((within(openView(1)!).getByTestId('plate-svg') as unknown as SVGElement).style.minHeight).toBe('240px')
     })
     it('not laid out yet (0 x 0): no labels; hover and the table still name every piece', () => {
       setup()
-      fireEvent.click(row(1))
+      openPlate(1)
       expect(labels(openView(1)!)).toEqual([])
     })
   })
 
   it('% used carries the same tooltip text here and in the result tiles; Yield loss is gone (CPP-ST-031)', () => {
     setup()
-    fireEvent.click(row(1))
+    openPlate(1)
     const pv = openView(1)!
     const tip = (el: HTMLElement) => { fireEvent.mouseEnter(el); const t = screen.getByRole('tooltip').textContent; fireEvent.mouseLeave(el); return t }
     const used = "Parts' area (holes and cut-outs taken off) ÷ whole plate area. Old reports divide by the used part only, so their % is higher."
@@ -486,33 +496,24 @@ describe('PlateView (CPP-ST-005)', () => {
 
   it('the part table is the full width of the detail area, remnant table too', () => {
     setup()
-    fireEvent.click(row(1))
+    openPlate(1)
     const pv = within(openView(1)!)
     expect((pv.getByTestId('plate-parts-table').parentElement as HTMLElement).style.width).toBe('100%')
     expect((pv.getByTestId('plate-parts-table') as HTMLElement).style.width).toBe('100%')
   })
 })
 
-describe('Plates to cut table fits its box (CPP-ST-042)', () => {
-  it('scrolls sideways in its own box with a visible bar; Size column and total labels stay in view; Parts and Remnants wrap', () => {
+describe('Result table fits its box (CPP-ST-042, layout C)', () => {
+  it('scrolls sideways in its own box with a thin bar; a group opens to its plate table with a View button per plate', () => {
     setup()
-    const box = screen.getByTestId('plate-result-scroll')
+    const box = screen.getByTestId('plate-result')
     expect(box.className).toBe('scroll-thin')
     expect(box.style.overflowX).toBe('auto')
-    const size = screen.getByTestId('size-cell-HY370-12-1')
-    expect([size.style.position, size.style.left, size.style.background]).toEqual(['sticky', '0px', 'white'])
-    fireEvent.click(row(1))
-    expect(screen.getByTestId('size-cell-HY370-12-1').style.background).toBe('var(--color-chrome-50)') // opened row
-    expect(within(screen.getByTestId('result-total-HY370-12')).getAllByRole('cell')[0].style.position).toBe('sticky')
-    expect(within(screen.getByTestId('result-total')).getAllByRole('cell')[0].style.position).toBe('sticky')
-    const heads = [...box.querySelector('thead')!.querySelectorAll('tr')[1].querySelectorAll('th')] // the column heads, under the split heading
-    expect(heads[0].style.position).toBe('sticky')
-    expect(heads.map(h => h.style.whiteSpace).slice(1).every(w => w === 'normal')).toBe(true)
+    openGroup()
     const cells = within(row(1)).getAllByRole('cell')
-    expect(cells[2].style.maxWidth).toBe('220px')
-    expect(cells[0].style.padding).toBe('8px 6px')
-    expect(screen.getByTestId('remnants-HY370-12-1').style.maxWidth).toBe('160px')
-    expect(screen.getByTestId('remnants-HY370-12-1').style.whiteSpace).toBe('')
+    expect(cells.map(c => c.textContent)).toEqual(['1', '1,524 × 6,000', '1', '3', '2.1%', expect.stringMatching(/m²/), 'View'])
+    expect(screen.getByTestId('size-cell-HY370-12-1').style.whiteSpace).toBe('nowrap')
+    expect(screen.getByRole('button', { name: 'View plate 1 of HY370 · 12 mm' })).toBeTruthy()
   })
 })
 
@@ -524,8 +525,11 @@ describe('PlateResult lows (fix round 2026-12-01)', () => {
   it('a group whose marks are all too big: "No plates", the too-big text larger; the grand total says what it excludes', () => {
     render(view({ [K]: { result: allBig() } }))
     expect(screen.getByTestId('result-group-sum-HY370-12').textContent).toBe('No plates')
-    expect(screen.getByTestId('too-big-HY370-12').querySelector('td')!.style.fontSize).toBe('13px')
-    expect(screen.getByTestId('result-total').textContent).toContain('1 group · excludes 5 pcs too big')
+    expect(screen.getByTestId('not-nested-HY370-12').textContent).toBe('5 pcs')
+    openGroup()
+    expect(screen.getByTestId('too-big-HY370-12').style.fontSize).toBe('13px') // no plate table above it: larger
+    expect(screen.getByTestId('plate-result-totals').textContent).toContain('5 pieces too big for the plates')
+    expect(within(screen.getByTestId('result-total')).getAllByRole('cell').at(-1)!.textContent).toBe('5 pcs')
   })
   it('no too-big pieces: the grand total has no "excludes"', () => {
     setup()
@@ -534,8 +538,9 @@ describe('PlateResult lows (fix round 2026-12-01)', () => {
   it('a partial plan (time limit): the group says how many pieces were not placed, and the tile counts them', () => {
     const r = { ...result(), cutShort: true, unplaced: [{ mark: 'C-3', qty: 3 }] }
     // the card counts the job's pieces (CPP-ST-036): the group holds 9 placed + 3 left off
-    render(<PlateResult groups={[{ ...GROUP, pieces: 12 }]} results={{ [K]: { result: r } }} running={null} blockers={[]} geometry={GEO} onRun={() => {}} />)
+    render(<PlateResult groups={[{ ...GROUP, pieces: 12 }]} results={{ [K]: { result: r } }} running={null} geometry={GEO} />)
     expect(screen.getByTestId(`incomplete-${K}`).textContent).toBe('Plan incomplete')
+    openGroup()
     expect(screen.getByTestId('unplaced-list-HY370-12').textContent).toContain('Stopped at the time limit:')
     expect(screen.getByTestId('plate-result-totals').textContent).toContain('9 of 12')
     expect(screen.getByTestId('plate-result-totals').textContent).toContain('3 not placed (time limit)')
@@ -543,45 +548,41 @@ describe('PlateResult lows (fix round 2026-12-01)', () => {
 })
 
 describe('Split of plate area (CPP-ST-031) and mode in the header (CPP-ST-032)', () => {
-  it('table: Parts / Remnants (reusable) / Scrap / Loss in m² over %, % used kept, Yield loss gone, Remnants (mm), Machine time last, header names the mode', () => {
+  it('table (layout C): Group / Plates / % used / Steel used / Remnants / Not nested; the header names the mode; the split adds up to the plate area', () => {
     setup()
-    const heads = [...screen.getByTestId('plate-result-scroll').querySelectorAll('thead tr')[1].querySelectorAll('th')].map(h => h.textContent)
-    expect(heads).toEqual(['Size (mm)', 'Plates', 'Parts on each plate', 'Pcs', 'Plate area (m²)', '% used', 'Parts', 'Remnants (reusable)', 'Scrap', 'Loss', 'Steel used', 'Remnants (mm)', 'Machine time'])
-    expect(screen.getByTestId('split-head').textContent).toBe('Split of plate area: m² and % of plate area')
-    expect(screen.getByTestId('plate-result').textContent).toContain('Plates to cut · Most parts · 1 group')
-    expect(screen.getByTestId('result-mode').style.fontWeight).toBe('600')
-    // plate 1: the four add up to the plate (9.144 m²); the group total adds the plates (x repeat 3 on plate 2)
-    const cell = (k: string) => Number(screen.getByTestId(`split-${k}-HY370-12-1`).textContent!.match(/^([\d.]+) m²/)![1])
-    expect(cell('parts') + cell('remnants') + cell('scrap') + cell('loss')).toBeCloseTo(9.144, 1)
-    const t = (k: string) => Number(screen.getByTestId(k).textContent!.match(/^([\d.]+) m²/)![1])
-    expect(t('result-total-parts') + t('result-total-remnant') + t('result-total-scrap') + t('result-total-loss')).toBeCloseTo(35.784, 1)
-    expect(screen.getByTestId('result-total-parts').textContent).toMatch(/^0\.46 m²1\.3%$/)
+    const heads = [...screen.getByTestId('plate-result').querySelectorAll('thead th')].map(h => h.textContent)
+    expect(heads).toEqual(['Group', 'Plates', '% used', 'Steel used', 'Remnants', 'Not nested'])
+    expect(screen.getByTestId('result-mode').textContent).toBe('Most parts')
+    // the four parts of the split add up to the plate area of the job (x repeat 3 on plate 2)
+    const m2 = (k: string) => Number(screen.getByTestId(`split-legend-${k}`).textContent!.match(/([\d.]+) m²/)![1])
+    expect(m2('parts') + m2('remnants') + m2('scrap') + m2('loss')).toBeCloseTo(35.784, 1)
+    expect(screen.getByTestId('split-legend-parts').textContent).toMatch(/^Parts0\.46 m²\(1\.3%\)$/)
   })
 
-  it('tiles: Plates | Pieces placed | Plate area | % used, then one Split card with a bar and a legend; nothing says Yield loss', () => {
+  it('summary line: mode, plates, pieces, % used, remnants; then one split bar with a legend; nothing says Yield loss', () => {
     setup()
-    const tiles = within(screen.getByTestId('plate-result-totals'))
-    expect(['Plates', 'Pieces placed', 'Plate area', '% used'].every(l => tiles.getAllByText(l).length > 0)).toBe(true)
-    expect(tiles.queryByText('Remnant')).toBeNull()
+    const head = screen.getByTestId('plate-result-totals').textContent! // layout C: one summary line, no tiles
+    expect(head).toMatch(/^ResultMost parts· 4 plates· 9 of \d+ pcs· 1\.3% used/)
+    expect(head).toContain('· 8 remnants')
+    expect(head).not.toContain('Yield loss')
     const card = screen.getByTestId('plate-result-split')
     expect(within(card).getByTestId('split-legend-parts').textContent).toMatch(/^Parts0\.46 m²\(1\.3%\)$/)
     expect(within(card).getByTestId('split-legend-remnants').textContent).toMatch(/^Remnants \(reusable\)\d+\.\d\d m²\(\d+\.\d%\)$/)
     expect(within(card).getByTestId('split-bar').style.height).toBe('14px')
     expect(within(card).getByTestId('split-seg-parts').style.background).toBe('var(--color-steel-600)')
     expect(within(card).getByTestId('split-seg-remnants').style.background).toBe('var(--color-green-600)')
-    expect(card.textContent).toMatch(/\d+ remnants$/)
   })
 
   it('a part of the split at 0 m² keeps its legend line but gets no bar segment; with no cut lengths only Parts shows, the rest is "-"', () => {
-    const { unmount } = render(<PlateResult groups={[GROUP]} results={{ [K]: { result: result(LO.long) } }} running={null} blockers={[]} geometry={GEO} cutMm={CUT} onRun={() => {}} />)
+    const { unmount } = render(<PlateResult groups={[GROUP]} results={{ [K]: { result: result(LO.long) } }} running={null} geometry={GEO} cutMm={CUT} />)
     expect(screen.getByTestId('split-legend-remnants').textContent).toBe('Remnants (reusable)0.00 m²(0.0%)')
     expect(screen.queryByTestId('split-seg-remnants')).toBeNull()
     expect(screen.getByTestId('split-seg-scrap')).toBeTruthy()
     unmount()
-    render(<PlateResult groups={[GROUP]} results={{ [K]: { result: result() } }} running={null} blockers={[]} geometry={GEO} onRun={() => {}} />)
+    render(<PlateResult groups={[GROUP]} results={{ [K]: { result: result() } }} running={null} geometry={GEO} />)
     expect(screen.getByTestId('split-legend-parts').textContent).toMatch(/^Parts0\.46/)
     expect(screen.getByTestId('split-legend-scrap').textContent).toBe('Scrap-')
-    expect(screen.getByTestId('result-total-loss').textContent).toBe('-')
+    expect(screen.getByTestId('split-legend-loss').textContent).toBe('Loss-')
   })
 })
 
@@ -600,9 +601,9 @@ describe('PlateView pairs (CPP-ST-048)', () => {
   })
   it('draws 4 part paths at their own places and shows "paired" on hover', () => {
     const geo = new Map<string, Geometry>([['TRAP', { outer: TRAP, inner: [], holes: [] }]])
-    render(<PlateResult groups={[{ grade: 'HY370', thicknessMm: 12, pieces: 4 }]} results={{ [K]: { result: res() } }} running={null} blockers={[]} geometry={geo} cutMm={new Map([['TRAP', 2000]])} onRun={() => {}} />)
-    fireEvent.click(screen.getByTestId('plate-HY370-12-1'))
-    const pv = screen.getByTestId('plate-view-HY370-12-1')
+    render(<PlateResult groups={[{ grade: 'HY370', thicknessMm: 12, pieces: 4 }]} results={{ [K]: { result: res() } }} running={null} geometry={geo} cutMm={new Map([['TRAP', 2000]])} />)
+    openPlate(1)
+    const pv = openView(1)!
     const pieces = within(pv).getAllByTestId(/^part-/)
     expect(pieces).toHaveLength(4)
     expect(pieces.map(p => p.getAttribute('transform'))).toEqual(['translate(10 10)', 'translate(624.48 10)', 'translate(10 420)', 'translate(624.48 420)'])

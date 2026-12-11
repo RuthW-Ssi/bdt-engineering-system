@@ -44,6 +44,15 @@ const pickZone = async (zoneId = 70) => {
   fireEvent.change(screen.getByLabelText('Zone'), { target: { value: String(zoneId) } })
 }
 
+// layout C (Tao 2026-12-11): the warnings, Parts, Setup and each result group are folded until opened
+const openWarnings = () => { const t = screen.queryByTestId('warnings-toggle'); if (t && t.getAttribute('aria-expanded') !== 'true') fireEvent.click(t) }
+const warnings = () => { openWarnings(); return screen.getByTestId('plate-warnings') }
+const openFold = (id: string) => { const b = within(screen.getByTestId(id)).getAllByRole('button')[0]; if (b.getAttribute('aria-expanded') !== 'true') fireEvent.click(b) }
+const openParts = () => openFold('plate-parts-fold')
+const openSetup = () => openFold('plate-setup-fold')
+const isCleared = (tag: string) => screen.getByTestId(`group-steel-${tag}`).textContent === '-' // layout C: a group with no result shows "-" in its row
+const openResult = (tag: string) => { const r = screen.getByTestId(`result-group-${tag}`); if (r.getAttribute('aria-expanded') !== 'true') fireEvent.click(r) }
+
 const NO_STORED: api.PlateStoredNcResult = { files: 0, parts: [], groups: [], warnings: [], stored: { files: 0, missing: [] } }
 
 // step 2 reads the Plate tab kerf table once (GET only); every test gets an empty table unless it sets one
@@ -75,6 +84,7 @@ describe('PlateTestPanel', { timeout: 30_000 }, () => {
     render(<PlateTestPanel />)
     drop([nc('SP-1.nc1'), nc('SP-2.nc1'), nc('SP-10.nc1'), nc('broken.nc1'), nc('plan.dxf')])
     await screen.findByTestId('plate-parts')
+    openParts()
     expect(read.mock.calls[0][0].map(f => f.name)).toEqual(['SP-1.nc1', 'SP-2.nc1', 'SP-10.nc1', 'broken.nc1'])
 
     const table = screen.getByTestId('plate-parts')
@@ -90,7 +100,7 @@ describe('PlateTestPanel', { timeout: 30_000 }, () => {
     expect(px1.textContent).toContain('1,206')
     expect(within(px1).getAllByRole('cell')[6].textContent).toBe('4.37') // per-piece weight, 2 decimals
 
-    const warn = screen.getByTestId('plate-warnings')
+    const warn = warnings()
     expect(warn.textContent).toContain('Left out: 2 of 5 files')
     expect(warn.textContent).toContain('plan.dxf - Unsupported format .dxf (only .nc1, .nc accepted)')
     expect(warn.textContent).toContain('broken.nc1 - No AK outline - the plate shape is missing')
@@ -102,19 +112,19 @@ describe('PlateTestPanel', { timeout: 30_000 }, () => {
     render(<PlateTestPanel />)
     drop([nc('a.dxf'), new File([new Uint8Array(70 * 1024)], 'big.nc1'), new File([new Uint8Array(70 * 1024)], 'big.dxf')])
     expect(read).not.toHaveBeenCalled()
-    const warn = screen.getByTestId('plate-warnings').textContent
+    const warn = warnings().textContent
     expect(warn).toContain('big.nc1 - File exceeds 16 KB (70 KB)')
     expect(warn).toContain('big.dxf - Unsupported format .dxf') // a wrong type keeps its own reason, even when big
-    expect(screen.getByText('No plate parts read. Check the files listed above.')).toBeTruthy()
+    expect(screen.getByText('No plate parts read. Open the warnings above.')).toBeTruthy() // layout C: the warnings are folded
     expect(screen.queryByTestId('plate-totals')).toBeNull()
   })
 
-  it('only non-plate NC files dropped: nothing listed, so "No plate files found." instead of "Check the files listed above."', async () => {
+  it('only non-plate NC files dropped: nothing listed, so "No plate files found." instead of "Open the warnings above."', async () => {
     vi.spyOn(api, 'readPlateNc').mockResolvedValue({ files: 0, parts: [], groups: [], warnings: [] })
     render(<PlateTestPanel />)
     drop([nc('angle.nc1'), nc('beam.nc1')])
     await waitFor(() => expect(screen.getByText('No plate files found.')).toBeTruthy())
-    expect(screen.queryByText('No plate parts read. Check the files listed above.')).toBeNull()
+    expect(screen.queryByText('No plate parts read. Open the warnings above.')).toBeNull()
     expect(screen.queryByTestId('plate-warnings')).toBeNull()
   })
 
@@ -147,6 +157,7 @@ describe('PlateTestPanel', { timeout: 30_000 }, () => {
     render(<PlateTestPanel />)
     drop([nc('SP-1.nc1')])
     await screen.findByTestId('plate-parts')
+    openParts()
     const tip = (label: string) => {
       fireEvent.mouseEnter(screen.getByLabelText(label))
       const el = screen.getByRole('tooltip')
@@ -173,6 +184,7 @@ describe('PlateTestPanel', { timeout: 30_000 }, () => {
     render(<PlateTestPanel />)
     drop([nc('SP-UW.nc1'), nc('SP-1.nc1')])
     await screen.findByTestId('plate-parts')
+    openParts()
     expect(screen.getByTestId('group-HY370-5').textContent).toBe('HY370 · 5 mm1 part · 24 pcs · -')
     expect(screen.getByTestId('group-HY370-12').textContent).toBe('HY370 · 12 mm1 part · 4 pcs · 17.5 kg')
     const cells = within(screen.getByTestId('part-SP-UW')).getAllByRole('cell').map(td => td.textContent)
@@ -212,6 +224,7 @@ describe('PlateTestPanel', { timeout: 30_000 }, () => {
       render(<PlateTestPanel />)
       drop([nc('SYN-A.nc1')])
       await screen.findByTestId('plate-parts')
+      openParts()
       expect(within(screen.getByTestId('part-SYN-A')).getAllByRole('cell')[3].textContent).toBe('62.86 × 137.58')
       fireEvent.mouseEnter(screen.getByLabelText('About outer size (mm)'))
       expect(screen.getByRole('tooltip').textContent).toBe('Outline box of the part, arcs included: the same box the nesting and the plate view use.')
@@ -243,7 +256,7 @@ describe('PlateTestPanel', { timeout: 30_000 }, () => {
       render(<PlateTestPanel />)
       drop([nc('SYN-0.nc1')])
       await screen.findByTestId('plate-parts')
-      const w = screen.getByTestId('plate-warnings').textContent!
+      const w = warnings().textContent!
       // the 5 mm group: one mark of 999,999 is over both limits; group lines come first
       expect(w).toContain('Over the limit: 1 mark, 2 groups - not nested'
         + 'HY370 · 5 mm: 999,999 pcs is over the limit of 10,000 pcs per group'
@@ -262,7 +275,8 @@ describe('PlateTestPanel', { timeout: 30_000 }, () => {
       render(<PlateTestPanel />)
       drop([nc('SYN-1.nc1')])
       await screen.findByTestId('plate-parts')
-      expect(screen.getByTestId('plate-warnings').textContent).toBe('Over the limit: 1 mark, 1 group - not nested'
+      // layout C: "Run is blocked" (empty kerf table here) comes first in the same warnings box
+      expect(warnings().textContent).toContain('Over the limit: 1 mark, 1 group - not nested'
         + 'HY370 · 12 mm: 10,001 pcs is over the limit of 10,000 pcs per group'
         + 'SYN-1: 10,001 pcs is over the limit of 10,000 pcs per mark')
     })
@@ -281,10 +295,10 @@ describe('PlateTestPanel', { timeout: 30_000 }, () => {
       render(<PlateTestPanel />)
       drop([nc('SYN-0.nc1')])
       await screen.findByTestId('plate-parts')
-      expect(screen.getByTestId('plate-warnings').textContent).toContain('Qty 0: 1 mark - not nestedSYN-0: qty 0 - not nested')
+      expect(warnings().textContent).toContain('Qty 0: 1 mark - not nestedSYN-0: qty 0 - not nested')
       await pickZone()
-      await waitFor(() => expect(screen.getByTestId('plate-warnings').textContent).toContain('SYN-1: 20,000 pcs is over the limit of 10,000 pcs per mark'))
-      const w = screen.getByTestId('plate-warnings').textContent!
+      await waitFor(() => expect(warnings().textContent).toContain('SYN-1: 20,000 pcs is over the limit of 10,000 pcs per mark'))
+      const w = warnings().textContent!
       expect(w).toContain('Over the limit: 1 mark, 1 group - not nested')
       expect(w).toContain('HY370 · 5 mm: 20,004 pcs is over the limit of 10,000 pcs per group')
       expect(w).not.toContain('Qty 0')
@@ -300,7 +314,8 @@ describe('PlateTestPanel', { timeout: 30_000 }, () => {
       ],
       shapes: { rows: 2, pieces: 7 },
     }
-    const status = () => screen.getByTestId('plate-bom-status').textContent
+    // layout C: the stored NC1 line sits in the same status line; this reads the BOM part only
+    const status = () => { const el = screen.getByTestId('plate-bom-status'); return el.textContent!.replace(el.querySelector('[data-testid=plate-stored-nc]')?.textContent ?? '', '') }
 
     it('a zone is read once its project and zone are picked; the zone list waits for the project', async () => {
       const get = vi.spyOn(api, 'getPlateBom').mockResolvedValue(BOM)
@@ -320,11 +335,12 @@ describe('PlateTestPanel', { timeout: 30_000 }, () => {
       await screen.findByTestId('plate-parts')
       await pickZone()
       await waitFor(() => expect(screen.getByTestId('group-HY370-5').textContent).toBe('HY370 · 5 mm1 part · 30 pcs · 54.6 kg'))
+      openParts()
       const sp2 = within(screen.getByTestId('part-SP-2')).getAllByRole('cell')
       expect([sp2[4].textContent, sp2[5].textContent]).toEqual(['24', '30'])
       expect(screen.getByText('BOM qty')).toBeTruthy()
       expect(screen.getByTestId('plate-parts').textContent).toContain('36 pcs') // SP-2 30 + SP-1 4 + SP-10 2 (not in the BOM, NC qty kept)
-      const w = screen.getByTestId('plate-warnings').textContent!
+      const w = warnings().textContent!
       expect(w).toContain('Quantity differs: 1 mark - BOM qty usedSP-2 - NC1 qty 24, BOM qty 30')
       expect(w).toContain('No NC file: 1 mark - not nestedSP-99 - 3 pcs in the BOM')
       expect(w).toContain('Not in the BOM: 1 mark - NC1 qty keptSP-10 - NC1 qty 2')
@@ -333,7 +349,7 @@ describe('PlateTestPanel', { timeout: 30_000 }, () => {
       readNc.mockResolvedValue({ ...RESULT, files: 2, parts: [part('SP-99', 'SS400', 8, 3), part('SP-1', 'HY370', 12, 4)], groups: [] })
       drop([nc('SP-1.nc1')])
       await waitFor(() => expect(screen.queryByTestId('part-SP-2')).toBeNull())
-      const w2 = screen.getByTestId('plate-warnings').textContent!
+      const w2 = warnings().textContent!
       expect(w2).toContain('No NC file: 1 mark - not nestedSP-2 - 30 pcs')
       expect(w2).not.toContain('SP-99')
       expect(w2).not.toContain('Quantity differs')
@@ -341,7 +357,7 @@ describe('PlateTestPanel', { timeout: 30_000 }, () => {
       // no project: back to the NC1 quantities, no BOM warnings
       fireEvent.change(screen.getByLabelText('Project'), { target: { value: '' } })
       expect(status()).toBe('No zone picked: the NC1 quantities are used.')
-      expect(screen.getByTestId('plate-warnings').textContent).toBe('Left out: 1 of 2 filesbroken.nc1 - No AK outline - the plate shape is missing') // only the NC left-out list
+      expect(warnings().textContent).toBe('Left out: 1 of 2 filesbroken.nc1 - No AK outline - the plate shape is missing') // only the NC left-out list
       expect(screen.queryByText('BOM qty')).toBeNull()
     })
 
@@ -383,7 +399,7 @@ describe('PlateTestPanel', { timeout: 30_000 }, () => {
       await pickZone()
       await waitFor(() => expect(document.querySelector('input[type=file]')).not.toBeNull()) // the drop is disabled while the stored files load (CPP-ST-047)
       drop([nc('SP-1.nc1')])
-      await waitFor(() => expect(screen.getByTestId('plate-warnings').textContent).toContain('Quantity differs'))
+      await waitFor(() => expect(warnings().textContent).toContain('Quantity differs'))
       readNc.mockResolvedValue({ files: 0, parts: [], groups: [], warnings: [] })
       drop([nc('SP-1.nc1')])
       await waitFor(() => expect(screen.queryByTestId('plate-parts')).toBeNull())
@@ -413,7 +429,7 @@ describe('PlateTestPanel stored NC1 files', () => {
     expect(get).toHaveBeenCalledWith(7, 70)
     expect(read).not.toHaveBeenCalled()
     expect(within(screen.getByTestId('plate-parts')).getAllByTestId(/^part-/)).toHaveLength(3)
-    expect(line()).toBe("Parts from the 3 NC1 files stored with this zone's BOM.")
+    expect(line()).toBe(' · 3 stored NC1 files') // layout C: a short note after the BOM line
     expect(document.querySelector('input[type=file]')).toBeNull() // CPP-D-90: stored files loaded -> no drop box
     await waitFor(() => expect(screen.getByText('BOM qty')).toBeTruthy())
     await waitFor(() => expect(screen.getByTestId('group-HY370-5').textContent).toContain('30 pcs'))
@@ -437,7 +453,7 @@ describe('PlateTestPanel stored NC1 files', () => {
     render(<PlateTestPanel />)
     await pickZone()
     await screen.findByTestId('plate-parts')
-    expect(screen.getByTestId('plate-warnings').textContent).toContain('Left out: 1 of 4 filesSP-3.nc1 - Stored file is missing')
+    expect(warnings().textContent).toContain('Left out: 1 of 4 filesSP-3.nc1 - Stored file is missing')
     expect(within(screen.getByTestId('plate-parts')).getAllByTestId(/^part-/)).toHaveLength(3)
   })
 
@@ -474,7 +490,7 @@ describe('PlateTestPanel stored NC1 files', () => {
     render(<PlateTestPanel />)
     await pickZone()
     await screen.findByTestId('plate-parts')
-    expect(screen.getByTestId('plate-warnings').textContent).toContain('No stored NC1 file: 2 plate marks - not in the partsSP-8SP-9')
+    expect(warnings().textContent).toContain('No stored NC1 file: 2 plate marks - not in the partsSP-8SP-9')
   })
 
   it('F7 a failed request shows the error line and the drop still works', async () => {
@@ -522,6 +538,7 @@ describe('PlateTestPanel steps 2 and 3', () => {
     render(<PlateTestPanel />)
     drop([nc('SP-1.nc1')])
     await screen.findByTestId('plate-settings')
+    openSetup() // layout C: the Setup section is folded to a summary line
     expand()
   }
   // CPP-ST-060: the value fields sit in Advanced settings (closed unless a value is missing)
@@ -597,18 +614,18 @@ describe('PlateTestPanel steps 2 and 3', () => {
     expect((screen.getByRole('button', { name: /Run nesting/ }) as HTMLButtonElement).disabled).toBe(true)
   })
 
-  it('CPP-ST-060 AC4/AC5: no kerf row for 16 mm: warnings, Run off; a typed kerf 3.2 fills margin and spacing 11.8 and the 16 mm reason goes', async () => {
+  it('CPP-D-122 + L3 2026-12-11: no kerf row for 16 mm: kerf 15, margin 0, spacing 0 are filled; a typed kerf 3.2 works out margin and spacing again: 11.8; a typed margin stays', async () => {
     vi.mocked(cpApi.getKerfs).mockResolvedValue([kerf(5, 2.5), kerf(12, 2.5)])
     await open()
-    await screen.findByText('No kerf in the kerf table for 16 mm: type one')
-    expect(screen.getByTestId('advanced-toggle').getAttribute('aria-expanded')).toBe('true')
-    expect(screen.getByTestId('margin-16-warn').textContent).toBe('Needs kerf first')
-    expect(screen.getByTestId('spacing-16-warn').textContent).toBe('Needs kerf first')
-    expect(screen.getByTestId('run-reason').textContent).toBe('16 mm: enter edge margin, part spacing and kerf')
-    type(screen.getByTestId('kerf-16'), '3.2')
-    expect([screen.getByTestId('margin-16'), screen.getByTestId('spacing-16')].map(e => (e as HTMLInputElement).value)).toEqual(['11.8', '11.8'])
+    await waitFor(() => expect((screen.getByTestId('kerf-16') as HTMLInputElement).value).toBe('15'))
+    expect([screen.getByTestId('margin-16'), screen.getByTestId('spacing-16')].map(e => (e as HTMLInputElement).value)).toEqual(['0', '0'])
     expect(screen.queryByTestId('kerf-16-warn')).toBeNull()
     expect(screen.queryByTestId('run-reason')).toBeNull()
+    type(screen.getByTestId('kerf-16'), '3.2')
+    expect([screen.getByTestId('margin-16'), screen.getByTestId('spacing-16')].map(e => (e as HTMLInputElement).value)).toEqual(['11.8', '11.8'])
+    type(screen.getByTestId('margin-16'), '4')
+    type(screen.getByTestId('kerf-16'), '5')
+    expect([screen.getByTestId('margin-16'), screen.getByTestId('spacing-16')].map(e => (e as HTMLInputElement).value)).toEqual(['4', '10']) // typed margin stays; spacing 15 - 5
   })
 
   it('TC-13: the kerf table is only read: one GET, never a write, even after a kerf is changed', async () => {
@@ -632,8 +649,9 @@ describe('PlateTestPanel steps 2 and 3', () => {
     await open()
     await screen.findByTestId('kerf-error')
     expect(screen.getByTestId('kerf-error').textContent).toBe('Kerf suggestions could not be loaded')
-    const reasons = screen.getByTestId('run-reason').textContent
-    expect(reasons).toBe('5 mm: enter edge margin, part spacing and kerf12 mm: enter edge margin, part spacing and kerf16 mm: enter edge margin, part spacing and kerf')
+    // layout C: the line next to Run shows the first reason; every reason is under the warnings, "Run is blocked"
+    expect(screen.getByTestId('run-reason').textContent).toBe('5 mm: enter edge margin, part spacing and kerf · and 2 more')
+    for (const t of [5, 12, 16]) expect(warnings().textContent).toContain(`${t} mm: enter edge margin, part spacing and kerf`)
     expect((screen.getByRole('button', { name: /Run nesting/ }) as HTMLButtonElement).disabled).toBe(true)
     expect(screen.getAllByText('Needs kerf for 5 mm')).toHaveLength(1)
     for (const t of [5, 12, 16]) { type(screen.getByTestId(`margin-${t}`), '0'); type(screen.getByTestId(`spacing-${t}`), '10'); type(screen.getByTestId(`kerf-${t}`), '0') }
@@ -651,7 +669,7 @@ describe('PlateTestPanel steps 2 and 3', () => {
     fireEvent.change(k, { target: { value: '4' } })
     expect(screen.queryByRole('alert')).toBeNull()
     type(screen.getByTestId('spacing-12'), 'abc')
-    expect((screen.getByTestId('spacing-12') as HTMLInputElement).value).toBe('')
+    expect((screen.getByTestId('spacing-12') as HTMLInputElement).value).toBe('9') // back to the last good value: filled from the typed kerf 3 (ST-060 AC5: 12 - 3)
     type(screen.getByTestId('pierce-12'), '0')
     expect((screen.getByTestId('pierce-12') as HTMLInputElement).value).toBe('0.10')
     expect(screen.getAllByRole('alert').map(a => a.textContent)).toContain('Must be more than 0')
@@ -696,14 +714,17 @@ describe('PlateTestPanel steps 2 and 3', () => {
     expect(nest.mock.calls.map(c => `${c[0].grade}|${c[0].thicknessMm}`)).toEqual(['HY370|5', 'HY370|12', 'SM520|16'])
     expect(nest.mock.calls[0][0]).toMatchObject({ spacingMm: 7.5, marginMm: 12.5, kerfMm: 2.5, stock: [{ widthMm: 1524, lengthMm: 6000 }, { widthMm: 1480, lengthMm: 5900 }] })
     expect(nest.mock.calls[0][0].parts).toEqual([{ mark: 'SP-2', qty: 24, netAreaM2: 0.045, outer: [] }])
-    expect(screen.getByTestId('result-group-HY370-12').textContent).toContain('HY370 · 12 mm: SP-1: the net area is larger than its outline')
-    expect(screen.getByTestId('result-total-HY370-5').textContent).toBe('Total21,524 × 6,000 · 2 plates2418.296.0%1.10 m²6.0%0.00 m²0.0%17.12 m²93.6%0.07 m²0.4%18.29 m²718 kg0 remnants0.0 mincut 0.0 m · rapid 0.0 m0 pierces') // CPP-ST-058: Steel used column, no remnant = the whole plate (18.29 m², 718 kg); no placements in the mock: no remnant; loss = 24 pcs x 1,206.46 mm x kerf 2.5 mm = 0.07 m²; scrap = the rest
-    expect(screen.getByTestId('result-total').textContent).toBe('Total, 2 of 3 groups32 groups2627.174.4%1.19 m²4.4%0.00 m²0.0%25.90 m²95.3%0.08 m²0.3%27.17 m²1,833 kg0 remnants0.0 mincut 0.0 m · rapid 0.0 m0 pierces') // CPP-ST-007: machine time column, no placements = zero
+    expect(screen.getByTestId('error-HY370-12').textContent).toBe('Error')
+    openResult('HY370-12')
+    expect(screen.getByTestId('group-body-HY370-12').textContent).toContain('SP-1: the net area is larger than its outline')
+    openResult('HY370-5')
+    // layout C: the opened group's Total row (stock mix, plates, pcs, % used, steel used with kg, machine time and remnants)
+    expect(screen.getByTestId('result-total-HY370-5').textContent).toBe('Total1,524 × 6,000 · 2 plates2246.0%18.29 m²718 kg0.0 min · 0 remnants')
+    expect(screen.getByTestId('result-total').textContent).toBe('Total, 2 of 3 groups34.4%27.17 m²1,833 kg0-') // job row: plates, % used, steel, remnants, not nested
     // CPP-ST-036: the refused group's 4 pcs still count, and the card says a group has no result
     expect(screen.getByTestId('plate-result-totals').textContent).toContain('26 of 30')
     expect(screen.getByTestId('plate-result-totals').textContent).toContain('1 of 3 groups has no result')
     expect(screen.getByTestId('plate-result-totals').textContent).not.toContain('All pieces placed')
-    expect(screen.getByTestId('plate-result-totals').textContent).toContain('27.17 m²')
   })
 
   // CPP-ST-032: the page opens on Most parts; CPP-ST-033 made the other mode pickable
@@ -712,17 +733,19 @@ describe('PlateTestPanel steps 2 and 3', () => {
     const nest = vi.spyOn(api, 'nestPlateGroup').mockImplementation(async r => res(r.grade!, r.thicknessMm, 1, 2, 9, 1))
     await open()
     const group = screen.getByRole('radiogroup', { name: 'Nesting mode' })
-    expect((within(group).getByLabelText(/^Most parts(?! \+)/) as HTMLInputElement).checked).toBe(true)
-    const later = within(group).getByLabelText(/Most parts \+ remnants/) as HTMLInputElement
+    expect((within(group).getByRole('radio', { name: /^Most parts(?! \+)/ }) as HTMLInputElement).checked).toBe(true)
+    const later = within(group).getByRole('radio', { name: /Most parts \+ remnants/ }) as HTMLInputElement
     expect([later.checked, later.disabled]).toEqual([false, false])
-    expect(group.textContent).toContain('least steel used')
+    fireEvent.mouseEnter(within(group).getByLabelText('About Most parts')) // the sub-text is an InfoTip now, not a native title
+    expect(screen.getByRole('tooltip').textContent).toBe('Most parts: least steel used')
+    fireEvent.mouseLeave(within(group).getByLabelText('About Most parts'))
     expect(group.textContent).not.toContain('not ready yet')
     await waitFor(() => expect(screen.getAllByText('Ready')).toHaveLength(3))
     fireEvent.click(screen.getByRole('button', { name: /Run nesting/ }))
     await waitFor(() => expect(nest).toHaveBeenCalledTimes(3))
     expect(nest.mock.calls.every(c => c[0].mode === 'most-parts' && c[0].remnant?.gapMm != null)).toBe(true)
     await screen.findByTestId('result-total')
-    expect(screen.getByTestId('plate-result').textContent).toContain('Plates to cut · Most parts · 3 groups')
+    expect(screen.getByTestId('result-mode').textContent).toBe('Most parts')
     expect(document.body.textContent).not.toContain('Yield loss')
   })
 
@@ -737,6 +760,7 @@ describe('PlateTestPanel steps 2 and 3', () => {
     await screen.findByTestId('plate-settings')
     expand()
     await waitFor(() => expect(screen.getAllByText('Ready')).toHaveLength(3))
+    openParts()
     const cell = () => within(screen.getByTestId('part-SP-1')).getAllByRole('cell')[3]
     expect(cell().textContent).toBe('50 × 100squared 90.0°')
     expect(within(cell()).getByTestId('squared').textContent).toBe('squared 90.0°')
@@ -763,7 +787,7 @@ describe('PlateTestPanel steps 2 and 3', () => {
       fireEvent.click(screen.getByRole('button', { name: /Run nesting/ }))
       await waitFor(() => expect(screen.getByTestId('result-total').textContent).toContain('Total, all groups'))
     }
-    const cleared = () => ['HY370-5', 'HY370-12', 'SM520-16'].filter(t => screen.getByTestId(`result-group-${t}`).nextElementSibling?.textContent === 'Run nesting to see plates')
+    const cleared = () => ['HY370-5', 'HY370-12', 'SM520-16'].filter(isCleared)
     await run()
     type(screen.getByTestId('cut-feed-12'), '2500')
     fireEvent.click(screen.getByTestId('include-marking'))
@@ -845,8 +869,9 @@ describe('PlateTestPanel steps 2 and 3', () => {
     await open()
     await waitFor(() => expect(screen.getAllByText('Ready')).toHaveLength(3))
     fireEvent.click(screen.getByRole('button', { name: /Run nesting/ }))
-    await screen.findByTestId('too-big-HY370-5')
+    await screen.findByTestId('incomplete-HY370|5')
     expect(screen.getByTestId('incomplete-HY370|5').textContent).toBe('Plan incomplete')
+    openResult('HY370-5')
     expect(screen.getByTestId('too-big-list-HY370-5').textContent).toBe('Too big for every checked and suggested size:TB-1 · 9,000 × 1,200 mm · 1 pcsTB-2 · 25,000 × 6,000 mm · 1 pcs')
   })
 
@@ -866,7 +891,7 @@ describe('PlateTestPanel steps 2 and 3', () => {
     fireEvent.click(box)
     fireEvent.click(within(row).getByText('Done'))
     expect(row.textContent).toContain('1,524 × 12,000')
-    const cleared = () => ['HY370-5', 'HY370-12', 'SM520-16'].filter(t => screen.getByTestId(`result-group-${t}`).nextElementSibling?.textContent === 'Run nesting to see plates')
+    const cleared = () => ['HY370-5', 'HY370-12', 'SM520-16'].filter(isCleared)
     expect(cleared()).toEqual(['HY370-5'])
     // the 12 mm group has no past uploads
     fireEvent.click(within(screen.getByTestId('stock-HY370-12')).getByLabelText('Edit stock sizes of HY370 12 mm'))
@@ -911,15 +936,16 @@ describe('PlateTestPanel steps 2 and 3', () => {
     await waitFor(() => expect(screen.getAllByText('Ready')).toHaveLength(3))
     fireEvent.click(screen.getByRole('button', { name: /Run nesting/ }))
     await waitFor(() => expect(screen.getByTestId('result-total').textContent).toContain('Total, all groups'))
-    fireEvent.click(screen.getByTestId('plate-HY370-5-1'))
-    const pv = screen.getByTestId('plate-view-HY370-5-1')
+    openResult('HY370-5')
+    fireEvent.click(screen.getByTestId('view-HY370-5-1'))
+    const pv = screen.getByRole('dialog', { name: 'Plate 1 · HY370 · 5 mm' })
     const pieces = within(pv).getAllByTestId(/^part-/)
     expect(pieces).toHaveLength(2)
     expect(within(pv).queryByTestId('plate-missing')).toBeNull()
     expect(pieces[0].getAttribute('d')).toBe('M0,0 L320,0 L320,145 L0,145 L0,0 Z M41,70 A9 9 0 1 0 59,70 A9 9 0 1 0 41,70 Z')
     expect(within(pv).getByText('Edge margin 12.5 mm + kerf 2.5 mm')).toBeTruthy()
     type(screen.getByTestId('margin-5'), '10')
-    await waitFor(() => expect(screen.queryByTestId('plate-view-HY370-5-1')).toBeNull())
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
   })
 
   it('QA D1: a refused value turns the border red; after a good value it is the normal grey solid border again', async () => {
@@ -958,12 +984,12 @@ describe('PlateTestPanel steps 2 and 3', () => {
     await open()
     await waitFor(() => expect(screen.getAllByText('Ready')).toHaveLength(3))
     fireEvent.click(screen.getByRole('button', { name: /Run nesting/ }))
-    await screen.findByText('Nesting…')
+    await screen.findAllByText('Nesting…') // the result line and the running group's badge
     fireEvent.click(within(screen.getByTestId('stock-HY370-5')).getByLabelText('Use 1,480 × 6,000 for HY370 5 mm')) // clears HY370 5 mm
     fail(new AxiosError('boom', '500', undefined, undefined, { status: 500, data: { message: 'Server fell over' } } as AxiosResponse))
     await waitFor(() => expect(screen.getByTestId('result-total').textContent).toContain('Total, 2 of 3 groups'))
     expect(screen.queryByText('Server fell over')).toBeNull()
-    expect(screen.getByTestId('result-group-HY370-5').nextElementSibling?.textContent).toBe('Run nesting to see plates')
+    expect(isCleared('HY370-5')).toBe(true)
   })
 
   it('a network error on every group: one toast, results unchanged, Run ready again', async () => {
@@ -973,7 +999,8 @@ describe('PlateTestPanel steps 2 and 3', () => {
     await waitFor(() => expect(screen.getAllByText('Ready')).toHaveLength(3))
     fireEvent.click(screen.getByRole('button', { name: /Run nesting/ }))
     await waitFor(() => expect(toast.error).toHaveBeenCalledTimes(1))
-    expect(screen.queryByTestId('plate-result-totals')).toBeNull()
+    expect(screen.queryByTestId('plate-result')).toBeNull() // the result card stays on its hint line, no table
+    expect(screen.getByTestId('plate-result-totals').textContent).toContain('press Run nesting to see the plates to cut')
     expect((screen.getByRole('button', { name: /Run nesting/ }) as HTMLButtonElement).disabled).toBe(false)
   })
 
@@ -995,15 +1022,17 @@ describe('PlateTestPanel steps 2 and 3', () => {
     expect(nest.mock.calls.map(c => `${c[0].grade}|${c[0].thicknessMm}`)).toEqual(['HY370|12', 'SM520|16'])
     expect(nest.mock.calls[0][0].parts.map(p => p.mark)).toEqual(['SYN-1'])
     expect(screen.getByTestId('result-group-HY370-5').textContent).toContain('Not run')
+    for (const t of ['HY370-5', 'HY370-12', 'SM520-16']) openResult(t) // layout C: the reasons are in the opened groups
     expect(screen.getByTestId('blocked-HY370-5').textContent).toBe('SYN-HUGE: 999,999 pcs is over the limit of 10,000 pcs per markFix the quantity in the NC1 file or the BOM, then run again.')
     expect(screen.getByTestId('skipped-HY370-12').textContent).toBe('SYN-0: qty 0 - not nested')
-    const sm = screen.getByTestId('result-group-SM520-16').textContent!
+    expect(screen.getByTestId('error-SM520-16').textContent).toBe('Error')
+    const sm = screen.getByTestId('group-body-SM520-16').textContent!
     expect(sm).toContain('SM520 · 16 mm: could not nest this group. Check its values in step 2.')
     expect(sm).not.toContain('parts.')
     expect(screen.getByTestId('plate-result-totals').textContent).toContain('4 of 1,000,005')
     expect(screen.getByTestId('plate-result-totals').textContent).toContain('2 of 3 groups have no result')
     // only groups with no result: molten-600, as the Total row
-    expect((screen.getByText('4 of 1,000,005') as HTMLElement).style.color).toBe('var(--color-molten-600)')
+    expect((screen.getByText('· 4 of 1,000,005 pcs') as HTMLElement).style.color).toBe('var(--color-molten-600)')
   })
 
   // CPP-ST-039: the per-size edge margin in the stock editor; a change clears only that group (AC5)
@@ -1078,7 +1107,7 @@ describe('PlateTestPanel steps 2 and 3', () => {
 
     it('a zone with no BOM: the no-BOM note shows, not this warning; one NC1 mark: the singular text', async () => {
       await start({ ...bomOf([]), revisions: [] })
-      await waitFor(() => expect(screen.getByTestId('plate-bom-status').textContent).toBe('No BOM for this zone. The NC1 quantities are used.'))
+      await waitFor(() => expect(screen.getByTestId('plate-bom-status').textContent).toContain('No BOM for this zone. The NC1 quantities are used.'))
       expect(screen.queryByTestId('plate-no-match')).toBeNull()
       cleanupAll()
       vi.mocked(cpApi.getKerfs).mockResolvedValue(KERFS)
@@ -1088,7 +1117,7 @@ describe('PlateTestPanel steps 2 and 3', () => {
       drop([nc('SP-2.nc1')])
       await screen.findByTestId('plate-settings')
       await pickZone()
-      await waitFor(() => expect(screen.getByTestId('plate-no-match').textContent).toBe('The NC1 mark is not in the BOM of zone Z05 · Test zone 5. The zone may be wrong.Use NC1 quantities'))
+      await waitFor(() => { openWarnings(); expect(screen.getByTestId('plate-no-match').textContent).toBe('The NC1 mark is not in the BOM of zone Z05 · Test zone 5. The zone may be wrong.Use NC1 quantities') })
     })
   })
 })

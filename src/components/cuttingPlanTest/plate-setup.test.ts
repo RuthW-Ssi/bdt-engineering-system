@@ -1,7 +1,7 @@
 import type { CuttingPlanKerf } from '../../api/cutting-plan'
 import {
   applySuggestions, checkPickCount, checkValue, clearResults, DEFAULT_MODE, emptyConfig, emptyMachineConfig, fillMachine, fillSuggested, GAS_MACHINE, groupRequest, groupStatus, machineTime, markingMm,
-  modeName, NEST_MAX, NEST_MODES, overCaps, partGapOf, pilotStock, precheckGroup, putSize, suggestedSizes, refusedText, runBlockers, suggestedMachine, syncGroups, syncMachine, tipText, usedSizesFor,
+  modeName, NEST_MAX, NEST_MODES, overCaps, partGapOf, pilotStock, precheckGroup, putSize, rederiveFromTypedKerf, suggestedSizes, refusedText, runBlockers, suggestedMachine, syncGroups, syncMachine, tipText, usedSizesFor,
 } from './plate-setup'
 import type { PlateConfig } from './plate-setup'
 
@@ -313,7 +313,7 @@ describe('suggestions (TC-09 .. TC-12, PO update 3)', () => {
 
 describe('fillSuggested (REQ-010)', () => {
   const groups = [G('HY370', 5), G('SM520', 6), G('SM520', 9), G('SM520', 10), G('SM520', 20), G('SM520', 25), G('SM520', 16)]
-  const empty = (): PlateConfig => ({ ...emptyConfig(), stock: {}, byThickness: Object.fromEntries([5, 6, 9, 10, 20, 25, 16].map(t => [t, { marginMm: null, spacingMm: null, kerfMm: null }])), remnant: { gapMm: null, minShortMm: null, minLongMm: null, slantMm: null } })
+  const empty = (): PlateConfig => ({ ...emptyConfig(), stock: {}, byThickness: Object.fromEntries([5, 6, 9, 10, 20, 25, 16].map(t => [t, { marginMm: null, spacingMm: null, kerfMm: null }])), remnant: { gapMm: null, minShortMm: null, minLongMm: null, slantMm: null, minAreaM2: null } })
   const kerfs = [5, 6, 9, 10, 20, 25, 16].map(t => row(t, 2.5))
 
   it('gives groups with no sizes the pilot sizes of their thickness, Use ticked, other thickness 1524 x 6000', () => {
@@ -337,7 +337,7 @@ describe('fillSuggested (REQ-010)', () => {
     const b = fillSuggested({ ...empty(), byThickness: byT(null, 10) }, [G('SM520', 16)], noRow)
     expect(b.cfg.byThickness[16].marginMm).toBe(5)
     const c = fillSuggested({ ...empty(), byThickness: byT(null, null) }, [G('SM520', 16)], noRow)
-    expect(c.cfg.byThickness[16].marginMm).toBeNull()
+    expect(c.cfg.byThickness[16]).toMatchObject({ marginMm: 0, kerfMm: 15 }) // CPP-D-122 a: no row, so kerf 15 and margin 15 - 15
     const d = fillSuggested({ ...empty(), byThickness: byT(7, 15) }, [G('SM520', 16)], noRow)
     expect(d.cfg.byThickness[16].marginMm).toBe(7)
     const e = fillSuggested({ ...empty(), byThickness: byT(null, 15), edited: { 'margin-16': true } }, [G('SM520', 16)], noRow)
@@ -345,7 +345,7 @@ describe('fillSuggested (REQ-010)', () => {
   })
 
   it('fills empty fields only, never a value or size list already set', () => {
-    const cfg = { ...empty(), stock: { 'HY370|5': [{ widthMm: 1000, lengthMm: 2000, use: false }] }, remnant: { gapMm: 30, minShortMm: null, minLongMm: null, slantMm: null }, byThickness: { ...empty().byThickness, 5: { marginMm: 7, spacingMm: 4, kerfMm: null } } }
+    const cfg = { ...empty(), stock: { 'HY370|5': [{ widthMm: 1000, lengthMm: 2000, use: false }] }, remnant: { gapMm: 30, minShortMm: null, minLongMm: null, slantMm: null, minAreaM2: null }, byThickness: { ...empty().byThickness, 5: { marginMm: 7, spacingMm: 4, kerfMm: null } } }
     const r = fillSuggested(cfg, [G('HY370', 5)], kerfs)
     expect(sizes(r.cfg.stock['HY370|5'])).toEqual(['1000x2000 off'])
     expect(r.groups).toBe(0)
@@ -362,13 +362,12 @@ describe('fillSuggested (REQ-010)', () => {
     expect(sizes(r2.cfg.stock['HY370|5']).length).toBe(3)
   })
 
-  it('CPP-ST-054 AC7: Fill suggested fills only the empty margins; a typed 7 stays, an empty 16 mm margin gets 0', () => {
+  it('CPP-ST-054 AC7 + ST-060 AC6: Fill suggested fills only the empty margins; a typed 7 stays, a typed-then-cleared 16 mm margin stays empty', () => {
     const base = syncGroups(emptyConfig(), [G('HY370', 12), G('SM520', 16)])
     const cfg: PlateConfig = { ...base, byThickness: { 12: { marginMm: 7, spacingMm: 1, kerfMm: 10 }, 16: { marginMm: null, spacingMm: 1, kerfMm: 15 } }, edited: { 'margin-12': true, 'margin-16': true } } // 16 mm was typed, then cleared
     const r = fillSuggested(cfg, [], [row(12, 10), row(16, 15)])
     expect(r.cfg.byThickness[12].marginMm).toBe(7)
-    expect(r.cfg.byThickness[16].marginMm).toBe(0)
-    expect(r.fields).toBe(1)
+    expect(r.cfg.byThickness[16].marginMm).toBeNull() // ST-060: an emptied value is never filled again
   })
 
   it('returns the same cfg when there is nothing to fill', () => {
@@ -454,7 +453,7 @@ describe('machineTime (legacy formula, CPP-D-36 b marking)', () => {
 describe('precheckGroup and refusedText (CPP-ST-036)', () => {
   const g = G('HY370', 12)
   const p = (mark: string, qty: number, grade = 'HY370', thicknessMm = 12) => ({ mark, qty, grade, thicknessMm })
-  it('the limits are 10,000 pcs per mark and per group', () => { expect(NEST_MAX).toEqual({ qty: 10000, pieces: 10000 }) })
+  it('the limits are 10,000 pcs per mark and per group (and 12 suggested sizes, CPP-ST-059)', () => { expect(NEST_MAX).toEqual({ qty: 10000, pieces: 10000, suggestedSizes: 12 }) })
   it('a mark over 10,000 pcs: not sent, named with its quantity', () => {
     expect(precheckGroup(g, [p('SYN-HUGE', 999999), p('SYN-1', 2)])).toEqual({ blocked: ['SYN-HUGE: 999,999 pcs is over the limit of 10,000 pcs per mark'], notes: [] })
   })
@@ -583,12 +582,24 @@ describe('auto fill (CPP-ST-060)', () => {
     expect(b.stock.map(s => `${s.widthMm}x${s.lengthMm}`)).toEqual(['1480x6000', '1480x9530', '1460x9530'])
   })
 
-  it('AC5: a typed kerf 3.2 at 16 mm (no table row) fills margin and spacing 11.8', () => {
+  it('AC5 + L3 2026-12-11: at 16 mm (no table row) kerf 15 is auto-filled (CPP-D-122); a typed kerf 3.2 works out the auto-filled margin and spacing again: 11.8', () => {
     const noRow = kerfs.filter(k => Number(k.thick_mm) !== 16)
     const cfg = load(emptyConfig(), noRow)
-    expect(cfg.byThickness[16]).toEqual({ marginMm: null, spacingMm: null, kerfMm: null })
+    expect(cfg.byThickness[16]).toEqual({ marginMm: 0, spacingMm: 0, kerfMm: 15 })
     const typed = { ...cfg, byThickness: { ...cfg.byThickness, 16: { ...cfg.byThickness[16], kerfMm: 3.2 } }, edited: { ...cfg.edited, 'kerf-16': true as const } }
-    expect(fillSuggested(typed, [], noRow).cfg.byThickness[16]).toEqual({ marginMm: 11.8, spacingMm: 11.8, kerfMm: 3.2 })
+    const after = fillSuggested(rederiveFromTypedKerf(typed, 16), [], noRow).cfg
+    expect(after.byThickness[16]).toEqual({ marginMm: 11.8, spacingMm: 11.8, kerfMm: 3.2 })
+    expect(after.sugg['margin-16'].value).toBe(11.8)
+  })
+
+  it('L3 2026-12-11: a typed margin or spacing never changes when a kerf is typed; other thicknesses and an untyped kerf are left alone', () => {
+    const noRow = kerfs.filter(k => Number(k.thick_mm) !== 16)
+    const cfg = load(emptyConfig(), noRow)
+    const typed = { ...cfg, byThickness: { ...cfg.byThickness, 16: { marginMm: 4, spacingMm: 0, kerfMm: 3.2 } }, edited: { ...cfg.edited, 'kerf-16': true as const, 'margin-16': true as const } }
+    expect(rederiveFromTypedKerf(typed, 16).byThickness[16]).toEqual({ marginMm: 4, spacingMm: 11.8, kerfMm: 3.2 })
+    const at5 = { ...cfg, byThickness: { ...cfg.byThickness, 5: { ...cfg.byThickness[5], kerfMm: 3.2 } }, edited: { ...cfg.edited, 'kerf-5': true as const } }
+    expect(rederiveFromTypedKerf(at5, 5)).toBe(at5) // ST-054: a table thickness keeps its suggestions
+    expect(rederiveFromTypedKerf(cfg, 16)).toBe(cfg) // kerf not typed
   })
 
   it('AC6: a typed or emptied value is never filled again (late kerf reply, new drop, empty remnant or square)', () => {
@@ -606,7 +617,7 @@ describe('auto fill (CPP-ST-060)', () => {
     expect(fillSuggested(cfg, [], kerfs).cfg.stock['HY370|6']).toEqual([])
   })
   it('bug 2026-12-09: a kerf reply after remnant and square-up are filled still fills margin, spacing and kerf', () => {
-    const early = load(emptyConfig(), undefined as never) // remnant, square and stock filled, kerf table not here yet
+    const early = fillSuggested(syncGroups(emptyConfig(), groups), groups, undefined).cfg // remnant, square and stock filled, kerf table not here yet
     expect(early.byThickness[5]).toEqual({ marginMm: null, spacingMm: null, kerfMm: null })
     const late = fillSuggested(early, groups, kerfs)
     expect(late.cfg).not.toBe(early)
@@ -617,9 +628,10 @@ describe('auto fill (CPP-ST-060)', () => {
   it('bug 2026-12-09: a typed kerf fills margin = max(0, 15 - kerf) and spacing = total gap - kerf', () => {
     const noRow = kerfs.filter(k => Number(k.thick_mm) !== 16)
     const base = load(emptyConfig(), noRow)
-    const typeKerf = (k: number) => fillSuggested({ ...base, byThickness: { ...base.byThickness, 16: { marginMm: null, spacingMm: null, kerfMm: k } }, edited: { ...base.edited, 'kerf-16': true as const } }, [], noRow).cfg.byThickness[16]
+    // as the page does it: the typed kerf first works out the auto-filled margin and spacing again (L3 2026-12-11), then the fill
+    const typeKerf = (k: number) => fillSuggested(rederiveFromTypedKerf({ ...base, byThickness: { ...base.byThickness, 16: { ...base.byThickness[16], kerfMm: k } }, edited: { ...base.edited, 'kerf-16': true as const } }, 16), [], noRow).cfg.byThickness[16]
     expect(typeKerf(10)).toEqual({ marginMm: 5, spacingMm: 5, kerfMm: 10 })
-    expect(typeKerf(20)).toEqual({ marginMm: 0, spacingMm: null, kerfMm: 20 }) // gap 15 - 20 < 0: margin floors at 0, no spacing
+    expect(typeKerf(20)).toEqual({ marginMm: 0, spacingMm: 0, kerfMm: 20 }) // gap 15 - 20 < 0: both floor at 0 (CPP-ST-060: the kerf covers the gap)
   })
   it('a typed kerf at a thickness with a table row fills an empty margin and spacing from the typed kerf, typed ones stay', () => {
     const base = load(emptyConfig())

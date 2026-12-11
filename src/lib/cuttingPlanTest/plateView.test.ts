@@ -259,7 +259,7 @@ describe('placedShape (CPP-ST-048)', () => {
   const part = { mark: 'P', qty: 2, netAreaM2: 0.004, box: { minX: 0, minY: 0, sizeX: 100, sizeY: 50 }, pair: { turnDeg: 90, box: { minX: -50, minY: 0, sizeX: 50, sizeY: 100 } } }
   it('unpaired: the part box, the geometry as sent, no tag', () => {
     const s = placedShape({ mark: 'P', x: 0, y: 0, rotation: 0 }, part, g)
-    expect(s).toEqual({ box: part.box, geometry: g, tag: '' })
+    expect(s).toEqual({ box: part.box, geometry: g, tag: '', rotation: 0 }) // rotation: what to draw with (a free angle draws at 0)
     expect(s.geometry).toBe(g)
   })
   it('paired: the pair box, the outline turned by turnDeg, tag ~p', () => {

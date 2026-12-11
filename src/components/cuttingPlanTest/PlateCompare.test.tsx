@@ -52,7 +52,8 @@ describe('PlateCompare (CPP-ST-034)', () => {
   it('a zone with no upload says No matching upload', async () => {
     vi.mocked(api.getPlateSpUploads).mockResolvedValue([])
     render(<PlateCompare {...base} mode="most-parts" results={withResult} />)
-    expect(await screen.findByText('No matching upload')).toBeTruthy()
+    expect((await screen.findAllByText('No matching upload')).length).toBeGreaterThan(0) // layout C: the folded line and the body
+    expect(screen.getByTestId('plate-compare-summary').textContent).toContain('No matching upload')
   })
 
   it('picker lines, Pick all and "{k} of {n} picked · combined"; ticking reads each upload once', async () => {
@@ -165,6 +166,8 @@ describe('PlateCompare (CPP-ST-034)', () => {
   it('the two ⓘ texts say what they should', async () => {
     await pickBoth()
     await screen.findByTestId('compare-summary')
+    const fold = screen.getByRole('button', { name: /Compare with Smart Production/ })
+    if (fold.getAttribute('aria-expanded') !== 'true') fireEvent.click(fold) // layout C: a tooltip shows only when the section is open
     fireEvent.mouseEnter(screen.getByLabelText('About Smart Production uploads'))
     expect(screen.getByRole('tooltip').textContent).toBe(SP_UPLOADS_TIP)
     fireEvent.mouseLeave(screen.getByLabelText('About Smart Production uploads'))

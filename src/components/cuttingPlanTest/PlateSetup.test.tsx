@@ -5,14 +5,14 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { PlateSetup } from './PlateSetup'
 import type { UsedState } from './PlateSetup'
 import { emptyConfig, emptyMachineConfig, syncMachine } from './plate-setup'
-import type { StockSize } from './plate-setup'
+import type { PlateConfig, StockSize } from './plate-setup'
 
 // CP-Plate-Test step 2: the stock size Enter key (Tao's review 2026-12-02) and the per-thickness machine values (CPP-D-34 a).
 const GROUP = { grade: 'HY370', thicknessMm: 12, pieces: 4 }
 const setup = (props: Partial<Parameters<typeof PlateSetup>[0]> = {}) => {
   const onStock = vi.fn()
   const onMachine = vi.fn()
-  const cfg = { ...emptyConfig(), stock: { 'HY370|12': [] }, byThickness: { 12: { spacingMm: 9.5, kerfMm: 2.5 }, 7: { spacingMm: null, kerfMm: null } } }
+  const cfg = { ...emptyConfig(), stock: { 'HY370|12': [] }, byThickness: { 12: { marginMm: 12.5, spacingMm: 9.5, kerfMm: 2.5 }, 7: { marginMm: null, spacingMm: null, kerfMm: null } } }
   render(<PlateSetup groups={[GROUP]} cfg={cfg} machine={syncMachine(emptyMachineConfig(), [GROUP, { grade: 'HY370', thicknessMm: 7 }])} kerfError={false}
     onThickness={() => {}} onStock={onStock} onMachine={onMachine} onRemnant={() => {}} {...props} />)
   return { onStock, onMachine }
@@ -275,7 +275,7 @@ describe('PlateSetup Advanced settings (CPP-ST-060)', () => {
   const ST_GROUPS = [5, 12].map(t => ({ grade: 'HY370', thicknessMm: t, pieces: 4 }))
   const full = (extra: { t: number; gap?: boolean }[] = []) => {
     const ts = [...ST_GROUPS.map(g => g.thicknessMm), ...extra.map(e => e.t)]
-    const byThickness = Object.fromEntries(ts.map(t => [t, { marginMm: 12.5, spacingMm: 7.5, kerfMm: 2.5 }]))
+    const byThickness: PlateConfig['byThickness'] = Object.fromEntries(ts.map(t => [t, { marginMm: 12.5, spacingMm: 7.5, kerfMm: 2.5 }]))
     const groups = [...ST_GROUPS, ...extra.map(e => ({ grade: 'HY370', thicknessMm: e.t, pieces: 1 }))]
     const stock = Object.fromEntries(groups.map(g => [`HY370|${g.thicknessMm}`, [{ widthMm: 1524, lengthMm: 6000, use: true }]]))
     return { groups, cfg: { ...emptyConfig(), byThickness, stock }, machine: syncMachine(emptyMachineConfig(), groups) }
@@ -284,7 +284,7 @@ describe('PlateSetup Advanced settings (CPP-ST-060)', () => {
     render(<PlateSetup groups={a.groups} cfg={a.cfg} machine={a.machine} kerfError={false} onSquare={() => {}} onThickness={() => {}} onStock={() => {}} onMachine={() => {}} onRemnant={() => {}} {...props} />)
   const fields = () => screen.getByTestId('plate-settings').querySelectorAll('input[inputmode="decimal"]').length
 
-  it('all filled: 0 value fields on the main screen, plain header and sub line; opening shows them all (2 x 9 + 5 + 1 + 2 x 3 = 30)', () => {
+  it('all filled: 0 value fields on the main screen, plain header and sub line; opening shows them all (2 thicknesses x 3 + 5 remnant + 1 square-up + 2 thicknesses x 3 machine = 18)', () => {
     mount(full())
     expect(fields()).toBe(0)
     expect(screen.getByTestId('advanced-toggle').textContent).toBe('Advanced settings')
@@ -292,7 +292,7 @@ describe('PlateSetup Advanced settings (CPP-ST-060)', () => {
     expect(screen.getByTestId('plate-settings').textContent).toContain('Filled with suggested values. Open to change them.')
     expect(screen.getByText('Nesting mode')).toBeTruthy()
     fireEvent.click(screen.getByTestId('advanced-toggle'))
-    expect(fields()).toBe(30)
+    expect(fields()).toBe(18)
     expect(screen.getByTestId('plate-settings').textContent).not.toContain('Filled with suggested values')
   })
 
@@ -312,15 +312,15 @@ describe('PlateSetup Advanced settings (CPP-ST-060)', () => {
     expect(screen.getByTestId('cut-feed-4.5-warn').textContent).toBe('No legacy value for 4.5 mm: type one')
   })
 
-  it('a kerf the table lacks opens the section by itself, with the warnings; margin and spacing say Needs kerf first', () => {
-    const a = full([{ t: 16 }])
-    a.cfg.byThickness[16] = { marginMm: null, spacingMm: null, kerfMm: null }
+  it('a kerf the table lacks opens the section by itself, with the warnings; margin and spacing say Needs kerf first (18 mm: 16 mm has its CPP-D-122 kerf)', () => {
+    const a = full([{ t: 18 }])
+    a.cfg.byThickness[18] = { marginMm: null, spacingMm: null, kerfMm: null }
     mount(a, { kerfs: [] })
     expect(screen.getByTestId('advanced-toggle').getAttribute('aria-expanded')).toBe('true')
-    expect(screen.getByTestId('kerf-16-warn').textContent).toBe('No kerf in the kerf table for 16 mm: type one')
-    expect(screen.getByTestId('margin-16-warn').textContent).toBe('Needs kerf first')
-    expect(screen.getByTestId('spacing-16-warn').textContent).toBe('Needs kerf first')
-    expect(screen.getByTestId('advanced-toggle').textContent).toBe('Advanced settings · 3 values need input')
+    expect(screen.getByTestId('kerf-18-warn').textContent).toBe('No kerf in the kerf table for 18 mm: type one')
+    expect(screen.getByTestId('margin-18-warn').textContent).toBe('Needs kerf first')
+    expect(screen.getByTestId('spacing-18-warn').textContent).toBe('Needs kerf first')
+    expect(screen.getByTestId('advanced-toggle').textContent).toBe('Advanced settings · 6 values need input') // + 3 machine values: no legacy row for 18 mm
     expect(screen.queryByTestId('kerf-12-warn')).toBeNull()
   })
 
