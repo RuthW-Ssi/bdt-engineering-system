@@ -166,6 +166,23 @@ describe('readPlate — IK circles vs cut-outs (TC-11, synthetic)', () => {
     expect(p.cutLengthMm).toBeCloseTo(900 + 2 * Math.PI * 22, 2)
   })
 
+  // CPP-ST-004 AC6: % nesting uses the NET area (outline less cut-outs and holes); the gross areaM2 above stays as it is
+  it('net area: outline less a cut-out and every hole (BO, IK, half-arcs with r < 0); the gross area is unchanged', () => {
+    const p = part('syn.nc1', nc(
+      ['BO', '  v 50.00s 50.00 22.00 0.00'],
+      ['IK', ...rows([[100, 86, 11], [100, 64, 11], [100, 86]])],
+      ['IK', ...rows([[200, 86, -11], [200, 64, -11], [200, 86]])],
+      ['IK', ...rows([[230, 50], [260, 50], [260, 80], [230, 80], [230, 50]])],
+    AK))
+    const hole = Math.PI * 11 ** 2
+    expect(p.areaM2).toBeCloseTo((300 * 150 - 900) / 1e6, 9)
+    expect(p.netAreaM2).toBeCloseTo((300 * 150 - 900 - 3 * hole) / 1e6, 6)
+  })
+
+  it('net area of SP-1 (4 x Ø22 IK): gross 0.0464 less 4 x 380.13 mm²', () => {
+    expect(part('SP-1.nc1').netAreaM2).toBeCloseTo((46400 - 4 * Math.PI * 11 ** 2) / 1e6, 6)
+  })
+
   // 2026-12-01 (CPP-ST-001 fix, QA on real data): a concave half circle written in 2-decimal coordinates has a half
   // chord a little longer than |r|, and was read as a straight line (a real plate came out +22 % heavy). HALF_CIRCLE
   // has r = -75 and a half chord of 75.0042 mm. Shoelace of its 6 points = 63,932.635 mm², straight perimeter
@@ -277,5 +294,71 @@ describe('readPlate — files left out (TC-13)', () => {
 
   it('a UTF-8 BOM at the start is ignored', () => {
     expect(part('SP-1.nc1', `\uFEFF${px1}`).mark).toBe('SP-1')
+  })
+})
+
+// CPP-ST-038: BO slots. Synthetic lines in the layout of a real Tekla slot row: x, y, d, depth with 'l', then a, b, angle.
+describe('readPlate BO slots (CPP-ST-038)', () => {
+  const PLATE = { mark: 'SYN-S', grade: 'HY370', t: 10, qty: 1, outline: [[0, 0], [200, 0], [200, 200], [0, 200]] as [number, number][] }
+  const row = (x: number, y: number, d: number, tail: string) => `  v ${x.toFixed(2).padStart(10)}s${y.toFixed(2).padStart(11)}${d.toFixed(2).padStart(11)}${tail}`
+  /** a 200 x 200 plate with the given BO rows */
+  const withBo = (...rows: string[]) => ncText(PLATE).replace('\r\nEN', ['', 'BO', ...rows, 'EN'].join('\r\n'))
+  const slot = (a: number, b: number, deg: number, d = 20, x = 40, y = 50) =>
+    row(x, y, d, `      0.00l${a.toFixed(2).padStart(10)}${b.toFixed(2).padStart(11)}${deg.toFixed(2).padStart(11)}`)
+  const plain = part('SYN-S.nc1', ncText(PLATE))
+  const read = (...rows: string[]) => part('SYN-S.nc1', withBo(...rows))
+  const holeMm2 = Math.PI * 10 ** 2
+  const close = (a: number, b: number, tol: number) => expect(Math.abs(a - b)).toBeLessThanOrEqual(tol)
+
+  it('a only (30 0 0): second end at (70, 50); net less π·10² + 20 x 30; cut + π·20 + 60; summary slot 30', () => {
+    const p = read(slot(30, 0, 0))
+    expect(p.geometry.holes).toEqual([{ x: 40, y: 50, d: 20, slot: { dx: 30, dy: 0 } }])
+    close(p.netAreaM2, plain.netAreaM2 - (holeMm2 + 600) / 1e6, 1e-6)
+    close(p.cutLengthMm, plain.cutLengthMm + Math.PI * 20 + 60, 0.01)
+    expect(p.holes).toEqual([{ diameterMm: 20, count: 1, slotMm: 30 }])
+    expect([p.areaM2, p.weightKg]).toEqual([plain.areaM2, plain.weightKg]) // gross area and weight unchanged
+  })
+
+  it('b only (0 30 0): along y, second end at (40, 80); same area and cut length', () => {
+    const a = read(slot(30, 0, 0))
+    const p = read(slot(0, 30, 0))
+    expect(p.geometry.holes[0].slot).toEqual({ dx: 0, dy: 30 })
+    expect([p.netAreaM2, p.cutLengthMm]).toEqual([a.netAreaM2, a.cutLengthMm])
+  })
+
+  it('with an angle: (30 0 90) = (0 30 0); (0 30 90) points to -x; (30 0 30) ends at (65.981, 65.000)', () => {
+    expect(read(slot(30, 0, 90)).geometry.holes[0].slot).toEqual({ dx: 0, dy: 30 })
+    expect(read(slot(0, 30, 90)).geometry.holes[0].slot).toEqual({ dx: -30, dy: 0 })
+    const s = read(slot(30, 0, 30)).geometry.holes[0]
+    expect([round(s.x + s.slot!.dx, 3), round(s.y + s.slot!.dy, 3)]).toEqual([65.981, 65])
+    expect(read(slot(30, 0, 30)).netAreaM2).toBe(read(slot(30, 0, 0)).netAreaM2) // the angle does not change L
+  })
+
+  it('a slot of length 0 (0 0 0 after the l) is a plain round hole', () => {
+    const p = read(slot(0, 0, 0))
+    expect(p.geometry.holes).toEqual([{ x: 40, y: 50, d: 20 }])
+    expect(p.holes).toEqual([{ diameterMm: 20, count: 1 }])
+    expect(p).toEqual(read(row(40, 50, 20, '')))
+  })
+
+  it('one slot and one round hole of the same d: listed apart, round first; each cut once', () => {
+    const p = read(slot(30, 0, 0), slot(30, 0, 0, 20, 120, 50), row(100, 150, 20, ''), row(150, 150, 18, ''))
+    expect(p.holes).toEqual([{ diameterMm: 18, count: 1 }, { diameterMm: 20, count: 1 }, { diameterMm: 20, count: 2, slotMm: 30 }])
+    close(p.cutLengthMm, plain.cutLengthMm + Math.PI * (20 * 3 + 18) + 2 * 60, 0.01)
+  })
+
+  it('the benchmark example on a synthetic plate (80 x 100, d 26, 29 0 0): net 0.006715 m², slot cut 139.68 mm', () => {
+    const small = { ...PLATE, outline: [[0, 0], [100, 0], [100, 80], [0, 80]] as [number, number][] }
+    const text = ncText(small).replace('\r\nEN', ['', 'BO', slot(29, 0, 0, 26, 35.5, 40), 'EN'].join('\r\n'))
+    const p = part('SYN-S.nc1', text)
+    expect(p.netAreaM2).toBe(0.006715) // 8,000 - (π·13² + 26 x 29) = 6,715.07 mm²
+    close(p.cutLengthMm - 360, 139.68, 0.01) // outline 2 x (100 + 80) = 360
+    expect(p.holes).toEqual([{ diameterMm: 26, count: 1, slotMm: 29 }])
+  })
+
+  it('a file with no slot reads exactly as before (no slot key, no summary change)', () => {
+    const p = read(row(40, 50, 20, ''), row(100, 100, 22, ''))
+    expect(JSON.stringify(p.geometry.holes)).toBe('[{"x":40,"y":50,"d":20},{"x":100,"y":100,"d":22}]')
+    expect(p.holes).toEqual([{ diameterMm: 20, count: 1 }, { diameterMm: 22, count: 1 }])
   })
 })

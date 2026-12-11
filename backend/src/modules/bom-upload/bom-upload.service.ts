@@ -17,6 +17,9 @@ import { decideParts, decideRevs, fillMissingParts, keepPlan, partConflicts, typ
 import { MarkRenameService, type RenamePairInput } from './mark-rename.service'
 import { SEPARATE_DOC_TYPES, dnSlotOf, isDispatchNote } from './filename-classifier'
 import type { BomDocType } from './filename-classifier'
+import { ncStorageKeys, copyStoredNc } from './nc-storage-key'
+import { assertNcUploadFiles } from './upload-body'
+import { inBatches } from '../cutting-plan/cutting-plan.service'
 import { mergeNc, readNcFiles, assertNcHavePart, ncDetailOfRow } from './nc-merge'
 import type { NcCarriedFrom, NcRead } from './nc-merge'
 import { uploadGaps, manualPrefill, manualEntryAttrs, manualMissingLength, manualToParts, type ManualPartInput, type ManualPartPrefill, type ManualEntry } from './manual-parts'
@@ -224,6 +227,7 @@ export class BomUploadService {
     opts: { revs?: RevEdit[]; baseDispatchId?: number | null; userName?: string; renames?: RenamePairInput[]; keep?: KeepChoice; manual?: ManualPartInput[] } = {},
   ) {
     // 1–2. Validate + parse everything (fail fast before any I/O) — same path as preview
+    assertNcUploadFiles(ncFiles) // .nc1 name, ≤ 255 chars, ≤ 64 KB — before any read or write
     const scope: UploadScope = { projectId, zoneId, subZoneId }
     await this.assertNcComplete(scope)
     const prep = await this.carryNc(this.prepare(files, ncFiles, uploadMode, opts.manual ?? []), scope)
@@ -286,9 +290,25 @@ export class BomUploadService {
       savedKeys.push({ docType: f.docType, key, sha256 })
     }
 
-    // 5. Atomic transaction: dispatch + doc_revisions + assemblies + parts + junctions only
-    //    Matching runs after commit to avoid long-running transaction timeouts over high-latency DBs.
+    // 4b. NC1 files (CPP-ST-046), saved 8 at a time. Key goes into ncSaved BEFORE the write
+    //     so a half-written file is cleaned too. Failure rule: before commit the NC files
+    //     are deleted; after commit they stay with their bom_nc_file rows.
+    const ncSaved: string[] = []
+    let committed = false
     try {
+      const ncKeys = ncStorageKeys(`bom/${zone.project.project_code}/${zone.code}/${subZone ? `${subZone.code}/` : ''}`, ncFiles.map(f => f.originalname), revisionForKey)
+      const ncPlan = ncFiles.map((f, i) => ({
+        f,
+        key: ncKeys[i],
+        sha256: crypto.createHash('sha256').update(f.buffer).digest('hex'),
+      }))
+      await inBatches(ncPlan, 8, async ({ f, key }) => {
+        ncSaved.push(key)
+        await this.storage.putObject(key, f.buffer, 'application/octet-stream')
+      })
+
+      // 5. Atomic transaction: dispatch + doc_revisions + assemblies + parts + junctions only
+      //    Matching runs after commit to avoid long-running transaction timeouts over high-latency DBs.
       const asmList = parsed.get('ASSEMBLY_LIST')
       const asmPartList = parsed.get('ASSEMBLY_PART_LIST')
 
@@ -336,6 +356,19 @@ export class BomUploadService {
               file_checksum_sha256: sha256,
               create_uid: uid,
             },
+          })
+        }
+
+        if (ncPlan.length) {
+          await tx.bom_nc_file.createMany({
+            data: ncPlan.map(({ f, key, sha256 }) => ({
+              dispatch_id: d.id,
+              part_mark: f.originalname.replace(/\.nc1$/i, ''),
+              original_filename: f.originalname,
+              storage_key: key,
+              file_size_bytes: f.buffer.length,
+              file_checksum_sha256: sha256,
+            })),
           })
         }
 
@@ -455,6 +488,12 @@ export class BomUploadService {
           })
           for (const row of rows) partIdByMark.set(row.part_mark, row.id)
         }
+        // Stored NC1 of the parts that got their NC values from an earlier row (carried, BDT-D-05; or kept, 2026-12-10):
+        // the new row points at that row's stored file — a copy of its bom_nc_file row, same storage key, no file copy.
+        await copyStoredNc(tx, d.id, new Map([
+          ...[...prep.ncCarried].map(([mark, c]) => [mark, c.source_dispatch_id] as const),
+          ...copyParts.map(p => [p.part_mark, p.dispatch_id] as const),
+        ].filter(([, src]) => src != null) as [string, number][])) // never a mark of this upload's NC files (NC_NO_PART / ncMissing)
         const keptAsmSrc = plan.asmIds.length
           ? await tx.bom_assembly.findMany({ where: { id: { in: plan.asmIds }, dispatch: zoneScope }, include: { assembly_parts: { include: { part: { select: { part_mark: true } } } } } })
           : []
@@ -572,6 +611,7 @@ export class BomUploadService {
 
         return { dispatchId: d.id, assemblyIdByMark, partIdByMark }
       }, { timeout: 30000 })
+      committed = true
 
       // 5. Product matching — runs outside transaction to avoid timeout on high-latency DBs
       if (asmList?.assemblies.length) {
@@ -635,9 +675,15 @@ export class BomUploadService {
       const saved = await this.findOne(dispatchId)
       return renamesSaved === undefined ? saved : { ...saved, renames_saved: renamesSaved }
     } catch (err) {
-      // Rollback: delete saved files
-      for (const { key } of savedKeys) {
-        try { await this.storage.delete(key) } catch {}
+      // Before commit: delete this upload's files (BOM .xlsx and NC1). After commit the
+      // bom_doc_revision / bom_nc_file rows stay, so their files stay too (CPP-D-87 a).
+      if (!committed) {
+        for (const { key } of savedKeys) {
+          try { await this.storage.delete(key) } catch {}
+        }
+        await inBatches(ncSaved, 8, async key => {
+          try { await this.storage.delete(key) } catch {}
+        })
       }
       throw err
     }
@@ -767,7 +813,7 @@ export class BomUploadService {
       const attrs = (row.attributes && typeof row.attributes === 'object' && !Array.isArray(row.attributes) ? row.attributes : {}) as { nc_carried_from?: { dispatch_id: number; upload_label: string }; nc_history?: unknown[] }
       const origin = attrs.nc_carried_from
       const from = origin ?? { dispatch_id: row.dispatch_id, upload_label: nos.has(row.dispatch_id) ? `v.${nos.get(row.dispatch_id)}` : `#${row.dispatch_id}` }
-      carried.set(p.part_mark, { ...from, nc_history: Array.isArray(attrs.nc_history) ? attrs.nc_history : [] })
+      carried.set(p.part_mark, { ...from, nc_history: Array.isArray(attrs.nc_history) ? attrs.nc_history : [], source_dispatch_id: row.dispatch_id })
       const qty = row.qty == null ? null : Number(row.qty)
       const plQty = partListQty.get(p.part_mark) ?? 0
       if (qty != null && plQty > 0 && plQty !== qty) warnings.push(`${p.part_mark}: Part List qty ${plQty}, NC (previous version) qty ${qty} — upload a new NC if the quantity changed`)
@@ -1002,6 +1048,7 @@ export class BomUploadService {
           sub_zone: { select: { id: true, name: true, code: true } },
           create_user: { select: { id: true, name: true } },
           doc_revisions: { select: { doc_type: true } },
+          _count: { select: { nc_files: true } }, // stored NC1 files, read only
         },
       }),
     ])
@@ -1033,6 +1080,7 @@ export class BomUploadService {
         sub_zone: { select: { id: true, name: true, code: true } },
         create_user: { select: { id: true, name: true } },
         doc_revisions: { select: { doc_type: true } },
+        _count: { select: { nc_files: true } }, // stored NC1 files, read only
       },
     })
     if (!d) throw new NotFoundException(`Dispatch ${id} not found`)
@@ -1290,6 +1338,7 @@ export class BomUploadService {
     sub_zone: { id: number; name: string; code: string | null } | null
     create_user: { id: number; name: string }
     doc_revisions?: { doc_type: string }[]
+    _count?: { nc_files: number }
   }, uploadNo: number | null) {
     return {
       id: d.id,
@@ -1302,6 +1351,7 @@ export class BomUploadService {
       source: d.source,
       upload_no: uploadNo,
       doc_count: d.doc_revisions?.length ?? 0,
+      nc_file_count: d._count?.nc_files ?? 0,
       uploaded_at: d.uploaded_at.toISOString(),
       zone: d.zone,
       sub_zone: d.sub_zone,

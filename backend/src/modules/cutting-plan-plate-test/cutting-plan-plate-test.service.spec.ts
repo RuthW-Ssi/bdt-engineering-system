@@ -1,5 +1,5 @@
 import { BadRequestException } from '@nestjs/common'
-import { SET_FILES, setText } from './__fixtures__/synthetic-plates'
+import { ncText, SET_FILES, setText } from './__fixtures__/synthetic-plates'
 import { CuttingPlanPlateTestService } from './cutting-plan-plate-test.service'
 import { REASON } from './nc-plate'
 
@@ -74,7 +74,38 @@ describe('CuttingPlanPlateTestService.parse', () => {
     ])
     expect(r.parts).toHaveLength(2)
     expect(r.files).toBe(3)
+    expect(r.nonPlate).toBe(4) // CPP-ST-040: the count is returned, the files are not
     expect(r.warnings).toEqual([{ file: 'readme.nc1', reason: REASON.noStEn }])
+  })
+
+  it('CPP-ST-035: square is set for a slanted part and null for a square one; the part itself is not turned', () => {
+    const t = (Math.PI * 5) / 180
+    const slanted = ([[0, 0], [1000, 0], [1000, 100], [0, 100]] as [number, number][])
+      .map(([x, y]) => [Math.round((x * Math.cos(t) - y * Math.sin(t)) * 100) / 100, Math.round((x * Math.sin(t) + y * Math.cos(t)) * 100) / 100] as [number, number])
+    const text = ncText({ mark: 'X-5', grade: 'HY370', t: 6, qty: 1, outline: slanted })
+    const [p] = svc.parse([{ originalname: 'X-5.nc1', buffer: Buffer.from(text) }]).parts
+    expect(p.square!.deg).toBeCloseTo(-5, 2)
+    expect(p.square!.boxMm.widthMm).toBeCloseTo(100, 1)
+    expect(p.geometry.outer.slice(0, 4).map(q => [q.x, q.y])).toEqual(slanted) // as the NC1 draws it
+    expect(p.outerMm.widthMm).toBeGreaterThan(186) // the NC1 box, before any turn
+    const r = svc.parse(sample())
+    expect(r.parts.map(x => x.square)).toEqual(r.parts.map(() => null)) // the 17 synthetic plates have no slanted outline
+  })
+
+  it('CPP-ST-040: no non-plate file gives nonPlate 0', () => {
+    expect(svc.parse(sample()).nonPlate).toBe(0)
+  })
+
+  it('CPP-ST-040: outerMm is the outline box with arcs, not the header size; width <= length', () => {
+    // 137.58 x 62.27 rectangle whose top side bulges 0.59 mm (r 4,011.0 on the 137.58 chord: sagitta
+    // 4,011 - sqrt(4,011² - 68.79²) = 0.590 mm); the header keeps 137.58 x 62.27, as Tekla writes it
+    const text = ncText({ mark: 'X-9', grade: 'HY370', t: 6, qty: 1, outline: [[0, 0], [137.58, 0], [137.58, 62.27, 4011], [0, 62.27]], lengthMm: 137.58, widthMm: 62.27 })
+    const [p] = svc.parse([{ originalname: 'X-9.nc1', buffer: Buffer.from(text) }]).parts
+    expect([p.lengthMm, p.widthMm]).toEqual([137.58, 62.27])
+    expect(p.outerMm).toEqual({ widthMm: 62.86, lengthMm: 137.58 })
+    // a plain rectangle: the box is the header size, smaller side first
+    const [q] = svc.parse(sample()).parts.filter(x => x.mark === 'SP-1')
+    expect(q.outerMm).toEqual({ widthMm: 145, lengthMm: 320 })
   })
 
   it('group totals stay finite: samples + bad files + 500 marks just under the per-mark limit in one group (QA r2)', () => {
@@ -105,5 +136,58 @@ describe('CuttingPlanPlateTestService.parse', () => {
     ])
     expect(r.parts[0]).toMatchObject({ mark: 'SP-1', file: 'แผ่น-SP-1.nc1' }) // mark from the NC1 header
     expect(r.warnings[0].file).toBe('ไม่มี-AK.nc1')
+  })
+
+  it('the duplicate check ignores case and spaces: sp-1 after SP-1 is left out as a duplicate', () => {
+    const text = setText('SP-1')
+    const r = svc.parse([
+      { originalname: 'a.nc1', buffer: Buffer.from(text) },
+      { originalname: 'b.nc1', buffer: Buffer.from(text.replace(/SP-1/g, 'sp - 1')) },
+    ])
+    expect(r.parts.map(p => p.mark)).toEqual(['SP-1'])
+    expect(r.warnings).toEqual([{ file: 'b.nc1', reason: REASON.duplicate }])
+  })
+})
+
+// CPP-ST-004: the 17-plate synthetic set, nested per group on the pilot sizes (ST-003 design note) with the legacy total gaps
+describe('CuttingPlanPlateTestService.nest', () => {
+  const svc = new CuttingPlanPlateTestService()
+  const PILOT: Record<string, [number, number][]> = {
+    'HY370|5': [[1524, 6000], [1480, 6000], [1480, 5900]],
+    'HY370|8': [[1480, 9000], [1524, 9000], [1524, 6000]],
+    'HY370|12': [[1524, 6000], [1219, 13500], [1219, 6000]],
+    '*|16': [[1480, 6000], [1480, 9530], [1460, 9530]],
+  }
+  it('every group of the SET passes the result check; plate area >= net area; 75 pieces placed; % uses the net area', async () => {
+    const { parts, groups } = svc.parse(sample())
+    let pieces = 0
+    for (const g of groups) {
+      const stock = (PILOT[`${g.grade}|${g.thicknessMm}`] ?? PILOT['*|16']).map(([widthMm, lengthMm]) => ({ widthMm, lengthMm }))
+      const mine = parts.filter(p => p.grade === g.grade && p.thicknessMm === g.thicknessMm)
+      const r = await svc.nest({ grade: g.grade, thicknessMm: g.thicknessMm, spacingMm: 7.5, marginMm: 12.5, kerfMm: 2.5, stock,
+        parts: mine.map(p => ({ mark: p.mark, qty: p.qty, netAreaM2: p.netAreaM2, outer: p.geometry.outer })) })
+      expect(r.tooBig).toEqual([])
+      expect(r.totals.plates).toBeGreaterThanOrEqual(Math.ceil(r.totals.netAreaM2 / Math.max(...stock.map(s => (s.widthMm * s.lengthMm) / 1e6))))
+      const net = mine.reduce((s, p) => s + p.netAreaM2 * p.qty, 0)
+      expect(r.totals.netAreaM2).toBeCloseTo(net, 5)
+      const gross = mine.reduce((s, p) => s + p.areaM2 * p.qty, 0)
+      if (mine.some(p => p.holes.length)) expect(net).toBeLessThan(gross - 1e-6) // holes taken off
+      else expect(net).toBeCloseTo(gross, 6) // HY370 5 mm has no holes
+      pieces += r.totals.pieces
+    }
+    expect(pieces).toBe(75)
+  })
+  it('bad input from the nester is a 400', async () => {
+    const outer = [{ x: 0, y: 0, r: 0 }, { x: 0, y: 0, r: 0 }, { x: 0, y: 0, r: 0 }]
+    await expect(svc.nest({ grade: null, thicknessMm: 5, spacingMm: 0, marginMm: 0, kerfMm: 0, stock: [{ widthMm: 100, lengthMm: 100 }], parts: [{ mark: 'Z', qty: 1, netAreaM2: 0.000001, outer }] }))
+      .rejects.toThrow(new BadRequestException('Z: the outline has no width'))
+  })
+  // CPP-ST-057: the service has no Prisma at all, so a run with remnants can read and write nothing; remnantStock reaches the nester
+  it('CPP-ST-057: a run with remnantStock puts the parts on the remnant and keeps the service free of any DB handle', async () => {
+    const outer = [{ x: 0, y: 0, r: 0 }, { x: 400, y: 0, r: 0 }, { x: 400, y: 400, r: 0 }, { x: 0, y: 400, r: 0 }]
+    const r = await svc.nest({ grade: 'HY370', thicknessMm: 12, spacingMm: 5, marginMm: 5, kerfMm: 5, stock: [{ widthMm: 1500, lengthMm: 6000 }],
+      remnantStock: [{ id: 1, offcutNo: 'R-001', widthMm: 500, lengthMm: 2000, count: 1 }], parts: [{ mark: 'A', qty: 2, netAreaM2: 0.16, outer }] })
+    expect(r.plates[0].remnant).toEqual({ id: 1, offcutNo: 'R-001' })
+    expect(Object.keys(svc)).toEqual(['nestOpts']) // only the spec-only nester options (CPP-D-132 a), no DB handle
   })
 })
