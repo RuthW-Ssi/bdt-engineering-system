@@ -1,5 +1,5 @@
 import { Box, boxOf, circleOf, V } from './nc-plate'
-import { clear, PAIR_FLAT_MM } from './plate-pair'
+import { clear, PAIR_FLAT_MM, type Meter } from './plate-pair'
 import { pieceShape } from './plate-shape'
 
 // CP-Plate-Test notch blocks (R&D 2026-12-10, Tao: "ทำให้เหมือน smart production"). Smart Production sets two parts that each have a
@@ -123,6 +123,7 @@ export function notchesOf(outer: V[]): Notch[] {
 export function notchBlock(
   pa: number, A: Notch, pb: number, B: Notch, outerB: V[], gapMm: number, grid: number,
   disc: { part: number; outer: V[]; d: number } | null,
+  meter?: Meter, // every clear() adds |A| x |B| to it (plate-nester's block meter)
 ): Block | null {
   const boxB = boxOf(outerB)
   const rotB = (B.rot + 180) % 360
@@ -135,15 +136,15 @@ export function notchBlock(
   const at = (ty: number) => sB.poly.map(p => ({ x: p.x + tx, y: p.y + ty }))
   let hi = A.h + Gt + 1 // boxes apart: clear
   let lo = A.h - Math.min(A.h, B.h) / 2
-  if (clear(A.poly, at(lo), Gt)) return null // they slide into each other: not a face-to-face fit
+  if (clear(A.poly, at(lo), Gt, meter)) return null // they slide into each other: not a face-to-face fit
   while (hi - lo > BISECT_MM) {
     const mid = (lo + hi) / 2
-    if (clear(A.poly, at(mid), Gt)) hi = mid
+    if (clear(A.poly, at(mid), Gt, meter)) hi = mid
     else lo = mid
   }
   const ty = Math.ceil(hi * grid) / grid
   const PB = at(ty)
-  if (!clear(A.poly, PB, gapMm + 2 * PAIR_FLAT_MM)) return null
+  if (!clear(A.poly, PB, gapMm + 2 * PAIR_FLAT_MM, meter)) return null
   const pieces: { part: number; rot: number; x: number; y: number; sx: number; sy: number }[] = [
     { part: pa, rot: A.rot, x: 0, y: 0, sx: A.w, sy: A.h },
     { part: pb, rot: rotB, x: tx, y: ty, sx: sB.w, sy: sB.h },
@@ -158,7 +159,7 @@ export function notchBlock(
     const dy = Math.round((ccy - sD.h / 2) * grid) / grid
     if (rd <= 0) return null
     const PD = sD.poly.map(p => ({ x: p.x + dx, y: p.y + dy }))
-    if (!clear(A.poly, PD, gapMm + 2 * PAIR_FLAT_MM) || !clear(PB, PD, gapMm + 2 * PAIR_FLAT_MM)) return null
+    if (!clear(A.poly, PD, gapMm + 2 * PAIR_FLAT_MM, meter) || !clear(PB, PD, gapMm + 2 * PAIR_FLAT_MM, meter)) return null
     pieces.push({ part: disc.part, rot: 0, x: dx, y: dy, sx: sD.w, sy: sD.h })
   }
   const minX = Math.min(...pieces.map(p => p.x))

@@ -5,7 +5,7 @@ import { columnPack } from './plate-columns'
 import { cutLeftover, steelUsedM2, twoCuts } from './plate-cut'
 import { KG_PER_M2_PER_MM, MIN_REMNANT_AREA_M2, partFeet, plateLeftover, PlateLeftover, RemnantRule } from './plate-remnant'
 import { turnLoop } from './plate-turn'
-import { outlineClash, pieceShape, shapePass } from './plate-shape'
+import { outlineClash, pieceShape, SHAPE_PASS, shapePass } from './plate-shape'
 import { BlockPiece, discOf, notchBlock, notchesOf, sameNotch } from './plate-notch'
 
 // CP-Plate-Test nesting, first version (CPP-ST-004, 2026-12-01). Each part is placed by its outer bounding box, so a
@@ -115,6 +115,11 @@ export const WORK_BUDGET = 150_000_000
 // CPP-ST-051 (CPP-D-97): work units of the 180 degree pair search for one group, on its own meter; never WORK_BUDGET. Research
 // 2026-12-08: the heaviest group's pairing took 224 M units (0.3-0.5 s); these units are much cheaper than phase 1's.
 export const PAIR_GROUP_CAP = 600_000_000
+// Notch blocks (security review 2026-12-11): their own meter and cap, like PAIR_GROUP_CAP for pairOf, plus the request deadline. Units:
+// clear() segment pairs, and for the notch scan 4 turns x outline points x box side (mm). Only the most promising kinds are tried.
+export const BLOCK_GROUP_CAP = 100_000_000 // the heaviest real groups tried use 3-4 M (bangna-12 HY370 10 mm, 2026-12-11)
+export const BLOCK_TOP_NOTCHED = 24 // notched kinds tried: most box waste (box - net area) first
+export const BLOCK_TOP_DISCS = 8 // discs tried: largest box first, among the discs that fit some notch
 // CPP-ST-045 (CPP-D-80 b): work units for the move search of one group, apart from phase 2's budget.
 export const MOVE_BUDGET = 100_000_000 // calibrated 2026-12-04 on Apple M-series, node 22: scale case (a) of CPP-ST-036 (500 marks x 20 pcs, 6 sizes), move search ~1.0 s
 // CPP-ST-053 (CPP-D-97): the beam packer is one more phase 1 candidate on groups of at most BEAM_MAX_PCS pieces. All values come from the
@@ -406,7 +411,7 @@ export async function stockSearch(env: SearchEnv, S: Search, q: number[], list: 
   return true
 }
 
-type NestOpts = { budget?: number; moveBudget?: number; deadline?: number; pairCap?: number; mode?: 'most-parts' | 'parts-offcut'; noBlocks?: boolean }
+type NestOpts = { budget?: number; moveBudget?: number; deadline?: number; pairCap?: number; blockCap?: number; mode?: 'most-parts' | 'parts-offcut'; noBlocks?: boolean }
 const norm = (s: NestStock): NestStock => ({ widthMm: Math.min(s.widthMm, s.lengthMm), lengthMm: Math.max(s.widthMm, s.lengthMm) })
 const sizeKey = (s: { widthMm: number; lengthMm: number }) => `${s.widthMm}x${s.lengthMm}`
 
@@ -450,7 +455,8 @@ export async function nestPlates(input: NestInput, opts: NestOpts = {}): Promise
   opts = withDeadline(opts, Date.now())
   const r = await nestBoxPlan(input, opts)
   if ((opts.mode ?? 'most-parts') !== 'most-parts') return r
-  // true-shape consolidation (2026-12-09): Most parts only; returns r itself when nothing improves or a check fails
+  // true-shape consolidation (2026-12-09): Most parts only; returns r itself when nothing improves or a check fails. Off: CPP-D-131 a
+  if (!SHAPE_PASS) return r
   const shaped = await shapePass(input, r, { deadline: opts.deadline })
   if (shaped === r) return r
   try { assertResult(input, shaped, 'most-parts') } catch (e) { console.warn(`[cp-plate-test] shape pass result failed the check, box plan kept: ${(e as Error).message}`); return r }
@@ -665,7 +671,7 @@ async function nestCore(input: NestInput, opts: NestOpts = {}): Promise<PlateNes
 
   // R&D 2026-12-10 notch blocks (plate-notch.ts): two notched pieces notch to notch, a disc in the round hole, packed as one box
   const nPaired = kinds.length
-  if (!opts.noBlocks) buildBlocks(kinds, nSingle, fit.map(f => sorted[f.i].outer), gapMm, G, sheets)
+  const blockOut = opts.noBlocks ? false : await buildBlocks(kinds, nSingle, fit.map(f => sorted[f.i].outer), gapMm, G, sheets, endAt, opts.blockCap ?? BLOCK_GROUP_CAP)
   const mode = opts.mode ?? 'most-parts'
   if (mode === 'parts-offcut' && !input.remnant) throw new PlateNestError('Most parts + remnants needs the remnant values')
   // CPP-ST-058 (CPP-D-108): an absent Min remnant area means 0.4 m²; no rule at all = no remnant can be counted
@@ -809,7 +815,7 @@ async function nestCore(input: NestInput, opts: NestOpts = {}): Promise<PlateNes
     }
   }
 
-  const result = toResult(input, allSheets, kinds, all, [...S.bestPlan, ...fixed], tooBig, S.cutShort || pairOut) // pairOut: the pairing cap (PAIR_GROUP_CAP, never WORK_BUDGET) ran out, the marks not reached stay single
+  const result = toResult(input, allSheets, kinds, all, [...S.bestPlan, ...fixed], tooBig, S.cutShort || pairOut || blockOut) // pairOut: the pairing cap (PAIR_GROUP_CAP, never WORK_BUDGET) ran out, the marks not reached stay single
   // CPP-ST-058: Most parts leftover = the (at most 2) rectangular cuts; mode 2 keeps plateLeftover
   if (rule) for (const p of result.plates) p.leftover = mode === 'most-parts' ? cutLeftover(p, result, rule) : plateLeftover(p, result, rule)
   try {
@@ -829,45 +835,61 @@ async function nestCore(input: NestInput, opts: NestOpts = {}): Promise<PlateNes
  * R&D 2026-12-10 (plate-notch.ts): block kinds of two notched pieces (same or other marks, notch radii within 1 mm) set notch to
  * notch, with a disc in the hole when one fits. One kind per (A, B, disc) that saves box area against the single boxes; qty = the
  * greedy count on the full quantities (the runs choose again on what is left). Appended after the pair kinds.
+ * Bounded (security review 2026-12-11): the top BLOCK_TOP_NOTCHED notched kinds and BLOCK_TOP_DISCS discs only, its own meter capped
+ * at `cap` and the request deadline `endAt`; when either is hit it stops and keeps the blocks found so far. Returns true when it stopped.
  */
-function buildBlocks(kinds: Kind[], nSingle: number, outers: V[][], gapMm: number, G: number, sheets: Sheet[]) {
+export async function buildBlocks(kinds: Kind[], nSingle: number, outers: V[][], gapMm: number, G: number, sheets: Sheet[], endAt: number, cap: number = BLOCK_GROUP_CAP): Promise<boolean> {
+  const meter = { work: 0 }
+  const out = () => meter.work > cap || Date.now() > endAt
+  let stopped = false
   const notch = new Map<number, ReturnType<typeof notchesOf>>()
   const discs: { part: number; outer: V[]; d: number }[] = []
   for (let i = 0; i < nSingle; i++) {
+    if (out()) { stopped = true; break }
     const d = discOf(outers[i])
     if (d) { discs.push({ part: i, outer: outers[i], d }); continue }
+    meter.work += 4 * outers[i].length * Math.ceil(Math.max(kinds[i].box.sizeX, kinds[i].box.sizeY))
     const ns = notchesOf(outers[i])
     if (ns.length) notch.set(i, ns)
+    if (i % 32 === 31) await tick()
   }
-  if (!notch.size) return
+  if (!notch.size) return stopped
   const foot = (i: number) => (kinds[i].w + G) * (kinds[i].h + G)
   const cands: { pieces: BlockPiece[]; w: number; h: number; gain: number }[] = []
-  const ids = [...notch.keys()]
-  for (let x = 0; x < ids.length; x++) for (let y = x; y < ids.length; y++) {
-    const a = ids[x]
-    const b = ids[y]
-    if (a === b && kinds[a].qty < 2) continue
-    for (const A of notch.get(a)!) for (const B of notch.get(b)!) {
-      if (!sameNotch(A, B)) continue
-      for (const disc of [...discs.filter(d => d.d + 2 * gapMm <= 2 * Math.min(A.r, B.r) + 1), null]) {
-        const blk = notchBlock(a, A, b, B, outers[b], gapMm, GRID, disc)
-        if (!blk) continue
-        const singles = foot(a) + foot(b) + (disc ? foot(disc.part) : 0)
-        const gain = singles - (blk.w + G) * (blk.h + G)
-        if (gain < 0.05 * singles) continue // the pair rule (PAIR_MIN_GAIN): a block must save at least 5 % of the single boxes
-        const kd = { w: blk.w, h: blk.h } as Kind
-        if (!sheets.some(s => fitsOn(kd, s, G))) continue
-        cands.push({ ...blk, gain })
+  const ids = [...notch.keys()].sort((a, b) => (foot(b) - kinds[b].net) - (foot(a) - kinds[a].net) || a - b).slice(0, BLOCK_TOP_NOTCHED).sort((a, b) => a - b)
+  const maxR = Math.max(...ids.flatMap(i => notch.get(i)!.map(n => n.r)))
+  const useDiscs = discs.filter(d => d.d + 2 * gapMm <= 2 * maxR + 1).sort((p, q) => foot(q.part) - foot(p.part) || p.part - q.part).slice(0, BLOCK_TOP_DISCS).sort((p, q) => p.part - q.part)
+  scan: for (let x = 0; x < ids.length; x++) {
+    if (x) await tick()
+    for (let y = x; y < ids.length; y++) {
+      const a = ids[x]
+      const b = ids[y]
+      if (a === b && kinds[a].qty < 2) continue
+      for (const A of notch.get(a)!) for (const B of notch.get(b)!) {
+        if (!sameNotch(A, B)) continue
+        for (const disc of [...useDiscs.filter(d => d.d + 2 * gapMm <= 2 * Math.min(A.r, B.r) + 1), null]) {
+          if (out()) { stopped = true; break scan }
+          const blk = notchBlock(a, A, b, B, outers[b], gapMm, GRID, disc, meter)
+          if (!blk) continue
+          const singles = foot(a) + foot(b) + (disc ? foot(disc.part) : 0)
+          const gain = singles - (blk.w + G) * (blk.h + G)
+          if (gain < 0.05 * singles) continue // the pair rule (PAIR_MIN_GAIN): a block must save at least 5 % of the single boxes
+          const kd = { w: blk.w, h: blk.h } as Kind
+          if (!sheets.some(s => fitsOn(kd, s, G))) continue
+          cands.push({ ...blk, gain })
+        }
       }
     }
   }
-  if (!cands.length) return
+  if (!cands.length) return stopped
   cands.sort((p, q) => q.gain - p.gain)
   const rest = kinds.map(k => k.qty)
   const count = cands.map(() => 0)
   for (let more = true; more;) {
     more = false
+    if (out()) { stopped = true; break } // counts so far stay
     for (let c = 0; c < cands.length; c++) {
+      meter.work++
       const need = new Map<number, number>()
       for (const p of cands[c].pieces) need.set(p.part, (need.get(p.part) ?? 0) + 1)
       if ([...need].every(([i, n]) => rest[i] >= n)) { need.forEach((n, i) => { rest[i] -= n }); count[c]++; more = true; break }
@@ -885,6 +907,7 @@ function buildBlocks(kinds: Kind[], nSingle: number, outers: V[][], gapMm: numbe
     for (const p of c.pieces) per.set(p.part, (per.get(p.part) ?? 0) + 1)
     per.forEach((n, part) => { (kinds[part].inBlocks ??= []).push({ k: i, n }) })
   })
+  return stopped
 }
 
 // --- CPP-ST-033: phase 2 of Most parts + remnants -----------------------------------------------------------------------
