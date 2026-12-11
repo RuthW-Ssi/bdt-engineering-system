@@ -5,7 +5,7 @@ import { columnPack } from './plate-columns'
 import { cutLeftover, steelUsedM2, twoCuts } from './plate-cut'
 import { KG_PER_M2_PER_MM, MIN_REMNANT_AREA_M2, partFeet, plateLeftover, PlateLeftover, RemnantRule } from './plate-remnant'
 import { turnLoop } from './plate-turn'
-import { outlineClash, pieceShape, SHAPE_PASS, shapePass } from './plate-shape'
+import { outlineClash, pieceShape, shapePass } from './plate-shape'
 import { BlockPiece, discOf, notchBlock, notchesOf, sameNotch } from './plate-notch'
 
 // CP-Plate-Test nesting, first version (CPP-ST-004, 2026-12-01). Each part is placed by its outer bounding box, so a
@@ -455,8 +455,7 @@ export async function nestPlates(input: NestInput, opts: NestOpts = {}): Promise
   opts = withDeadline(opts, Date.now())
   const r = await nestBoxPlan(input, opts)
   if ((opts.mode ?? 'most-parts') !== 'most-parts') return r
-  // true-shape consolidation (2026-12-09): Most parts only; returns r itself when nothing improves or a check fails. Off: CPP-D-131 a
-  if (!SHAPE_PASS) return r
+  // true-shape consolidation (2026-12-09): Most parts only; returns r itself when nothing improves or a check fails
   const shaped = await shapePass(input, r, { deadline: opts.deadline })
   if (shaped === r) return r
   try { assertResult(input, shaped, 'most-parts') } catch (e) { console.warn(`[cp-plate-test] shape pass result failed the check, box plan kept: ${(e as Error).message}`); return r }
