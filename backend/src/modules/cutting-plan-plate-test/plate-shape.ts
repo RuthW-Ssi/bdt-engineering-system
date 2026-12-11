@@ -18,10 +18,6 @@ import type { NestInput, NestPlate, Placement, PlateNestResult } from './plate-n
 
 type P = { x: number; y: number }
 
-/** CPP-D-131 a (2026-12-11): the true-shape pass is off; the code stays and must stay safe to switch on. Off, Most parts is the box
- *  plan (with its pairs and notch blocks) and free rotation is off with it. On, its result depends on the clock when the 20 s
- *  safety exit ends it before the work budget (reviewer finding 2026-12-11). */
-export const SHAPE_PASS = false
 export const SHAPE_CELL_MM = 5
 /** Free rotation (Tao 2026-12-09): finer angles for a piece that fits at no right angle. */
 export const FREE_ROTATION = true
@@ -32,12 +28,6 @@ const QUARTERS = [0, 90, 180, 270]
 export const SHAPE_BUDGET = 6_000_000_000 // ~16 s on Apple M-series, node 22 (one smoke call 2026-12-09: 1.5e9 units in 3.9 s)
 /** Safety exit only (the work budget normally ends the pass). */
 export const SHAPE_SAFETY_MS = 20_000
-/** Bitmap words (Uint32) one packing attempt may hold at once (security review 2026-12-11): 32 Mi words = 128 MB. Over it the
- *  pass stops and the box plan stays. Allocated words also count as work, so they spend the budget like other work. */
-export const SHAPE_MAP_WORDS_CAP = 32 * 1024 * 1024
-/** The pass is skipped when the largest plate's grid cells x distinct kinds is over this: the maps would not fit the cap above
- *  (all maps of one attempt ~ cells x kinds / 8 words with 4 turns). E.g. 12,000 x 2,500 mm at 5 mm = 1.2 M cells -> 208 kinds. */
-export const SHAPE_CELLS_X_KINDS_MAX = 250_000_000
 const FLAT = PAIR_FLAT_MM // chord error of the flattening; polygons are checked at gap + 2 x FLAT
 const EPS = 1e-3
 const WIN_ITERS = 6
@@ -197,7 +187,7 @@ interface Grid { id: number; L: number; W: number; e: number; S: number; infl: n
 class Group {
   kinds: SKind[] = []
   index = new Map<string, number>()
-  constructor(public input: NestInput, public result: PlateNestResult, public S: number, public infl: number, public meter: Meter, public mapCap = SHAPE_MAP_WORDS_CAP) {}
+  constructor(public input: NestInput, public result: PlateNestResult, public S: number, public infl: number, public meter: Meter) {}
   kindOf(mark: string, paired: boolean): number {
     const key = `${mark}|${paired ? 1 : 0}`
     let i = this.index.get(key)
@@ -267,7 +257,6 @@ class Pack {
   private occRowsCache: Int32Array[] | null = null
   maps = new Map<number, Map2[]>()
   maxX = 0
-  words = 0 // bitmap words this attempt holds now (SHAPE_MAP_WORDS_CAP)
   constructor(private G: Group, private g: Grid, fixed: Piece[], private xLimit = Infinity, private yLimit = Infinity) {
     this.occ = new Uint8Array(g.NX * g.NY)
     for (const p of fixed) { const cv = G.pieceCov(p, g); this.markOcc(cv.rows, cv.r0); this.maxX = Math.max(this.maxX, p.x + p.w) }
@@ -318,11 +307,7 @@ class Pack {
     const Jmax = Math.floor((Math.min(W - e, this.yLimit) - e - v.shape.h - 0.001) / S)
     if (Imax < 0 || Jmax < 0) return null
     const Wd = (Imax + 1 + 31) >> 5
-    const words = (Jmax + 1) * Wd
-    if (this.words + words > this.G.mapCap) throw new Error(`shape pass map memory over ${this.G.mapCap} words`)
-    this.words += words
-    this.G.meter.work += words
-    const m: Map2 = { k, v, Imax, Jmax, Wd, bits: new Uint32Array(words), cur: new Int32Array(Jmax + 1) }
+    const m: Map2 = { k, v, Imax, Jmax, Wd, bits: new Uint32Array((Jmax + 1) * Wd), cur: new Int32Array(Jmax + 1) }
     const rows = this.occRows()
     const NY = this.g.NY
     for (let J = 0; J <= Jmax; J++) {
@@ -343,12 +328,6 @@ class Pack {
     const list: Map2[] = []
     for (const v of this.G.quarters(k)) { const m = this.build(k, v); if (m) list.push(m) }
     this.maps.set(k, list)
-  }
-  private release(m: Map2) { this.words -= m.bits.length }
-  /** drop the maps of a kind with no piece left to place (or none that fits): later placements do not update them */
-  private drop(k: number) {
-    for (const m of this.maps.get(k) ?? []) this.release(m)
-    this.maps.delete(k)
   }
   private apply(rows: Int32Array[], rr0: number, active: Map2[]) {
     for (const m of active) {
@@ -394,7 +373,7 @@ class Pack {
   /** place entries (kind indices) in order; returns the placed pieces per entry index and the entry indices left over */
   run(order: number[], fineOk: () => boolean, stop: () => boolean): { placed: Map<number, Piece>; un: number[] } {
     const left = new Map<number, number>()
-    for (const k of order) left.set(k, (left.get(k) ?? 0) + 1) // maps are built when a kind's first piece comes (lazily)
+    for (const k of order) { left.set(k, (left.get(k) ?? 0) + 1); this.need(k) }
     const dead = new Set<number>()
     const placed = new Map<number, Piece>()
     const un: number[] = []
@@ -402,7 +381,6 @@ class Pack {
     order.forEach((k, idx) => {
       left.set(k, left.get(k)! - 1)
       if (dead.has(k) || stop()) { un.push(idx); return }
-      this.need(k) // built from the cells taken so far: the same map as built first and updated by every placement since
       let best: { m: Map2; I: number; J: number } | null = null
       for (const m of this.maps.get(k)!) {
         const b = this.bestOf(m)
@@ -414,11 +392,10 @@ class Pack {
           const m = this.build(k, v)
           if (!m) continue
           const b = this.bestOf(m)
-          this.release(m) // fine-angle maps are used once, never updated
           if (b && (!best || b.I < best.I || (b.I === best.I && b.J < best.J))) best = { m, ...b }
         }
       }
-      if (!best) { dead.add(k); this.drop(k); un.push(idx); return }
+      if (!best) { dead.add(k); un.push(idx); return }
       const { m, I, J } = best
       const rows = shiftCov(m.v.cv, I)
       const rr0 = J + m.v.cv.r0
@@ -428,7 +405,6 @@ class Pack {
       const y = e + J * S
       placed.set(idx, { k, x, y, rot: m.v.rot, w: s.w, h: s.h, ...(s.box ? { box: s.box } : {}) })
       this.maxX = Math.max(this.maxX, x + s.w)
-      if (left.get(k) === 0) this.drop(k)
       const act: Map2[] = []
       for (const [k2, ms] of this.maps) if ((left.get(k2) ?? 0) > 0 && !dead.has(k2)) act.push(...ms)
       this.apply(rows, rr0, act)
@@ -451,7 +427,7 @@ interface Inst { row: NestPlate; g: Grid; pieces: Piece[]; alive: boolean; touch
  * The true-shape consolidation pass of one Most parts result. Returns the same result when nothing improves, when the pass
  * fails, or when the result check fails; plates the pass changed carry `shaped: true` and are checked on their outlines.
  */
-export async function shapePass(input: NestInput, r: PlateNestResult, opts: ShapeOpts = {}): Promise<PlateNestResult> {
+export async function shapePass(input: NestInput, r: PlateNestResult, opts: { deadline?: number; budget?: number } = {}): Promise<PlateNestResult> {
   try {
     return await shapeRun(input, r, opts)
   } catch (e) {
@@ -460,10 +436,7 @@ export async function shapePass(input: NestInput, r: PlateNestResult, opts: Shap
   }
 }
 
-/** deadline / budget: as the box search; mapWordsCap: SHAPE_MAP_WORDS_CAP unless a spec sets a smaller one */
-export interface ShapeOpts { deadline?: number; budget?: number; mapWordsCap?: number }
-
-async function shapeRun(input: NestInput, r: PlateNestResult, opts: ShapeOpts): Promise<PlateNestResult> {
+async function shapeRun(input: NestInput, r: PlateNestResult, opts: { deadline?: number; budget?: number }): Promise<PlateNestResult> {
   const started = Date.now()
   const endAt = Math.min(opts.deadline ?? Infinity, started + SHAPE_SAFETY_MS)
   const budget = opts.budget ?? SHAPE_BUDGET
@@ -475,7 +448,7 @@ async function shapeRun(input: NestInput, r: PlateNestResult, opts: ShapeOpts): 
   const infl = (gap + 2 * FLAT) / 2 + 0.05 // covers apart => flattened outlines >= gap + 2 FLAT + 0.1 apart
   const pad = Math.ceil(infl / S) * S
   const rule: RemnantRule | undefined = input.remnant ? { ...input.remnant, minAreaM2: input.remnant.minAreaM2 ?? MIN_REMNANT_AREA_M2 } : undefined
-  const G = new Group(input, r, S, infl, meter, opts.mapWordsCap)
+  const G = new Group(input, r, S, infl, meter)
 
   // plate instances: stock plates that are not on an added size; remnant and added plates stay as they are
   const insts: Inst[] = []
@@ -495,7 +468,7 @@ async function shapeRun(input: NestInput, r: PlateNestResult, opts: ShapeOpts): 
     }
   }
   if (insts.length < 2) return r
-  if (Math.max(...insts.map(it => it.g.NX * it.g.NY)) * G.kinds.length > SHAPE_CELLS_X_KINDS_MAX) return r // maps too big: box plan stays
+  const pcsBefore = insts.map(it => it.pieces.length).join('/')
 
   const net = (ps: Piece[]) => ps.reduce((a, p) => a + G.kinds[p.k].area, 0)
   const steelOf = (it: Inst, ps: Piece[]) => {
@@ -673,6 +646,7 @@ async function shapeRun(input: NestInput, r: PlateNestResult, opts: ShapeOpts): 
       failed.add(pi)
     }
   }
+  console.log(`[cp-plate-test] shape pass: plates ${insts.length} -> ${insts.filter(x => x.alive).length}, pcs per plate ${pcsBefore} -> ${insts.filter(x => x.alive).map(x => x.pieces.length).join('/')}, work ${meter.work}, ${Date.now() - started} ms, ${JSON.stringify(stat)}`)
   if (!insts.some(x => x.touched)) return r
 
   // every piece exactly once
