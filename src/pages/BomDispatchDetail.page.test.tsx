@@ -71,3 +71,17 @@ describe('BomDispatchDetail — pre-shop revision', () => {
     expect(screen.getByText('Pre-shop v.3 → v.1')).toBeInTheDocument()
   })
 })
+
+describe('BomDispatchDetail — stored NC1 files', () => {
+  afterEach(() => { detailExtra = {} })
+  it('shows the count of stored NC1 files, a dash when 0', () => {
+    diffResult = { data: undefined, isLoading: true, isError: false }
+    detailExtra = { nc_file_count: 12 }
+    const { unmount } = renderAt()
+    expect(screen.getByTestId('nc-file-count').textContent).toBe('NC1 files: 12')
+    unmount()
+    detailExtra = { nc_file_count: 0 }
+    renderAt()
+    expect(screen.getByTestId('nc-file-count').textContent).toBe('NC1 files: –')
+  })
+})

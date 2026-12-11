@@ -13,6 +13,7 @@ export interface DispatchSummaryDto {
   revision: number
   source: string // BOM_UPLOAD | PRE_SHOP (BOM-page pre-shop, revision ≥ 1) | BIM_PLACEHOLDER
   doc_count: number
+  nc_file_count?: number // stored NC1 files of this upload
   uploaded_at: string
   zone: { id: number; code: string; label: string }
   sub_zone: { id: number; name: string; code: string | null } | null

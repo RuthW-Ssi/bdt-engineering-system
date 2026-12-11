@@ -18,6 +18,8 @@ import { MarkRenameService, type RenamePairInput } from './mark-rename.service'
 import { SEPARATE_DOC_TYPES, dnSlotOf, isDispatchNote } from './filename-classifier'
 import type { BomDocType } from './filename-classifier'
 import { parseNcDetail } from './nc-parser'
+import { ncStorageNames } from './nc-storage-key'
+import { inBatches } from '../cutting-plan/cutting-plan.service'
 import { aliasesOf } from '../mark-rename/mark-alias'
 import type { NcDetail } from './nc-parser'
 import type { QueryDispatchDto } from './dto/dispatch.dto'
@@ -176,6 +178,11 @@ export class BomUploadService {
   ) {
     // 1–2. Validate + parse everything (fail fast before any I/O) — same path as preview
     const prep = this.prepare(files, ncFiles, uploadMode)
+    for (const nc of ncFiles) {
+      if (nc.originalname.length > 255) {
+        throw new BadRequestException('NC file name too long (over 255 characters): ' + nc.originalname.slice(0, 40) + '…')
+      }
+    }
     const { parsed, dedupedParts } = prep
     const { zone, subZone } = await this.scopeOf({ projectId, zoneId, subZoneId })
     await assertZoneMode(this.prisma, { projectId, zoneId, subZoneId }, uploadMode)
@@ -213,9 +220,26 @@ export class BomUploadService {
       savedKeys.push({ docType: f.docType, key, sha256 })
     }
 
-    // 5. Atomic transaction: dispatch + doc_revisions + assemblies + parts + junctions only
-    //    Matching runs after commit to avoid long-running transaction timeouts over high-latency DBs.
+    // 4b. NC1 files (CPP-ST-046), saved 8 at a time. Key goes into ncSaved BEFORE the write
+    //     so a half-written file is cleaned too. Failure rule: before commit the NC files
+    //     are deleted; after commit they stay with their bom_nc_file rows.
+    const ncSaved: string[] = []
+    let committed = false
     try {
+      const ncSafe = ncStorageNames(ncFiles.map(f => f.originalname))
+      const ncDir = `bom/${zone.project.project_code}/${zone.code}/${subZone ? `${subZone.code}/` : ''}nc1/`
+      const ncPlan = ncFiles.map((f, i) => ({
+        f,
+        key: `${ncDir}${ncSafe[i]}-rev${revisionForKey}.nc1`,
+        sha256: crypto.createHash('sha256').update(f.buffer).digest('hex'),
+      }))
+      await inBatches(ncPlan, 8, async ({ f, key }) => {
+        ncSaved.push(key)
+        await this.storage.putObject(key, f.buffer, 'application/octet-stream')
+      })
+
+      // 5. Atomic transaction: dispatch + doc_revisions + assemblies + parts + junctions only
+      //    Matching runs after commit to avoid long-running transaction timeouts over high-latency DBs.
       const asmList = parsed.get('ASSEMBLY_LIST')
       const asmPartList = parsed.get('ASSEMBLY_PART_LIST')
 
@@ -261,6 +285,19 @@ export class BomUploadService {
               file_checksum_sha256: sha256,
               create_uid: uid,
             },
+          })
+        }
+
+        if (ncPlan.length) {
+          await tx.bom_nc_file.createMany({
+            data: ncPlan.map(({ f, key, sha256 }) => ({
+              dispatch_id: d.id,
+              part_mark: f.originalname.replace(/\.nc1$/i, ''),
+              original_filename: f.originalname,
+              storage_key: key,
+              file_size_bytes: f.buffer.length,
+              file_checksum_sha256: sha256,
+            })),
           })
         }
 
@@ -417,6 +454,7 @@ export class BomUploadService {
 
         return { dispatchId: d.id, assemblyIdByMark, partIdByMark }
       }, { timeout: 30000 })
+      committed = true
 
       // 5. Product matching — runs outside transaction to avoid timeout on high-latency DBs
       if (asmList?.assemblies.length) {
@@ -480,9 +518,15 @@ export class BomUploadService {
       const saved = await this.findOne(dispatchId)
       return renamesSaved === undefined ? saved : { ...saved, renames_saved: renamesSaved }
     } catch (err) {
-      // Rollback: delete saved files
-      for (const { key } of savedKeys) {
-        try { await this.storage.delete(key) } catch {}
+      // Before commit: delete this upload's files (BOM .xlsx and NC1). After commit the
+      // bom_doc_revision / bom_nc_file rows stay, so their files stay too (CPP-D-87 a).
+      if (!committed) {
+        for (const { key } of savedKeys) {
+          try { await this.storage.delete(key) } catch {}
+        }
+        await inBatches(ncSaved, 8, async key => {
+          try { await this.storage.delete(key) } catch {}
+        })
       }
       throw err
     }
@@ -774,6 +818,7 @@ export class BomUploadService {
           sub_zone: { select: { id: true, name: true, code: true } },
           create_user: { select: { id: true, name: true } },
           doc_revisions: { select: { doc_type: true } },
+          _count: { select: { nc_files: true } }, // stored NC1 files, read only
         },
       }),
     ])
@@ -805,6 +850,7 @@ export class BomUploadService {
         sub_zone: { select: { id: true, name: true, code: true } },
         create_user: { select: { id: true, name: true } },
         doc_revisions: { select: { doc_type: true } },
+        _count: { select: { nc_files: true } }, // stored NC1 files, read only
       },
     })
     if (!d) throw new NotFoundException(`Dispatch ${id} not found`)
@@ -1054,6 +1100,7 @@ export class BomUploadService {
     sub_zone: { id: number; name: string; code: string | null } | null
     create_user: { id: number; name: string }
     doc_revisions?: { doc_type: string }[]
+    _count?: { nc_files: number }
   }, uploadNo: number | null) {
     return {
       id: d.id,
@@ -1066,6 +1113,7 @@ export class BomUploadService {
       source: d.source,
       upload_no: uploadNo,
       doc_count: d.doc_revisions?.length ?? 0,
+      nc_file_count: d._count?.nc_files ?? 0,
       uploaded_at: d.uploaded_at.toISOString(),
       zone: d.zone,
       sub_zone: d.sub_zone,

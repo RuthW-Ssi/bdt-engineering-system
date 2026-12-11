@@ -110,6 +110,9 @@ export function BomDispatchDetail() {
             </span>
           )}
         </div>
+        <span data-testid="nc-file-count" className="text-chrome-600" style={{ fontSize: 12, flexShrink: 0 }}>
+          {`NC1 files: ${detail.nc_file_count ? detail.nc_file_count : '–'}`}
+        </span>
       </div>
 
       {/* Content — no overflow here: the diff table (left column) scrolls

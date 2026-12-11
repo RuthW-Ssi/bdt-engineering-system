@@ -76,6 +76,7 @@ function buildInnerPrisma(baseDispatch: any, seq: number) {
       update: jest.fn(({ data }: any) => Promise.resolve({ ...baseDispatch, ...data })),
     },
     bom_doc_revision: { create: jest.fn().mockResolvedValue({ id: id++ }) },
+    bom_nc_file: { createMany: jest.fn().mockResolvedValue({ count: 0 }) },
     bom_assembly: {
       createManyAndReturn: jest.fn(({ data }: any) =>
         Promise.resolve((data as any[]).map((d: any) => ({ id: id++, ...d }))),
@@ -886,6 +887,15 @@ describe('BomUploadService.list()', () => {
     expect(prisma.bom_dispatch.findMany.mock.calls[0][0].where).toMatchObject({ zone_id: 2, source: 'BOM_UPLOAD' })
   })
 
+  it('each item carries nc_file_count from the _count of nc_files; 0 when none (read only)', async () => {
+    const base = makePrisma()
+    const prisma = makePrisma({ bom_dispatch: { ...base.bom_dispatch, findMany: jest.fn().mockResolvedValue([makeDispatchRow({ _count: { nc_files: 4 } }), makeDispatchRow({ id: 2 })]) } })
+    const svc = new BomUploadService(prisma as any, makeStorage() as any, makeParser() as any, makeMatching() as any, makeDiffService(prisma) as any, NO_SYNC, NO_RENAMES)
+    const r = await svc.list({ page: 1, limit: 20 })
+    expect(r.items.map(i => i.nc_file_count)).toEqual([4, 0])
+    expect(prisma.bom_dispatch.findMany.mock.calls[0][0].include._count).toEqual({ select: { nc_files: true } })
+  })
+
   it('defaults page=1, limit=20 when not provided', async () => {
     const prisma = makePrisma()
     const svc = new BomUploadService(prisma as any, makeStorage() as any, makeParser() as any, makeMatching() as any, makeDiffService(prisma) as any, NO_SYNC, NO_RENAMES)
@@ -907,6 +917,14 @@ describe('BomUploadService.findOne()', () => {
     expect(result.doc_revisions).toHaveLength(1)
     expect(result.doc_revisions[0]).toHaveProperty('doc_type', 'ASSEMBLY_LIST')
     expect(result.doc_revisions[0]).toHaveProperty('uploader')
+  })
+
+  it('detail carries nc_file_count from _count', async () => {
+    const base = makePrisma()
+    const prisma = makePrisma({ bom_dispatch: { ...base.bom_dispatch, findUnique: jest.fn().mockResolvedValue({ ...makeDetailRow(), _count: { nc_files: 3 } }) } })
+    const svc = new BomUploadService(prisma as any, makeStorage() as any, makeParser() as any, makeMatching() as any, makeDiffService(prisma) as any, NO_SYNC, NO_RENAMES)
+    expect((await svc.findOne(1)).nc_file_count).toBe(3)
+    expect(prisma.bom_dispatch.findUnique.mock.calls[0][0].include._count).toEqual({ select: { nc_files: true } })
   })
 
   it('each assembly carries its former marks (confirmed BOM renames, nearest first) — 2026-10-27', async () => {
@@ -2358,5 +2376,116 @@ describe('Rev review — first Full shop vs pre-shop', () => {
     const svc = svcOf(prisma, { assemblies: [A('RF5')] })
     await expect(svc.upload([makeFileInput()], [], 1, 2, null, 1, 'combined', { revs: [], baseDispatchId: 95 }))
       .rejects.toThrow(new ConflictException('มีคนอัปโหลด BOM ของ zone นี้ไปแล้วระหว่างที่ตรวจ — กดอัปโหลดใหม่อีกครั้ง'))
+  })
+})
+
+describe('NC1 storage (CPP-ST-046)', () => {
+  const crypto = require('crypto') as typeof import('crypto')
+  const baseDispatch = { id: 1, project_id: 1, zone_id: 2, sub_zone_id: null, status: 'pending', uploaded_at: new Date(), assembly_total: null, part_total: null }
+
+  function setup(opts: { latestRevision?: number; subZone?: boolean; matching?: any; txFails?: boolean } = {}) {
+    const prisma: any = makePrisma()
+    prisma.project_zone.findUnique.mockResolvedValue({ code: 'Z1', project_id: 1, project: { project_code: 'P1' } })
+    prisma.sub_zone.findUnique.mockResolvedValue({ code: 'S1', zone_id: 2 })
+    if (opts.latestRevision) {
+      // only the key/revision read sees the earlier revision (carry-forward finds no source)
+      prisma.bom_dispatch.findFirst.mockImplementation(async (a: any) =>
+        a?.select && Object.keys(a.select).join() === 'revision' ? { revision: opts.latestRevision } : null)
+    }
+    const inner: any = buildInnerPrisma(baseDispatch, 500)
+    inner.bom_nc_file.deleteMany = jest.fn()
+    prisma.$transaction = jest.fn(async (cb: any) => {
+      if (opts.txFails) throw new Error('tx boom')
+      return cb(inner)
+    })
+    const storage = makeStorage()
+    const svc = new BomUploadService(prisma, storage as any, makeParser() as any, (opts.matching ?? makeMatching()) as any, makeDiffService(prisma) as any, NO_SYNC, NO_RENAMES)
+    return { svc, prisma, inner, storage }
+  }
+  const run = (svc: BomUploadService, nc: NcFileInput[], subZoneId: number | null = null) =>
+    svc.upload([makeFileInput()], nc, 1, 2, subZoneId, 99)
+  const keys = (storage: any) => storage.putObject.mock.calls.map((c: any[]) => c[0] as string)
+
+  it('saves each NC1 under bom/<project>/<zone>/nc1/ and writes one row per file', async () => {
+    const { svc, inner, storage } = setup()
+    const nc = [makeNcInput('SP-1'), makeNcInput('SP-2')]
+    await run(svc, nc)
+    expect(keys(storage)).toEqual(expect.arrayContaining(['bom/P1/Z1/nc1/SP-1-rev1.nc1', 'bom/P1/Z1/nc1/SP-2-rev1.nc1']))
+    expect(storage.putObject).toHaveBeenCalledTimes(3)
+    expect(inner.bom_nc_file.createMany).toHaveBeenCalledTimes(1)
+    const rows = inner.bom_nc_file.createMany.mock.calls[0][0].data
+    expect(rows).toHaveLength(2)
+    expect(rows[0]).toEqual({
+      dispatch_id: 500,
+      part_mark: 'SP-1',
+      original_filename: 'SP-1.nc1',
+      storage_key: 'bom/P1/Z1/nc1/SP-1-rev1.nc1',
+      file_size_bytes: nc[0].buffer.length,
+      file_checksum_sha256: crypto.createHash('sha256').update(nc[0].buffer).digest('hex'),
+    })
+    expect(rows[1].storage_key).toBe('bom/P1/Z1/nc1/SP-2-rev1.nc1')
+  })
+
+  it('puts the sub-zone in the key', async () => {
+    const { svc, storage } = setup()
+    await run(svc, [makeNcInput('SP-1')], 3)
+    expect(keys(storage).filter((k: string) => k.endsWith('.nc1'))).toEqual(['bom/P1/Z1/S1/nc1/SP-1-rev1.nc1'])
+  })
+
+  it('keeps every earlier revision: rev4 keys, no delete, no deleteMany', async () => {
+    const { svc, inner, storage } = setup({ latestRevision: 3 })
+    await run(svc, [makeNcInput('SP-1'), makeNcInput('SP-2')])
+    expect(keys(storage).filter((k: string) => k.endsWith('.nc1')).every((k: string) => k.endsWith('-rev4.nc1'))).toBe(true)
+    expect(storage.delete).not.toHaveBeenCalled()
+    expect(inner.bom_nc_file.deleteMany).not.toHaveBeenCalled()
+  })
+
+  it('suffixes a name collision with ~2', async () => {
+    const { svc, storage } = setup()
+    await run(svc, [makeNcInput('SP-1'), { buffer: Buffer.from('x'), originalname: 'sp-1.NC1' }].slice(0, 1).concat([{ buffer: makeNcInput('SP-1').buffer, originalname: 'SP 1.nc1' }, { buffer: makeNcInput('SP_1').buffer, originalname: 'SP_1.nc1' }]))
+    const nc = keys(storage).filter((k: string) => k.endsWith('.nc1'))
+    expect(nc).toEqual(expect.arrayContaining(['bom/P1/Z1/nc1/SP-1-rev1.nc1', 'bom/P1/Z1/nc1/SP_1-rev1.nc1', 'bom/P1/Z1/nc1/SP_1~2-rev1.nc1']))
+  })
+
+  it('with no NC1 files: one putObject, bom_nc_file untouched', async () => {
+    const { svc, inner, storage } = setup()
+    await run(svc, [])
+    expect(storage.putObject).toHaveBeenCalledTimes(1)
+    expect(inner.bom_nc_file.createMany).not.toHaveBeenCalled()
+  })
+
+  it('transaction fails: rethrows and deletes the BOM key and every NC key', async () => {
+    const { svc, prisma, storage } = setup({ txFails: true })
+    await expect(run(svc, [makeNcInput('SP-1'), makeNcInput('SP-2')])).rejects.toThrow('tx boom')
+    expect(prisma.$transaction).toHaveBeenCalledTimes(1)
+    const deleted = storage.delete.mock.calls.map((c: any[]) => c[0])
+    expect(deleted).toEqual(expect.arrayContaining([...keys(storage)]))
+    expect(deleted).toHaveLength(3)
+  })
+
+  it('NC write fails on the 2nd file: no transaction, all NC keys deleted', async () => {
+    const { svc, prisma, storage } = setup()
+    storage.putObject.mockImplementation(async (key: string) => {
+      if (key.includes('SP-2')) throw new Error('disk full')
+    })
+    await expect(run(svc, [makeNcInput('SP-1'), makeNcInput('SP-2')])).rejects.toThrow('disk full')
+    expect(prisma.$transaction).not.toHaveBeenCalled()
+    const deleted = storage.delete.mock.calls.map((c: any[]) => c[0])
+    expect(deleted).toEqual(expect.arrayContaining(['bom/P1/Z1/nc1/SP-1-rev1.nc1', 'bom/P1/Z1/nc1/SP-2-rev1.nc1']))
+    expect(deleted.some((k: string) => !k.includes('.nc1'))).toBe(true) // BOM key too
+  })
+
+  it('failure after commit keeps both the BOM and NC1 files', async () => {
+    const matching = makeMatching({ matchAssemblies: jest.fn().mockRejectedValue(new Error('match boom')) })
+    const { svc, storage } = setup({ matching })
+    await expect(run(svc, [makeNcInput('SP-1')])).rejects.toThrow('match boom')
+    expect(storage.delete).not.toHaveBeenCalled()
+  })
+
+  it('rejects an NC name of 256 chars before any write', async () => {
+    const { svc, storage } = setup()
+    const long = { buffer: makeNcInput('SP-1').buffer, originalname: 'a'.repeat(252) + '.nc1' }
+    await expect(run(svc, [long])).rejects.toThrow(BadRequestException)
+    expect(storage.putObject).not.toHaveBeenCalled()
   })
 })
