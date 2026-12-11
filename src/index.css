@@ -1,6 +1,6 @@
 @import "tailwindcss";
 
-@theme {
+@theme static {
   /* SSI Brand */
   --color-ssi-50: #FCEBEB;
   --color-ssi-100: #F5C4C4;
