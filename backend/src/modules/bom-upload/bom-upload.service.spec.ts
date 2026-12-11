@@ -76,7 +76,7 @@ function buildInnerPrisma(baseDispatch: any, seq: number) {
       update: jest.fn(({ data }: any) => Promise.resolve({ ...baseDispatch, ...data })),
     },
     bom_doc_revision: { create: jest.fn().mockResolvedValue({ id: id++ }) },
-    bom_nc_file: { createMany: jest.fn().mockResolvedValue({ count: 0 }) },
+    bom_nc_file: { createMany: jest.fn().mockResolvedValue({ count: 0 }), findMany: jest.fn().mockResolvedValue([]) },
     bom_assembly: {
       createManyAndReturn: jest.fn(({ data }: any) =>
         Promise.resolve((data as any[]).map((d: any) => ({ id: id++, ...d }))),
@@ -674,6 +674,23 @@ describe('BomUploadService.upload()', () => {
         const row = inner.bom_part.createManyAndReturn.mock.calls[0][0].data.find((r: any) => r.part_mark === 'P1')
         expect(row.qty).toBe(10)
         expect(row.attributes).toEqual({ nc_carried_from: { dispatch_id: 9, upload_label: 'v.1' }, nc_history: hist })
+      })
+
+      it('points the new row at the stored NC1 of the row it copied from (dispatch 9, not the first origin 3): same key, no file copy', async () => {
+        const inner = buildInnerPrisma({ id: 1, project_id: 1, zone_id: 2, sub_zone_id: null, status: 'pending', uploaded_at: new Date(), assembly_total: null, part_total: null }, 300)
+        const stored = { dispatch_id: 9, part_mark: 'P1', original_filename: 'P1.nc1', storage_key: 'bom/P1/Z1/nc1/u1/P1-rev1.nc1', file_size_bytes: 10, file_checksum_sha256: 'h' }
+        inner.bom_nc_file.findMany = jest.fn().mockResolvedValue([stored])
+        const storage = makeStorage()
+        const prisma: any = makePrisma()
+        prisma.bom_part = { findMany: jest.fn().mockResolvedValue([prevRow({ attributes: { nc_carried_from: { dispatch_id: 3, upload_label: 'v.1' } } })]), count: jest.fn().mockResolvedValue(0) }
+        const dispatchFind = prisma.bom_dispatch.findMany
+        prisma.bom_dispatch.findMany = jest.fn((a: any) => a?.select?.project_id && !a?.select?.revision ? Promise.resolve([{ id: 9, project_id: 1, zone_id: 2, sub_zone_id: null }]) : dispatchFind(a))
+        prisma.$transaction = jest.fn(async (cb: any) => cb(inner))
+        const svc = new BomUploadService(prisma, storage as any, plateParser(['P1']) as any, makeMatching() as any, makeDiffService(prisma) as any, NO_SYNC, NO_RENAMES)
+        await svc.upload(files(), [], 1, 2, null, 1)
+        expect(inner.bom_nc_file.findMany).toHaveBeenCalledWith(expect.objectContaining({ where: { dispatch_id: { in: [9] }, part_mark: { in: ['P1'] } } }))
+        expect(inner.bom_nc_file.createMany).toHaveBeenCalledWith({ data: [{ ...stored, dispatch_id: 300 }], skipDuplicates: true })
+        expect(storage.putObject.mock.calls.filter((c: any[]) => String(c[0]).endsWith('.nc1'))).toHaveLength(0)
       })
 
       it('a legacy row (no flags) counts as having NC', async () => {
@@ -2444,37 +2461,49 @@ describe('NC1 storage (CPP-ST-046)', () => {
       return cb(inner)
     })
     const storage = makeStorage()
-    const svc = new BomUploadService(prisma, storage as any, makeParser() as any, (opts.matching ?? makeMatching()) as any, makeDiffService(prisma) as any, NO_SYNC, NO_RENAMES)
+    // A Part List that names every mark the NC files below use (NC_NO_PART, BDT-D-03)
+    const parser = {
+      peekContractNo: jest.fn().mockReturnValue(''),
+      parse: jest.fn((_b: Buffer, docType: string) => docType === 'PART_LIST'
+        ? { docType, assemblies: [], parts: ['SP-1', 'SP-2', 'SP 1', 'SP_1'].map(m => ({ part_mark: m, profile: 'PL10x100', qty: 1 })), assemblyParts: [] }
+        : { ...defaultParsed(), docType }),
+    }
+    const svc = new BomUploadService(prisma, storage as any, parser as any, (opts.matching ?? makeMatching()) as any, makeDiffService(prisma) as any, NO_SYNC, NO_RENAMES)
     return { svc, prisma, inner, storage }
   }
   const run = (svc: BomUploadService, nc: NcFileInput[], subZoneId: number | null = null) =>
-    svc.upload([makeFileInput()], nc, 1, 2, subZoneId, 99)
+    svc.upload([makeFileInput(), makeFileInput({ docType: 'PART_LIST', originalname: 'part_list.xlsx' })], nc, 1, 2, subZoneId, 99)
   const keys = (storage: any) => storage.putObject.mock.calls.map((c: any[]) => c[0] as string)
+  // NC keys carry a uuid per upload (CPP-T01 #4): `nc1/<uuid>/`. Shown as `nc1/<id>/` here.
+  const UUID_DIR = /nc1\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\//
+  const plain = (k: string) => k.replace(UUID_DIR, 'nc1/<id>/')
+  const ncKeys = (storage: any) => keys(storage).filter((k: string) => k.endsWith('.nc1')).map(plain)
 
-  it('saves each NC1 under bom/<project>/<zone>/nc1/ and writes one row per file', async () => {
+  it('saves each NC1 under bom/<project>/<zone>/nc1/<uuid>/ and writes one row per file', async () => {
     const { svc, inner, storage } = setup()
     const nc = [makeNcInput('SP-1'), makeNcInput('SP-2')]
     await run(svc, nc)
-    expect(keys(storage)).toEqual(expect.arrayContaining(['bom/P1/Z1/nc1/SP-1-rev1.nc1', 'bom/P1/Z1/nc1/SP-2-rev1.nc1']))
-    expect(storage.putObject).toHaveBeenCalledTimes(3)
+    expect(ncKeys(storage)).toEqual(['bom/P1/Z1/nc1/<id>/SP-1-rev1.nc1', 'bom/P1/Z1/nc1/<id>/SP-2-rev1.nc1'])
+    expect(new Set(keys(storage).filter((k: string) => k.endsWith('.nc1')).map((k: string) => k.match(UUID_DIR)![0])).size).toBe(1) // one uuid per upload
+    expect(storage.putObject).toHaveBeenCalledTimes(4) // 2 BOM lists + 2 NC1
     expect(inner.bom_nc_file.createMany).toHaveBeenCalledTimes(1)
     const rows = inner.bom_nc_file.createMany.mock.calls[0][0].data
     expect(rows).toHaveLength(2)
-    expect(rows[0]).toEqual({
+    expect({ ...rows[0], storage_key: plain(rows[0].storage_key) }).toEqual({
       dispatch_id: 500,
       part_mark: 'SP-1',
       original_filename: 'SP-1.nc1',
-      storage_key: 'bom/P1/Z1/nc1/SP-1-rev1.nc1',
+      storage_key: 'bom/P1/Z1/nc1/<id>/SP-1-rev1.nc1',
       file_size_bytes: nc[0].buffer.length,
       file_checksum_sha256: crypto.createHash('sha256').update(nc[0].buffer).digest('hex'),
     })
-    expect(rows[1].storage_key).toBe('bom/P1/Z1/nc1/SP-2-rev1.nc1')
+    expect(plain(rows[1].storage_key)).toBe('bom/P1/Z1/nc1/<id>/SP-2-rev1.nc1')
   })
 
   it('puts the sub-zone in the key', async () => {
     const { svc, storage } = setup()
     await run(svc, [makeNcInput('SP-1')], 3)
-    expect(keys(storage).filter((k: string) => k.endsWith('.nc1'))).toEqual(['bom/P1/Z1/S1/nc1/SP-1-rev1.nc1'])
+    expect(ncKeys(storage)).toEqual(['bom/P1/Z1/S1/nc1/<id>/SP-1-rev1.nc1'])
   })
 
   it('keeps every earlier revision: rev4 keys, no delete, no deleteMany', async () => {
@@ -2488,14 +2517,13 @@ describe('NC1 storage (CPP-ST-046)', () => {
   it('suffixes a name collision with ~2', async () => {
     const { svc, storage } = setup()
     await run(svc, [makeNcInput('SP-1'), { buffer: Buffer.from('x'), originalname: 'sp-1.NC1' }].slice(0, 1).concat([{ buffer: makeNcInput('SP-1').buffer, originalname: 'SP 1.nc1' }, { buffer: makeNcInput('SP_1').buffer, originalname: 'SP_1.nc1' }]))
-    const nc = keys(storage).filter((k: string) => k.endsWith('.nc1'))
-    expect(nc).toEqual(expect.arrayContaining(['bom/P1/Z1/nc1/SP-1-rev1.nc1', 'bom/P1/Z1/nc1/SP_1-rev1.nc1', 'bom/P1/Z1/nc1/SP_1~2-rev1.nc1']))
+    expect(ncKeys(storage)).toEqual(expect.arrayContaining(['bom/P1/Z1/nc1/<id>/SP-1-rev1.nc1', 'bom/P1/Z1/nc1/<id>/SP_1-rev1.nc1', 'bom/P1/Z1/nc1/<id>/SP_1~2-rev1.nc1']))
   })
 
-  it('with no NC1 files: one putObject, bom_nc_file untouched', async () => {
+  it('with no NC1 files: only the BOM lists are stored, bom_nc_file untouched', async () => {
     const { svc, inner, storage } = setup()
     await run(svc, [])
-    expect(storage.putObject).toHaveBeenCalledTimes(1)
+    expect(storage.putObject).toHaveBeenCalledTimes(2)
     expect(inner.bom_nc_file.createMany).not.toHaveBeenCalled()
   })
 
@@ -2505,7 +2533,7 @@ describe('NC1 storage (CPP-ST-046)', () => {
     expect(prisma.$transaction).toHaveBeenCalledTimes(1)
     const deleted = storage.delete.mock.calls.map((c: any[]) => c[0])
     expect(deleted).toEqual(expect.arrayContaining([...keys(storage)]))
-    expect(deleted).toHaveLength(3)
+    expect(deleted).toHaveLength(4)
   })
 
   it('NC write fails on the 2nd file: no transaction, all NC keys deleted', async () => {
@@ -2516,7 +2544,7 @@ describe('NC1 storage (CPP-ST-046)', () => {
     await expect(run(svc, [makeNcInput('SP-1'), makeNcInput('SP-2')])).rejects.toThrow('disk full')
     expect(prisma.$transaction).not.toHaveBeenCalled()
     const deleted = storage.delete.mock.calls.map((c: any[]) => c[0])
-    expect(deleted).toEqual(expect.arrayContaining(['bom/P1/Z1/nc1/SP-1-rev1.nc1', 'bom/P1/Z1/nc1/SP-2-rev1.nc1']))
+    expect(deleted.filter((k: string) => k.endsWith('.nc1')).map(plain)).toEqual(expect.arrayContaining(['bom/P1/Z1/nc1/<id>/SP-1-rev1.nc1', 'bom/P1/Z1/nc1/<id>/SP-2-rev1.nc1']))
     expect(deleted.some((k: string) => !k.includes('.nc1'))).toBe(true) // BOM key too
   })
 
@@ -2525,6 +2553,37 @@ describe('NC1 storage (CPP-ST-046)', () => {
     const { svc, storage } = setup({ matching })
     await expect(run(svc, [makeNcInput('SP-1')])).rejects.toThrow('match boom')
     expect(storage.delete).not.toHaveBeenCalled()
+  })
+
+  it('two uploads of the same file: different keys, so one rollback never deletes the other\'s file', async () => {
+    const a = setup(), b = setup({ txFails: true })
+    await run(a.svc, [makeNcInput('SP-1')])
+    await expect(run(b.svc, [makeNcInput('SP-1')])).rejects.toThrow('tx boom')
+    const kept = keys(a.storage).filter((k: string) => k.endsWith('.nc1'))[0]
+    const deleted = b.storage.delete.mock.calls.map((c: any[]) => c[0])
+    expect(plain(kept)).toBe(plain(deleted.find((k: string) => k.endsWith('.nc1'))))
+    expect(deleted).not.toContain(kept)
+  })
+
+  it('rollback after a carry: deletes only this upload\'s keys, never the earlier key the carried row points at', async () => {
+    const { svc, prisma, inner, storage } = setup()
+    // SP-2 has no NC file in this upload: it carries from the zone's ACTIVE row in dispatch 9, whose stored file is `earlier`
+    prisma.bom_part.findMany = jest.fn().mockResolvedValue([{ id: 7, dispatch_id: 9, part_mark: 'SP-2', slot: null, profile: 'PL10x100', grade: 'SS400', qty: 1, length_mm: 100, weight_kg: 1, attributes: {} }])
+    const earlier = { dispatch_id: 9, part_mark: 'SP-2', original_filename: 'SP-2.nc1', storage_key: 'bom/P1/Z1/nc1/u0/SP-2-rev1.nc1', file_size_bytes: 10, file_checksum_sha256: 'h' }
+    inner.bom_nc_file.findMany = jest.fn().mockResolvedValue([earlier])
+    inner.bom_nc_file.createMany = jest.fn().mockResolvedValueOnce({ count: 1 }).mockRejectedValueOnce(new Error('copy boom')) // own rows, then the carried copy fails
+    await expect(run(svc, [makeNcInput('SP-1')])).rejects.toThrow('copy boom')
+    expect(inner.bom_nc_file.createMany.mock.calls[1][0].data).toEqual([{ ...earlier, dispatch_id: 500 }])
+    const deleted = storage.delete.mock.calls.map((c: any[]) => c[0])
+    expect(deleted.filter((k: string) => k.endsWith('.nc1')).map(plain)).toEqual(['bom/P1/Z1/nc1/<id>/SP-1-rev1.nc1'])
+    expect(deleted).not.toContain(earlier.storage_key)
+  })
+
+  it('refuses a non-.nc1 name or a file over 64 KB with a 400, before any write', async () => {
+    const { svc, storage } = setup()
+    await expect(run(svc, [{ buffer: Buffer.from('x'), originalname: 'SP-1.txt' }])).rejects.toThrow('Only .nc1 files are accepted: SP-1.txt')
+    await expect(run(svc, [{ buffer: Buffer.alloc(70000), originalname: 'SP-1.nc1' }])).rejects.toThrow('NC1 files must be 64 KB or less: SP-1.nc1 (69 KB)')
+    expect(storage.putObject).not.toHaveBeenCalled()
   })
 
   it('rejects an NC name of 256 chars before any write', async () => {
@@ -2642,6 +2701,15 @@ describe('Keep missing marks', () => {
     const r = await svc.preview(files, [], 'combined', scope)
     expect(r.review.rows.filter(x => x.kind === 'removed').map(x => [x.mark, x.prev_id, x.keep_block])).toEqual([['A1', 11, null], ['A2', 12, null]])
     expect(r.review.parts.filter(x => x.kind === 'removed').map(x => [x.mark, x.used_by])).toEqual([['p1', ['A1']], ['p2', ['A1']], ['p3', ['A2']]])
+  })
+
+  it('kept parts point at their stored NC1 (copied bom_nc_file row of dispatch 100, same key); p3 (deleted) is not copied', async () => {
+    const { svc, inner } = fixture(zone())
+    const stored = (mark: string) => ({ dispatch_id: 100, part_mark: mark, original_filename: `${mark}.nc1`, storage_key: `bom/P/Z/nc1/u0/${mark}-rev1.nc1`, file_size_bytes: 10, file_checksum_sha256: 'h' })
+    inner.bom_nc_file.findMany = jest.fn().mockResolvedValue([stored('p1'), stored('p2')])
+    await svc.upload(files, [], 1, 2, null, 1, 'combined', keepAll(['A1']))
+    expect(inner.bom_nc_file.findMany).toHaveBeenCalledWith(expect.objectContaining({ where: { dispatch_id: { in: [100] }, part_mark: { in: ['p1', 'p2'] } } }))
+    expect(inner.bom_nc_file.createMany).toHaveBeenCalledWith({ data: [{ ...stored('p1'), dispatch_id: 500 }, { ...stored('p2'), dispatch_id: 500 }], skipDuplicates: true })
   })
 
   it('keeping A1 copies it verbatim (rev, qty, size, weight, attributes, slot, product) with its links; its parts p1 p2 come along, p3 is deleted', async () => {

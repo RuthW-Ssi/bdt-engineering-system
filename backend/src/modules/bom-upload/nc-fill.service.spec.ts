@@ -9,24 +9,26 @@ function nc(mark: string, qty: number, o: { grade?: string; profile?: string; we
   return { buffer: Buffer.from(content), originalname: `${mark}.nc1` }
 }
 
-type Row = { id: number; part_mark: string; profile: string | null; grade: string | null; qty: number | null; length_mm: number | null; weight_kg: number | null; attributes: any }
-const row = (id: number, part_mark: string, o: Partial<Row> = {}): Row => ({ id, part_mark, profile: 'PL10x100', grade: 'S275', qty: 4, length_mm: 1000, weight_kg: 7.85, attributes: {}, ...o })
+type Row = { id: number; dispatch_id?: number; part_mark: string; profile: string | null; grade: string | null; qty: number | null; length_mm: number | null; weight_kg: number | null; attributes: any }
+const row = (id: number, part_mark: string, o: Partial<Row> = {}): Row => ({ id, dispatch_id: 5, part_mark, profile: 'PL10x100', grade: 'S275', qty: 4, length_mm: 1000, weight_kg: 7.85, attributes: {}, ...o })
 
 function setup(rows: Row[], head: number | null = 5, source = 'BOM_UPLOAD') {
   const updates: any[] = []
   const tx: any = {
     bom_dispatch: {
-      findUnique: jest.fn().mockResolvedValue({ id: 5, project_id: 1, zone_id: 2, sub_zone_id: null, source }),
+      findUnique: jest.fn().mockResolvedValue({ id: 5, project_id: 1, zone_id: 2, sub_zone_id: null, source, revision: 3, project: { project_code: 'P1' }, zone: { code: 'Z1' }, sub_zone: null }),
       findFirst: jest.fn().mockResolvedValue(head == null ? null : { id: head }),
     },
     bom_part: {
       findMany: jest.fn().mockResolvedValue(rows),
       update: jest.fn((a: any) => { updates.push(a); return Promise.resolve({}) }),
     },
+    bom_nc_file: { createMany: jest.fn().mockResolvedValue({ count: 0 }) },
   }
   tx.$queryRaw = jest.fn().mockResolvedValue([])
   const prisma: any = { ...tx, $transaction: jest.fn((cb: any, opts?: any) => cb(tx)) }
-  return { svc: new NcFillService(prisma), tx, updates }
+  const storage = { putObject: jest.fn().mockResolvedValue(undefined), delete: jest.fn().mockResolvedValue(undefined) }
+  return { svc: new NcFillService(prisma, storage as any), tx, updates, storage, prisma }
 }
 
 describe('NcFillService', () => {
@@ -67,14 +69,17 @@ describe('NcFillService', () => {
     const [strings, ...vals] = tx.$queryRaw.mock.calls[0]
     expect(strings.join('?')).toBe('SELECT id FROM bom_dispatch WHERE id = ? FOR UPDATE')
     expect(vals).toEqual([5])
-    expect(tx.$queryRaw.mock.invocationCallOrder[0]).toBeLessThan(tx.bom_dispatch.findUnique.mock.invocationCallOrder[0])
+    // the checks run twice: once before the files are stored, again under the lock inside the transaction
+    expect(tx.$queryRaw.mock.invocationCallOrder[0]).toBeLessThan(tx.bom_dispatch.findUnique.mock.invocationCallOrder.at(-1))
   })
 
   it('head moved while waiting for the lock → 409, no writes', async () => {
-    const { svc, tx, updates } = setup([row(11, 'P1', { attributes: { nc_missing: true } })], 6)
+    const { svc, tx, updates, storage } = setup([row(11, 'P1', { attributes: { nc_missing: true } })])
+    tx.bom_dispatch.findFirst.mockResolvedValueOnce({ id: 5 }).mockResolvedValue({ id: 6 }) // head 5 at the first check, 6 under the lock
     await expect(svc.save([nc('P1', 6)], 5, 5, 9, 'tao')).rejects.toThrow(ConflictException)
     expect(tx.$queryRaw).toHaveBeenCalled()
     expect(updates).toHaveLength(0)
+    expect(storage.delete.mock.calls.map((c: any[]) => c[0])).toEqual(storage.putObject.mock.calls.map((c: any[]) => c[0])) // its file cleaned up
   })
 
   it('same values → kind same and nothing is written', async () => {
@@ -150,7 +155,61 @@ describe('NcFillService', () => {
     expect(p.thickness_mismatches).toEqual([{ mark: 'P1', part_list: 'PL16x200', nc: 'PL10' }])
   })
 
-  it('never calls the MO sync (the service does not even depend on it)', () => {
-    expect(NcFillService.length).toBe(1)
+  it('never calls the MO sync (the service depends on prisma and file storage only)', () => {
+    expect(NcFillService.length).toBe(2)
+  })
+
+  describe('stores the NC1 files like the BOM upload (CPP-T01)', () => {
+    const keys = (storage: any) => storage.putObject.mock.calls.map((c: any[]) => c[0] as string)
+
+    it('one file per mark under bom/<project>/<zone>/nc1/<uuid>/, one bom_nc_file row per dispatch holding an ACTIVE row of the mark', async () => {
+      const { svc, tx, storage } = setup([row(11, 'P1', { attributes: { nc_missing: true } }), row(12, 'P1', { dispatch_id: 4, attributes: { nc_missing: true } }), row(13, 'P2')])
+      const f = nc('P1', 6)
+      await svc.save([f], 5, 5, 9, 'tao')
+      expect(keys(storage)).toHaveLength(1)
+      expect(keys(storage)[0]).toMatch(/^bom\/P1\/Z1\/nc1\/[0-9a-f-]{36}\/P1-rev3\.nc1$/)
+      const data = tx.bom_nc_file.createMany.mock.calls[0][0].data
+      expect(data.map((d: any) => d.dispatch_id).sort()).toEqual([4, 5])
+      expect(data[0]).toEqual({
+        dispatch_id: 5, part_mark: 'P1', original_filename: 'P1.nc1', storage_key: keys(storage)[0], file_size_bytes: f.buffer.length,
+        file_checksum_sha256: require('crypto').createHash('sha256').update(f.buffer).digest('hex'),
+      })
+    })
+
+    it('a file with the same values as the row is stored too (CP-Plate-Test needs the file even when nothing changed)', async () => {
+      const { svc, tx, storage } = setup([row(11, 'P1')])
+      await svc.save([nc('P1', 4)], 5, 5, 9, 'tao')
+      expect(storage.putObject).toHaveBeenCalledTimes(1)
+      expect(tx.bom_nc_file.createMany.mock.calls[0][0].data).toHaveLength(1)
+    })
+
+    it('two saves of the same file get different keys', async () => {
+      const { svc, storage } = setup([row(11, 'P1')])
+      await svc.save([nc('P1', 4)], 5, 5, 9, 'tao')
+      await svc.save([nc('P1', 4)], 5, 5, 9, 'tao')
+      expect(new Set(keys(storage)).size).toBe(2)
+    })
+
+    it('transaction fails: rethrows and deletes only the keys it wrote', async () => {
+      const { svc, prisma, storage } = setup([row(11, 'P1'), row(12, 'P2')])
+      prisma.$transaction = jest.fn().mockRejectedValue(new Error('tx boom'))
+      await expect(svc.save([nc('P1', 4), nc('P2', 4)], 5, 5, 9, 'tao')).rejects.toThrow('tx boom')
+      expect(storage.delete.mock.calls.map((c: any[]) => c[0]).sort()).toEqual(keys(storage).sort())
+    })
+
+    it('a check that fails (NC_NO_PART, newer BOM) writes no file', async () => {
+      const { svc, storage } = setup([row(11, 'P1')])
+      await expect(svc.save([nc('P9', 4)], 5, 5, 9, 'tao')).rejects.toThrow(BadRequestException)
+      await expect(svc.save([nc('P1', 4)], 5, 4, 9, 'tao')).rejects.toThrow(ConflictException)
+      expect(storage.putObject).not.toHaveBeenCalled()
+    })
+
+    it('refuses a non-.nc1 name or a file over 64 KB with a 400 before any read or write', async () => {
+      const { svc, tx, storage } = setup([row(11, 'P1')])
+      await expect(svc.save([{ buffer: Buffer.from('x'), originalname: 'P1.txt' }], 5, 5, 9, 'tao')).rejects.toThrow('Only .nc1 files are accepted')
+      await expect(svc.save([{ buffer: Buffer.alloc(64 * 1024 + 1), originalname: 'P1.nc1' }], 5, 5, 9, 'tao')).rejects.toThrow('NC1 files must be 64 KB or less: P1.nc1 (65 KB)')
+      expect(tx.bom_dispatch.findUnique).not.toHaveBeenCalled()
+      expect(storage.putObject).not.toHaveBeenCalled()
+    })
   })
 })

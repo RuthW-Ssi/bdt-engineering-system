@@ -17,7 +17,8 @@ import { decideParts, decideRevs, fillMissingParts, keepPlan, partConflicts, typ
 import { MarkRenameService, type RenamePairInput } from './mark-rename.service'
 import { SEPARATE_DOC_TYPES, dnSlotOf, isDispatchNote } from './filename-classifier'
 import type { BomDocType } from './filename-classifier'
-import { ncStorageNames } from './nc-storage-key'
+import { ncStorageKeys, copyStoredNc } from './nc-storage-key'
+import { assertNcUploadFiles } from './upload-body'
 import { inBatches } from '../cutting-plan/cutting-plan.service'
 import { mergeNc, readNcFiles, assertNcHavePart, ncDetailOfRow } from './nc-merge'
 import type { NcCarriedFrom, NcRead } from './nc-merge'
@@ -226,11 +227,7 @@ export class BomUploadService {
     opts: { revs?: RevEdit[]; baseDispatchId?: number | null; userName?: string; renames?: RenamePairInput[]; keep?: KeepChoice; manual?: ManualPartInput[] } = {},
   ) {
     // 1–2. Validate + parse everything (fail fast before any I/O) — same path as preview
-    for (const nc of ncFiles) {
-      if (nc.originalname.length > 255) {
-        throw new BadRequestException('NC file name too long (over 255 characters): ' + nc.originalname.slice(0, 40) + '…')
-      }
-    }
+    assertNcUploadFiles(ncFiles) // .nc1 name, ≤ 255 chars, ≤ 64 KB — before any read or write
     const scope: UploadScope = { projectId, zoneId, subZoneId }
     await this.assertNcComplete(scope)
     const prep = await this.carryNc(this.prepare(files, ncFiles, uploadMode, opts.manual ?? []), scope)
@@ -299,11 +296,10 @@ export class BomUploadService {
     const ncSaved: string[] = []
     let committed = false
     try {
-      const ncSafe = ncStorageNames(ncFiles.map(f => f.originalname))
-      const ncDir = `bom/${zone.project.project_code}/${zone.code}/${subZone ? `${subZone.code}/` : ''}nc1/`
+      const ncKeys = ncStorageKeys(`bom/${zone.project.project_code}/${zone.code}/${subZone ? `${subZone.code}/` : ''}`, ncFiles.map(f => f.originalname), revisionForKey)
       const ncPlan = ncFiles.map((f, i) => ({
         f,
-        key: `${ncDir}${ncSafe[i]}-rev${revisionForKey}.nc1`,
+        key: ncKeys[i],
         sha256: crypto.createHash('sha256').update(f.buffer).digest('hex'),
       }))
       await inBatches(ncPlan, 8, async ({ f, key }) => {
@@ -492,6 +488,12 @@ export class BomUploadService {
           })
           for (const row of rows) partIdByMark.set(row.part_mark, row.id)
         }
+        // Stored NC1 of the parts that got their NC values from an earlier row (carried, BDT-D-05; or kept, 2026-12-10):
+        // the new row points at that row's stored file — a copy of its bom_nc_file row, same storage key, no file copy.
+        await copyStoredNc(tx, d.id, new Map([
+          ...[...prep.ncCarried].map(([mark, c]) => [mark, c.source_dispatch_id] as const),
+          ...copyParts.map(p => [p.part_mark, p.dispatch_id] as const),
+        ].filter(([, src]) => src != null) as [string, number][])) // never a mark of this upload's NC files (NC_NO_PART / ncMissing)
         const keptAsmSrc = plan.asmIds.length
           ? await tx.bom_assembly.findMany({ where: { id: { in: plan.asmIds }, dispatch: zoneScope }, include: { assembly_parts: { include: { part: { select: { part_mark: true } } } } } })
           : []
@@ -811,7 +813,7 @@ export class BomUploadService {
       const attrs = (row.attributes && typeof row.attributes === 'object' && !Array.isArray(row.attributes) ? row.attributes : {}) as { nc_carried_from?: { dispatch_id: number; upload_label: string }; nc_history?: unknown[] }
       const origin = attrs.nc_carried_from
       const from = origin ?? { dispatch_id: row.dispatch_id, upload_label: nos.has(row.dispatch_id) ? `v.${nos.get(row.dispatch_id)}` : `#${row.dispatch_id}` }
-      carried.set(p.part_mark, { ...from, nc_history: Array.isArray(attrs.nc_history) ? attrs.nc_history : [] })
+      carried.set(p.part_mark, { ...from, nc_history: Array.isArray(attrs.nc_history) ? attrs.nc_history : [], source_dispatch_id: row.dispatch_id })
       const qty = row.qty == null ? null : Number(row.qty)
       const plQty = partListQty.get(p.part_mark) ?? 0
       if (qty != null && plQty > 0 && plQty !== qty) warnings.push(`${p.part_mark}: Part List qty ${plQty}, NC (previous version) qty ${qty} — upload a new NC if the quantity changed`)

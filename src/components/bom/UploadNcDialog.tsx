@@ -64,7 +64,7 @@ export function UploadNcDialog({ dispatchId, onClose, onDone }: Props) {
         <div className="flex flex-col gap-2.5 overflow-y-auto px-5 py-4 text-[13px]">
           <div className="text-chrome-600">Adds NC data to the parts of this BOM version. The version and Rev do not change.</div>
           {!preview && (
-            <FileDropzone maxFiles={1500} currentCount={files.length} acceptedFormats={['.nc1']} hint=".nc1 · max 20 MB / file · up to 1500 files"
+            <FileDropzone maxFiles={1500} currentCount={files.length} acceptedFormats={['.nc1']} hint=".nc1 · max 64 KB / file · up to 1500 files"
               onFilesAdded={accepted => { setError(null); setFiles(prev => addNcFiles(prev, accepted)) }} />
           )}
           {!preview && files.length > 0 && <div className="text-chrome-600">{`${files.length} NC file${files.length > 1 ? 's' : ''} selected`}</div>}
