@@ -29,7 +29,7 @@ const SHOW_UPLOADS = 8
 export const SP_UPLOADS_TIP = 'Tick every upload that holds parts of this zone. Ticked uploads are added together into one Smart Production set.'
 export const SP_TOTAL_TIP = 'Worked out on the total of every like-for-like group we nested completely. Within ±0.5% is a tie. The groups below do not change it.'
 export const SP_ROW_TIP = "Smart Production stores only each remnant's size and area, so its shape (rectangle or trapezoid) cannot be checked. Remnants under Min short side × Min long side are counted as scrap, the same rule as ours."
-export const judgedOn = (mode: PlateNestMode) => `${modeName(mode)} · judged on ${mode === 'parts-offcut' ? 'scrap + loss' : 'plate area'}`
+const judgedOn = (mode: PlateNestMode) => `${modeName(mode)} · judged on ${mode === 'parts-offcut' ? 'scrap + loss' : 'plate area'}`
 
 const CHIP: Record<Verdict | 'notLike', { bg: string; fg: string; text: string }> = {
   win: { bg: 'green-50', fg: 'green-800', text: 'Win' },
@@ -80,6 +80,7 @@ export function PlateCompare({ projectId, zoneId, mode, groups, results, cutMm, 
   })
   const hasResult = runs.length > 0
   const [ran, setRan] = useState(false) // a result was shown once: an empty list now means it was cleared
+  // eslint-disable-next-line react-hooks/set-state-in-effect -- a one-way latch on a prop change, as in PreshopUploadModal
   useEffect(() => { if (hasResult) setRan(true) }, [hasResult])
   const [picked, setPicked] = useState<number[]>([])
   const [showAllUploads, setShowAllUploads] = useState(false)
@@ -90,6 +91,7 @@ export function PlateCompare({ projectId, zoneId, mode, groups, results, cutMm, 
   const ids = [...picked].sort((a, b) => a - b)
   const upQs = useQueries({ queries: ids.map(id => ({ queryKey: ['cp-plate-test', 'sp-upload', id], queryFn: () => getPlateSpUpload(id), staleTime: Infinity, retry: false, refetchOnWindowFocus: false })) })
   // a group's "Stock set" note goes when its new result arrives
+  // eslint-disable-next-line react-hooks/set-state-in-effect -- drops notes when their result arrives; returns the same object when nothing goes
   useEffect(() => { setNotes(p => { const keep = Object.fromEntries(Object.entries(p).filter(([k]) => !results[k]?.result)); return Object.keys(keep).length === Object.keys(p).length ? p : keep }) }, [results])
 
   const list = listQ.data ?? []
@@ -107,7 +109,7 @@ export function PlateCompare({ projectId, zoneId, mode, groups, results, cutMm, 
   const upName = (id: number) => { const u = list.find(x => x.id === id); return u ? rev(u) : `upload ${id}` }
 
   const toggle = (id: number) => setPicked(p => (p.includes(id) ? p.filter(x => x !== id) : [...p, id]))
-  const useSizes = (g: GroupCompare) => {
+  const applySizes = (g: GroupCompare) => {
     const { picked: sizes, leftOut } = pickStockSizes(g.spSizes)
     onUseSizes(g.key, sizes.map(s => ({ widthMm: s.widthMm, lengthMm: s.lengthMm, use: true })))
     setNotes(p => ({
@@ -215,7 +217,7 @@ export function PlateCompare({ projectId, zoneId, mode, groups, results, cutMm, 
               <span>{groupLabel(g)}</span>
               {gc && <Chip kind={gc.verdict ?? 'notLike'} testid={`compare-verdict-${g.grade ?? 'none'}-${g.thicknessMm}`} />}
               {gc && (
-                <button type="button" data-testid={`compare-use-sizes-${g.grade ?? 'none'}-${g.thicknessMm}`} onClick={() => useSizes(gc)} style={{ marginLeft: 'auto', height: 28, padding: '0 10px', fontSize: 12, fontWeight: 600, background: 'white', color: c('steel-800'), border: `1px solid ${c('chrome-200')}`, borderRadius: 6, cursor: 'pointer' }}>Use upload plate sizes</button>
+                <button type="button" data-testid={`compare-use-sizes-${g.grade ?? 'none'}-${g.thicknessMm}`} onClick={() => applySizes(gc)} style={{ marginLeft: 'auto', height: 28, padding: '0 10px', fontSize: 12, fontWeight: 600, background: 'white', color: c('steel-800'), border: `1px solid ${c('chrome-200')}`, borderRadius: 6, cursor: 'pointer' }}>Use upload plate sizes</button>
               )}
             </div>
             {gc && (

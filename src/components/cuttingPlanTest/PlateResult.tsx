@@ -5,11 +5,11 @@ import type { PlateNestMode, PlateNestResult } from '../../api/cutting-plan-plat
 import { DEFAULT_MODE, groupKey, groupLabel, modeName } from './plate-setup'
 import { markKey } from './plate-qty'
 import type { MachineConfig } from './plate-setup'
-import { PlateView, SPLIT_COLORS, SPLIT_TIPS, TIP_ADDED, TIP_USED } from './PlateView'
+import { PlateView, TIP_ADDED, TIP_USED } from './PlateView'
 import type { Geometry } from '../../lib/cuttingPlanTest/plateView'
 import { KG_PER_M2_PER_MM, steelUsedM2 } from '../../lib/cuttingPlanTest/plateRemnant'
 import type { PlateLeftover } from '../../lib/cuttingPlanTest/plateRemnant'
-import { plateSplit } from '../../lib/cuttingPlanTest/plateSplit'
+import { plateSplit, SPLIT_COLORS, SPLIT_TIPS } from '../../lib/cuttingPlanTest/plateSplit'
 import { platePathOf, plateMachine, sumMachine } from '../../lib/cuttingPlanTest/plateTime'
 import type { PlannedPath } from '../../lib/cuttingPlanTest/platePath'
 
@@ -144,9 +144,10 @@ export function PlateResult({ mode = DEFAULT_MODE, cutMm, groups, results, runni
   const th = { padding: '8px 10px', fontWeight: 500, borderTop: `1px solid ${c('chrome-100')}`, whiteSpace: 'nowrap', textAlign: 'right' } as const
   const td = { padding: '8px 10px', verticalAlign: 'middle' } as const
   const right = { ...td, textAlign: 'right', whiteSpace: 'nowrap' } as const
-  const badge = (text: string, color: string, testid?: string, title?: string) => (
-    <span data-testid={testid} title={title} style={{ fontSize: 11, fontWeight: 600, padding: '0 6px', borderRadius: 4, color: c(color), border: `1px solid ${c(color)}`, whiteSpace: 'nowrap' }}>{text}</span>
-  )
+  const badge = (text: string, color: string, testid?: string, tip?: string) => {
+    const b = <span data-testid={testid} style={{ fontSize: 11, fontWeight: 600, padding: '0 6px', borderRadius: 4, color: c(color), border: `1px solid ${c(color)}`, whiteSpace: 'nowrap' }}>{text}</span>
+    return tip ? <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>{b}<InfoTip label={`About ${text.toLowerCase()}`} text={tip} /></span> : b
+  }
   const kgOf2 = (v: number, t: number) => `${n(kgOf(v, t), 0)} kg`
   const steelCell = (v: number | null, t: number) => (v == null ? dash : <>{`${n(v, 2)} m²`}<span style={{ fontSize: 11, fontWeight: 400, color: c('chrome-600'), marginLeft: 6 }}>{kgOf2(v, t)}</span></>)
   const cutShortTip = 'Search cut short: the search stopped at its limit before trying every layout. The plan is complete and checked, but a layout with a little less steel may exist.'

@@ -21,9 +21,11 @@ const mm = (v: number) => v.toLocaleString('en-US', { maximumFractionDigits: 2 }
 const plain = (v: number | null) => (v == null ? '' : String(v))
 const sizeText = (s: { widthMm: number; lengthMm: number }) => `${mm(s.widthMm)} × ${mm(s.lengthMm)}`
 
+// CPP-ST-032 (designer 2026-12-02); a plain string so the file still only exports components and constants (fast refresh)
+export const MODE_TIP = 'Most parts: uses the least steel used, then the fewest plates, then the fewest plate sizes. Most parts + remnants: keeps as much of the leftover as reusable remnants, so the least is thrown away. Changing the mode clears the result.'
 const TIPS = {
   // CPP-ST-032 (designer 2026-12-02)
-  mode: 'Most parts: uses the least steel used, then the fewest plates, then the fewest plate sizes. Most parts + remnants: keeps as much of the leftover as reusable remnants, so the least is thrown away. Changing the mode clears the result.',
+  mode: MODE_TIP,
   stock: 'Plate sizes this group may be cut from, width × length in mm.',
   use: 'Only checked sizes are used when you run nesting.',
   spacing: 'Smallest gap between two parts, on top of the kerf, per thickness.',
@@ -50,7 +52,6 @@ const TIPS = {
   square: 'A part Tekla drew slanted is turned square to the plate only if that makes it at least this much narrower. 0 = turn whenever it gets narrower. 20 mm suggested.',
 }
 
-export const MODE_TIP = TIPS.mode
 
 /** Machine value ⓘ: what it does, where the suggestion came from (exact thickness only), the suggestion once changed. */
 function machineTip(base: string, t: number, f: keyof Machine, value: number | null, unit: string): string {

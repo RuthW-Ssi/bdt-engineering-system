@@ -34,3 +34,14 @@ export function plateSplit(plate: PlateNestPlate, kerfMm: number, leftover: Plat
   const scrapM2 = room - lossM2
   return { partsM2, rest: { remnantsM2: leftover.remnantAreaM2, scrapM2, lossM2, remnantCount: leftover.remnants.length } }
 }
+
+// CPP-ST-031: the ⓘ texts and token colours of the split, shared by the result card and the plate view
+export const SPLIT_TIPS = {
+  parts: 'Net part area: outline less holes and cut-outs.',
+  remnants: 'Leftover kept for stock: at least Min short side × Min long side, and Remnant gap + kerf from every part. Not counted in % used.',
+  scrap: 'Plate area less parts, remnants and loss: thrown away.',
+  loss: 'Steel the torch burns away: cut length × kerf, parts and remnant cut lines. Never more than the plate area left after parts and remnants.',
+  steel: 'Plate area minus kept remnants (≥ 0.4 m², ≥ 106 × 1,000 mm)',
+}
+// swatches of the split (token colours); parts and remnants match the 2D view fills
+export const SPLIT_COLORS = { parts: 'steel-600', remnants: 'green-600', scrap: 'chrome-200', loss: 'molten-400', steel: 'chrome-600' } as const

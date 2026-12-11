@@ -9,7 +9,7 @@ import type { PlateParseResult, PlatePart } from '../../api/cutting-plan-plate-t
 import { applyBom, bomRevLabel, markKey } from './plate-qty'
 import { applySquare, shownBox } from '../../lib/cuttingPlanTest/plateTurn'
 import type { PlateQtyWarning } from './plate-qty'
-import { clearResults, DEFAULT_MODE, emptyConfig, emptyMachineConfig, fillSuggested, groupKey, groupRequest, NEST_MODES, precheckGroup, qtyLines, refusedText, runBlockers, settingsGaps, syncGroups, syncMachine } from './plate-setup'
+import { clearResults, DEFAULT_MODE, emptyConfig, emptyMachineConfig, fillSuggested, groupKey, groupRequest, NEST_MODES, precheckGroup, qtyLines, rederiveFromTypedKerf, refusedText, runBlockers, settingsGaps, syncGroups, syncMachine } from './plate-setup'
 import type { Change, KerfSource, MachineConfig, PlateConfig, RemnantPick, StockSize } from './plate-setup'
 import type { PlateNestMode } from '../../api/cutting-plan-plate-test'
 import { Fold } from './PlateFold'
@@ -267,7 +267,8 @@ export function PlateTestPanel() {
     setCfg(p => {
       const next = { ...p, byThickness: { ...p.byThickness, [t]: { ...p.byThickness[t], [field]: v } }, edited: { ...p.edited, [`${({ spacingMm: 'spacing', kerfMm: 'kerf', marginMm: 'margin' } as const)[field]}-${t}`]: true as const } }
       // ST-060 AC5: a typed kerf fills the margin and spacing of that thickness (same rule as a kerf from the table)
-      return field === 'kerfMm' ? fillSuggested(next, [], kerfs).cfg : next
+      // L3 2026-12-11: at 16 mm a typed kerf also works out again a margin and spacing that were auto-filled from kerf 15
+      return field === 'kerfMm' ? fillSuggested(rederiveFromTypedKerf(next, t), [], kerfs).cfg : next
     })
     clear({ kind: 'thickness', thicknessMm: t }, keys)
   }
@@ -328,11 +329,15 @@ export function PlateTestPanel() {
 
   const small = { fontSize: 12, color: c('chrome-600') } as const
   const molten = { color: c('molten-600') } as const
+  // the mode's sub-text hangs off an InfoTip next to the label, outside it, so hovering or clicking the icon never picks the mode
   const radio = (m: (typeof NEST_MODES)[number]) => (
-    <label key={m.id} title={m.sub} style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 12, color: m.ready ? c('chrome-900') : c('chrome-400'), cursor: m.ready ? 'pointer' : 'default' }}>
-      <input type="radio" name="nesting-mode" value={m.id} checked={mode === m.id} disabled={!m.ready} onChange={() => { if (m.ready) onMode(m.id) }} style={{ accentColor: c('chrome-900') }} />
-      {m.name}
-    </label>
+    <span key={m.id} style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+      <label style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 12, color: m.ready ? c('chrome-900') : c('chrome-400'), cursor: m.ready ? 'pointer' : 'default' }}>
+        <input type="radio" name="nesting-mode" value={m.id} checked={mode === m.id} disabled={!m.ready} onChange={() => { if (m.ready) onMode(m.id) }} style={{ accentColor: c('chrome-900') }} />
+        {m.name}
+      </label>
+      <InfoTip label={`About ${m.name}`} text={`${m.name}: ${m.sub}`} />
+    </span>
   )
   const blockerLine = blockers.length ? `${blockers[0]}${blockers.length > 1 ? ` · and ${n(blockers.length - 1)} more` : ''}` : null
   const showDrop = !(stored?.status === 'loaded' && run?.source === 'stored')

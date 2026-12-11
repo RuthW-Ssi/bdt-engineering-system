@@ -286,6 +286,31 @@ export function applySuggestions(cfg: PlateConfig, kerfs: KerfSource): PlateConf
   return next
 }
 
+/**
+ * L3 call 2026-12-11 (CPP-D-122 follow-up): at 16 mm (no kerf table row) the auto-filled kerf 15 gives margin 0 and spacing 0. When
+ * the user then types a kerf, a margin or spacing that was auto-filled (not typed: not in `edited`) is worked out again from the
+ * typed kerf: margin = max(0, 15 - kerf), spacing = total part gap - kerf (0 when below). Typed values never change.
+ * Other thicknesses keep the ST-054 rule: a known suggestion is not moved by a kerf change.
+ */
+export function rederiveFromTypedKerf(cfg: PlateConfig, t: number): PlateConfig {
+  const v = cfg.byThickness[t]
+  if (t !== NO_ROW_KERF.thicknessMm || !v || v.kerfMm == null || !cfg.edited[`kerf-${t}`]) return cfg
+  const ke = v.kerfMm
+  const n = { ...v }
+  const sugg = { ...cfg.sugg }
+  if (!cfg.edited[`margin-${t}`]) {
+    const raw = r2(SUGGESTED_GAPS.edgeGapMm - ke)
+    n.marginMm = Math.max(0, raw)
+    sugg[`margin-${t}`] = { value: n.marginMm, text: `Legacy nesting files: ${fmt(SUGGESTED_GAPS.edgeGapMm)} mm total edge gap - ${fmt(ke)} mm kerf of ${fmt(t)} mm${raw >= 0 ? '' : ' is below 0, so 0 mm'}. You can change it.` }
+  }
+  const gap = partGapOf(t)
+  if (!cfg.edited[`spacing-${t}`] && gap != null) {
+    n.spacingMm = Math.max(0, r2(gap - ke))
+    sugg[`spacing-${t}`] = { value: n.spacingMm, text: `${SUGGESTED_GAPS.source}: ${fmt(gap)} mm total gap - ${fmt(ke)} mm kerf${gap - ke >= 0 ? '' : ' is below 0, so 0 mm: the kerf already covers the gap'}. You can change it.` }
+  }
+  return { ...cfg, byThickness: { ...cfg.byThickness, [t]: n }, sugg }
+}
+
 /** The ⓘ text: what the value does, then where its suggestion came from, then the suggested value once it was changed. */
 export function tipText(base: string, cfg: PlateConfig, key: string, value: number | null): string {
   const s = cfg.sugg[key]

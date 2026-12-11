@@ -8,7 +8,7 @@ import { footprint, labelPlan, placedShape, panBy, partPath, rectPath, screenSca
 import type { Box, Geometry, VBox, Zoom } from '../../lib/cuttingPlanTest/plateView'
 import { KG_PER_M2_PER_MM, remnantText, steelUsedM2 } from '../../lib/cuttingPlanTest/plateRemnant'
 import type { PlateLeftover } from '../../lib/cuttingPlanTest/plateRemnant'
-import { plateSplit } from '../../lib/cuttingPlanTest/plateSplit'
+import { plateSplit, SPLIT_COLORS, SPLIT_TIPS } from '../../lib/cuttingPlanTest/plateSplit'
 import { platePathOf } from '../../lib/cuttingPlanTest/plateTime'
 import { COLORS } from '../cuttingPlan/plateViewer/colors'
 import { machineTime } from './plate-setup'
@@ -29,15 +29,6 @@ export const TIP_USED = "Parts' area (holes and cut-outs taken off) ÷ whole pla
 // CPP-ST-059: the plate row and the plate dialog header (PlateResult imports it)
 export const TIP_ADDED = 'Size added: not one of the sizes you ticked. Some parts did not fit those sizes.'
 // CPP-ST-031: the four parts of the split of plate area (Plate tab words); PlateResult imports them
-export const SPLIT_TIPS = {
-  parts: 'Net part area: outline less holes and cut-outs.',
-  remnants: 'Leftover kept for stock: at least Min short side × Min long side, and Remnant gap + kerf from every part. Not counted in % used.',
-  scrap: 'Plate area less parts, remnants and loss: thrown away.',
-  loss: 'Steel the torch burns away: cut length × kerf, parts and remnant cut lines. Never more than the plate area left after parts and remnants.',
-  steel: 'Plate area minus kept remnants (≥ 0.4 m², ≥ 106 × 1,000 mm)',
-}
-// swatches of the split (token colours); parts and remnants match the 2D view fills
-export const SPLIT_COLORS = { parts: 'steel-600', remnants: 'green-600', scrap: 'chrome-200', loss: 'molten-400', steel: 'chrome-600' } as const
 const TIPS = {
   used: TIP_USED,
   scrap: 'Plate area with no part and no remnant on it: thrown away.',
