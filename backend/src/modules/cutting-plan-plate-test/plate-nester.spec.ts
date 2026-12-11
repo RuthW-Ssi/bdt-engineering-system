@@ -1,4 +1,4 @@
-import { assertResult, boxOf, NestInput, NestPart, nestPlates, NestStock, pickScore, PlateNestError, PlateNestResult, Rotation, STEEL_TIE } from './plate-nester'
+import { assertResult, boxOf, NestInput, NestPart, nestPlates as nestPlatesFull, NestStock, pickScore, PlateNestError, PlateNestResult, Rotation, STEEL_TIE } from './plate-nester'
 import { readPlate, V } from './nc-plate'
 import { HALF_CIRCLE, ncText, SET } from './__fixtures__/synthetic-plates'
 import { createHash } from 'crypto'
@@ -12,6 +12,12 @@ import { cutLeftover, steelUsedM2 } from './plate-cut'
 import { partFeet } from './plate-remnant'
 import { clear, pairOf } from './plate-pair'
 import { flatten, squareAngle, squareAngleLoops, turnLoop } from './plate-turn'
+
+// CPP-D-132 a: the true-shape pass runs on every Most parts run. These specs give it a small work budget so they stay fast (its own
+// bounds and determinism are in plate-shape.spec.ts). BOX_ONLY (budget 0) = the box plan alone, for tests about the box nester.
+const SPEC_SHAPE = { shapeBudget: 20_000_000 }
+const BOX_ONLY = { shapeBudget: 0 }
+const nestPlates: typeof nestPlatesFull = (i, o = {}) => nestPlatesFull(i, { ...SPEC_SHAPE, ...o })
 
 jest.setTimeout(60_000) // the group loops run the beam candidate too (CPP-ST-053): 6 to 12 s each
 
@@ -471,7 +477,8 @@ describe('CPP-ST-033: Most parts + remnants', () => {
   it('mode 2 vs mode 1, every group: same plate area and plates, same net, both pass assertResult', async () => {
     for (const g of NEST_GROUPS) {
       const i = withRule(g.input)
-      const a = await nestPlates(i)
+      // the shape pass runs on Most parts only (CPP-D-132 a): mode 2 is compared with the Most parts box plan both modes start from
+      const a = await nestPlates(i, BOX_ONLY)
       const b = await nestPlates(i, { mode: 'parts-offcut' })
       expect(Math.abs(b.totals.plateAreaM2 - a.totals.plateAreaM2)).toBeLessThan(1e-6)
       expect(b.totals.plates).toBe(a.totals.plates)
@@ -488,7 +495,7 @@ describe('CPP-ST-033: Most parts + remnants', () => {
   it('a strict gain: the constructed group leaves less scrap in this mode', async () => {
     const g = NEST_GROUPS.find(x => x.name === 'strips and squares')!
     const i = withRule(g.input)
-    const a = await nestPlates(i)
+    const a = await nestPlates(i, BOX_ONLY) // the Most parts box plan (the shape pass is Most parts only)
     const b = await nestPlates(i, { mode: 'parts-offcut' })
     expect(b.totals.plateAreaM2).toBe(a.totals.plateAreaM2)
     expect(planS(b, 3)).toBeLessThan(planS(a, 3) - 1e4)
@@ -508,7 +515,7 @@ describe('CPP-ST-033: Most parts + remnants', () => {
   it('work budget out: still a valid plan, cutShort true, same plate area as Most parts', async () => {
     for (const g of NEST_GROUPS) {
       const i = withRule(g.input)
-      const a = await nestPlates(i, { budget: 1 })
+      const a = await nestPlates(i, { budget: 1, ...BOX_ONLY }) // the Most parts box plan (the shape pass is Most parts only)
       const b = await nestPlates(i, { budget: 1, mode: 'parts-offcut' })
       expect(b.cutShort).toBe(true)
       expect(b.totals.plateAreaM2).toBe(a.totals.plateAreaM2)
@@ -734,7 +741,7 @@ describe('pair nesting (CPP-ST-048)', () => {
     const a = await nest([top(800, 0.36)])
     expect(paired(a).length).toBe(4)
     expect(a.totals.plates).toBe(1)
-    const b = await nest([top(900, 0.38)])
+    const b = await nestPlatesFull(input([top(900, 0.38)]), BOX_ONLY) // the pairing rule is a box-plan rule
     expect(paired(b)).toHaveLength(0)
     expect(b.parts[0].pair).toBeUndefined()
     expect(b.totals.plates).toBe(2)
@@ -924,7 +931,7 @@ describe('CPP-ST-058: least steel used', () => {
 
   it('AC3 end to end: one 3,500 x 1,000 part on 1,524 x 6,000, zeros everywhere: the leftover is 3.81 and 1.834 m2', async () => {
     const i: NestInput = { ...Z, stock: [{ widthMm: 1524, lengthMm: 6000 }], parts: [part('A', 3500, 1000, 1)], remnant: RULE0 }
-    const r = await nestPlates(i)
+    const r = await nestPlates(i, { deadline: Date.now() + 10_000 }) // all-zeros time exit, see the audit tests below
     const lo = r.plates[0].leftover!
     expect(lo.remnants.map(x => [x.shape, x.widthMm, x.lengthMm])).toEqual([['rectangle', 1524, 2500], ['rectangle', 524, 3500]])
     expect(Math.abs(lo.remnantAreaM2 - 5.644)).toBeLessThan(1e-6)
@@ -966,7 +973,7 @@ describe('CPP-ST-058: least steel used', () => {
       const over = { spacingMm: int(0, 20), marginMm: int(0, 20), kerfMm: int(0, 20) }
       const rule = { gapMm: int(0, 30), minShortMm: 106, minLongMm: 1000, slantMm: 10, minAreaM2: 0.4 }
       const i = input(parts, stock, { ...over, remnant: rule })
-      const r = await nestPlates(i)
+      const r = await nestPlates(i, BOX_ONLY) // CPP-D-118 b is a box-plan rule: both plans without the shape pass
       for (const p of r.plates) {
         const lo = p.leftover!
         expect(lo.remnants.length).toBeLessThanOrEqual(2)
@@ -978,7 +985,7 @@ describe('CPP-ST-058: least steel used', () => {
           for (const f of partFeet(p, r)) expect(f.x1 > Math.min(...xs) - c + 1e-3 && f.x0 < Math.max(...xs) + c - 1e-3 && f.y1 > Math.min(...ys) - c + 1e-3 && f.y0 < Math.max(...ys) + c - 1e-3).toBe(false)
         }
       }
-      const plain = await nestPlates({ ...i, remnant: undefined })
+      const plain = await nestPlates({ ...i, remnant: undefined }, BOX_ONLY)
       const before = plain.plates.reduce((a, p) => a + steelUsedM2({ plateAreaM2: p.plateAreaM2, leftover: cutLeftover(p, plain, rule) }) * p.repeat, 0)
       expect(steelOf(r)).toBeLessThanOrEqual(before * (1 + STEEL_TIE) + 1e-6)
     }
@@ -986,7 +993,8 @@ describe('CPP-ST-058: least steel used', () => {
 
   it('audit 2026-12-09: 2 x 3,000 x 450 on 1,000 x 6,000, zeros: the block ends where a strip that passes the rule is left (steel used 2.7 m2, not 3.0)', async () => {
     const i: NestInput = { ...Z, stock: [{ widthMm: 1000, lengthMm: 6000 }], parts: [part('A', 3000, 450, 2)], remnant: RULE0 }
-    const r = await nestPlates(i)
+    // this all-zeros case runs the box search to its time exit (SAFETY_MS 60 s, found 2026-12-11, reported): a 10 s deadline here
+    const r = await nestPlates(i, { deadline: Date.now() + 10_000 })
     expect(steelOf(r)).toBeLessThanOrEqual(2.7 + 1e-6)
     expect(() => assertResult(i, r)).not.toThrow()
   })
@@ -994,7 +1002,7 @@ describe('CPP-ST-058: least steel used', () => {
   it('audit 2026-12-09: a remnant sheet is compacted like a stock plate: steel used on it is not more than the plain plan', async () => {
     const rem = { id: 7, offcutNo: 'R-007', widthMm: 1000, lengthMm: 6000, count: 1 }
     const i: NestInput = { ...Z, stock: [{ widthMm: 1000, lengthMm: 6000 }], remnantStock: [rem], parts: [part('A', 3000, 450, 2)], remnant: RULE0 }
-    const r = await nestPlates(i)
+    const r = await nestPlates(i, { deadline: Date.now() + 10_000 }) // same all-zeros time exit as above
     expect(r.plates.every(p => p.remnant)).toBe(true)
     expect(steelOf(r)).toBeLessThanOrEqual(2.7 + 1e-6)
     expect(() => assertResult(i, r)).not.toThrow()

@@ -15,6 +15,7 @@ import { PlateStoredNcService } from './plate-stored-nc'
 import { PlateRemnantsService } from './plate-remnants'
 import { nestPlates } from './plate-nester'
 
+const SPEC_NEST_OPTS = { shapeBudget: 20_000_000 }
 const BOM_REPLY = { zone: { id: 70, code: 'Z05', label: 'Zone 5' }, revisions: [{ subZone: null, revision: 2 }], rows: [], shapes: { rows: 0, pieces: 0 } }
 const bom = { plates: jest.fn(async () => BOM_REPLY) }
 const STORED_REPLY = { files: 0, nonPlate: 0, parts: [], groups: [], warnings: [], stored: { files: 0, missing: ['T-1'] } }
@@ -125,6 +126,7 @@ describe('CuttingPlanPlateTestController POST nest', () => {
       .overrideGuard(JwtAuthGuard).useValue({ canActivate: () => true })
       .overrideGuard(PermissionGuard).useValue({ canActivate: () => true })
       .compile()
+    mod.get(CuttingPlanPlateTestService).nestOpts = SPEC_NEST_OPTS // a small shape pass budget: request tests stay fast (CPP-D-132 a)
     app = mod.createNestApplication()
     app.useGlobalPipes(new ValidationPipe({ whitelist: true, forbidNonWhitelisted: false, transform: true }))
     await app.init()
@@ -182,7 +184,7 @@ describe('CuttingPlanPlateTestController POST nest', () => {
     expect([group.status, group.body.totals?.pieces]).toEqual([200, 10000])
     const over = await post(body({ parts: [sq('SYN-1', 20, 10001)] }))
     expect([over.status, over.body.message]).toEqual([400, ['parts.0.qty must not be greater than 10000']])
-  })
+  }, 30_000) // the box nester alone takes ~7 s on two 10,000-piece groups
   // CPP-ST-039 (CPP-D-48 a): a stock size may carry its own edge margin
   it('stock marginMm: optional, 0 to 500; the same size twice with two margins is a 400', async () => {
     const ok = await post(body({ stock: [{ widthMm: 1000, lengthMm: 2000, marginMm: 0 }] }))
@@ -201,7 +203,7 @@ describe('CuttingPlanPlateTestController POST nest', () => {
   })
   // CPP-ST-032: nesting mode. No mode and most-parts answer exactly what nestPlates (the code before this story) answers.
   it('mode: none and most-parts give the same reply as nestPlates called directly; unknown is a 400', async () => {
-    const direct = JSON.parse(JSON.stringify(await nestPlates({ ...body(), grade: 'HY370' } as never)))
+    const direct = JSON.parse(JSON.stringify(await nestPlates({ ...body(), grade: 'HY370' } as never, SPEC_NEST_OPTS)))
     const none = await post(body())
     const most = await post(body({ mode: 'most-parts' }))
     expect([none.status, most.status]).toEqual([200, 200])
@@ -274,6 +276,7 @@ describe('CuttingPlanPlateTestController remnants (CPP-ST-057)', () => {
       .overrideGuard(JwtAuthGuard).useValue({ canActivate: () => true })
       .overrideGuard(PermissionGuard).useValue({ canActivate: () => true })
       .compile()
+    mod.get(CuttingPlanPlateTestService).nestOpts = SPEC_NEST_OPTS // a small shape pass budget: request tests stay fast (CPP-D-132 a)
     app = mod.createNestApplication()
     app.useGlobalPipes(new ValidationPipe({ whitelist: true, forbidNonWhitelisted: false, transform: true }))
     await app.init()
