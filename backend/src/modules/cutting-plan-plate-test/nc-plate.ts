@@ -8,7 +8,11 @@ import { ARC_TOL_MM, parseNcDetail } from '../bom-upload/nc-parser'
 
 /** NC contour point: a non-zero r makes the segment that starts here an arc of radius |r|; the sign gives the bulge side. */
 export interface V { x: number; y: number; r: number }
-export interface PlateHole { x: number; y: number; d: number }
+/**
+ * A hole: centre (x, y), diameter d. A BO slot (CPP-ST-038) adds slot = v = (dx, dy), the vector from the first end
+ * centre (x, y) to the second end centre, in the part's NC1 frame (3 dp); its length L = |v|, its width d.
+ */
+export interface PlateHole { x: number; y: number; d: number; slot?: { dx: number; dy: number } }
 export interface PlatePart {
   mark: string
   file: string
@@ -20,9 +24,10 @@ export interface PlatePart {
   qty: number // NC header qty
   unitWeightKgM2: number
   areaM2: number // per piece, gross: holes not taken off (Tekla Part List)
+  netAreaM2: number // per piece, net: outline less cut-outs AND holes (CPP-ST-004 AC6, % nesting like the legacy reports)
   weightKg: number // per piece
   cutLengthMm: number // per piece: outline + cut-outs + every hole
-  holes: { diameterMm: number; count: number }[] // diameter ascending
+  holes: { diameterMm: number; count: number; slotMm?: number }[] // diameter ascending; slots (slotMm = L, 0.1 mm) after the round holes of the same d
   cutouts: number
   geometry: { outer: V[]; inner: V[][]; holes: PlateHole[] }
 }
@@ -55,7 +60,9 @@ const num = (v: string | undefined): number | null => {
 }
 const BLOCK = /^[A-Z]{2}$/
 // h[6] is already trimmed; 'PL' also covers 'PLT'. Case does not matter ('pl10', 'Plt12').
-const PLATE_PROFILE = /^PLT?/i
+export const PLATE_PROFILE = /^PLT?/i
+/** Marks match ignoring case and spaces (CPP-ST-002). The frontend has the same one-line rule in plate-qty.ts. */
+export const markKey = (mark: string) => mark.replace(/\s+/g, '').toUpperCase()
 /** Round to dp decimals. A value of 1e15 or more has no decimals left to round, and v * 10 ** dp could overflow to Infinity. */
 export const round = (v: number, dp: number) => (Math.abs(v) >= 1e15 ? v : Math.round(v * 10 ** dp) / 10 ** dp)
 
@@ -139,6 +146,25 @@ function circumcentre(a: V, b: V, c: V): { x: number; y: number } | null {
   return { x: (a2 * (b.y - c.y) + b2 * (c.y - a.y) + c2 * (a.y - b.y)) / d, y: (a2 * (c.x - b.x) + b2 * (a.x - c.x) + c2 * (b.x - a.x)) / d }
 }
 
+const SLOT_MIN_MM = 0.01 // a slot shorter than this is read as a round hole
+
+/**
+ * One BO row (single-letter tokens already dropped): x, y, d, then a slot when the 4th token ends in 'l' (the l is glued
+ * to the depth, '0.00l') and 3 numbers follow: a, b, angle. Confirmed against Smart Production's .dxf (2026-12-02):
+ * (x, y) = centre of the FIRST end; v = (a, b) turned counter-clockwise by the angle (degrees); second end = (x, y) + v.
+ */
+export function boHole(r: string[]): PlateHole {
+  const h: PlateHole = { x: num(r[0]) ?? 0, y: num(r[1]) ?? 0, d: num(r[2]) ?? 0 }
+  if (!/l$/i.test(r[3] ?? '') || r.length < 7) return h
+  const [a, b, deg] = [num(r[4]), num(r[5]), num(r[6])]
+  if (a == null || b == null || deg == null) return h
+  const t = (deg * Math.PI) / 180
+  const dx = round(a * Math.cos(t) - b * Math.sin(t), 3)
+  const dy = round(a * Math.sin(t) + b * Math.cos(t), 3)
+  return Math.hypot(dx, dy) < SLOT_MIN_MM ? h : { ...h, slot: { dx, dy } }
+}
+const slotLen = (h: PlateHole) => (h.slot ? Math.hypot(h.slot.dx, h.slot.dy) : 0)
+
 export function readPlate(filename: string, content: string): ReadResult {
   if (!/\.nc1?$/i.test(filename)) return { reason: REASON.notNc }
   const lines = content.replace(/^\uFEFF/, '').split('\n').map(l => l.trimEnd())
@@ -179,15 +205,20 @@ export function readPlate(filename: string, content: string): ReadResult {
   if (!outer.length || box[0] > size[0] + 1 || box[1] > size[1] + 1) return { reason: REASON.outOfRange }
   const inner: V[][] = []
   const holes: PlateHole[] = blocks(lines, 'BO').flat()
-    .map(r => ({ x: num(r[0]) ?? 0, y: num(r[1]) ?? 0, d: num(r[2]) ?? 0 }))
+    .map(boHole)
     .filter(b => b.d > 0)
   let addBackMm2 = 0 // parseNcDetail takes every IK loop of area > 0 off the plate and adds its edge to the cut
-  let addCutMm = 0 // ...and skips loops of area <= 0 (half-arcs with r < 0); a hole is still cut
+  // ...and skips loops of area <= 0 (half-arcs with r < 0); a hole is still cut. parseNcDetail counts π·d per BO row,
+  // so a slot adds its two straight sides, 2 x L.
+  let addCutMm = holes.reduce((s, b) => s + 2 * slotLen(b), 0)
+  // BO holes; IK circles are added below. A slot also takes off its straight middle, d x L (CPP-ST-038).
+  let holeMm2 = Math.PI * holes.reduce((s, b) => s + (b.d / 2) ** 2, 0) + holes.reduce((s, b) => s + b.d * slotLen(b), 0)
   for (const pts of blocks(lines, 'IK').map(loop)) {
     const c = circleOf(pts)
     if (!c) { inner.push(pts); continue }
     holes.push(c)
     const a = loopArea(pts)
+    holeMm2 += Math.abs(a) // within 1 % of πr² (circleOf); exact for Tekla's two half-arcs
     if (a > 0) addBackMm2 += a // exactly what parseNcDetail took off: a hole stays in the gross area
     else addCutMm += Math.PI * c.d
   }
@@ -197,11 +228,17 @@ export function readPlate(filename: string, content: string): ReadResult {
   const weightKg = areaM2 * unitWeight
   if (![areaM2, cutLengthMm, weightKg].every(Number.isFinite)) return { reason: REASON.outOfRange }
   // finite is not enough: the per-mark totals (x qty) must stay small enough that the group and run sums stay finite
-  const rounded = { area: round(areaM2, 6), weight: round(weightKg, 3), cut: round(cutLengthMm, 2) }
+  const rounded = { area: round(areaM2, 6), net: round(areaM2 - holeMm2 / 1e6, 6), weight: round(weightKg, 3), cut: round(cutLengthMm, 2) }
   if (![rounded.area, rounded.weight, rounded.cut, rounded.area * nc.qty, rounded.weight * nc.qty].every(v => Math.abs(v) < MAX_TOTAL)) return { reason: REASON.outOfRange }
 
-  const byDia = new Map<number, number>()
-  for (const x of holes) byDia.set(x.d, (byDia.get(x.d) ?? 0) + 1)
+  const byDia = new Map<string, { diameterMm: number; count: number; slotMm?: number }>()
+  for (const x of holes) {
+    const slotMm = x.slot ? round(slotLen(x), 1) : undefined
+    const k = `${x.d}|${slotMm ?? ''}`
+    const e = byDia.get(k) ?? { diameterMm: x.d, count: 0, ...(slotMm != null ? { slotMm } : {}) }
+    e.count++
+    byDia.set(k, e)
+  }
   return {
     part: {
       mark: h[3] || filename.replace(/\.nc1?$/i, ''), // header piece mark, so a renamed file still matches the Part List
@@ -214,11 +251,56 @@ export function readPlate(filename: string, content: string): ReadResult {
       qty: nc.qty,
       unitWeightKgM2: unitWeight,
       areaM2: rounded.area,
+      netAreaM2: rounded.net,
       weightKg: rounded.weight,
       cutLengthMm: rounded.cut,
-      holes: [...byDia.entries()].sort((a, b) => a[0] - b[0]).map(([diameterMm, count]) => ({ diameterMm, count })),
+      holes: [...byDia.values()].sort((a, b) => a.diameterMm - b.diameterMm || (a.slotMm ?? -1) - (b.slotMm ?? -1)),
       cutouts: inner.length,
       geometry: { outer, inner, holes },
     },
   }
+}
+
+export interface Box { minX: number; minY: number; sizeX: number; sizeY: number }
+
+/**
+ * Bounding box of an NC1 outline, arcs included: the vertices plus each arc's extreme points inside its sweep. Arc
+ * convention of bom-upload/nc-parser: a non-zero r on a point makes the segment that starts there an arc of radius |r|,
+ * at most a half circle; r > 0 bulges outward, r < 0 inward (ARC_TOL_MM tolerance on the half chord).
+ */
+export function boxOf(outer: V[]): Box {
+  const pts = outer.length > 1 && outer[0].x === outer[outer.length - 1].x && outer[0].y === outer[outer.length - 1].y ? outer.slice(0, -1) : outer
+  let shoelace = 0
+  for (let i = 0; i < pts.length; i++) {
+    const a = pts[i]
+    const b = pts[(i + 1) % pts.length]
+    shoelace += a.x * b.y - b.x * a.y
+  }
+  const ccw = shoelace >= 0
+  const xs = pts.map(p => p.x)
+  const ys = pts.map(p => p.y)
+  for (let i = 0; i < pts.length; i++) {
+    const { x: x1, y: y1, r } = pts[i]
+    const { x: x2, y: y2 } = pts[(i + 1) % pts.length]
+    const dx = x2 - x1
+    const dy = y2 - y1
+    const chord = Math.hypot(dx, dy)
+    if (r === 0 || chord === 0 || Math.abs(r) < chord / 2 - ARC_TOL_MM) continue
+    // outward normal: right of travel on a counter-clockwise loop, left on a clockwise one
+    const out = ccw ? { x: dy / chord, y: -dx / chord } : { x: -dy / chord, y: dx / chord }
+    const bx = r > 0 ? out.x : -out.x
+    const by = r > 0 ? out.y : -out.y
+    const R = Math.abs(r)
+    const h = Math.sqrt(Math.max(0, R * R - (chord / 2) ** 2))
+    const cx = (x1 + x2) / 2 - bx * h
+    const cy = (y1 + y2) / 2 - by * h
+    for (const [ux, uy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+      const qx = cx + R * ux
+      const qy = cy + R * uy
+      if ((qx - x1) * bx + (qy - y1) * by >= -1e-9) { xs.push(qx); ys.push(qy) } // on the bulge side of the chord
+    }
+  }
+  const minX = Math.min(...xs)
+  const minY = Math.min(...ys)
+  return { minX: round(minX, 4), minY: round(minY, 4), sizeX: round(Math.max(...xs) - minX, 4), sizeY: round(Math.max(...ys) - minY, 4) }
 }
