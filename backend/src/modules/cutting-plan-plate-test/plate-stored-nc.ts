@@ -12,8 +12,9 @@ const byMark = (a: string, b: string) => a.localeCompare(b, 'en', { numeric: tru
 
 // CP-Plate-Test (CPP-ST-047, CPP-D-83 / D-84): the plate parts of a zone read from the NC1 files stored at BOM upload (bom_nc_file),
 // parsed by the same parser as the file drop. Read only: findMany / findFirst and getObject, nothing is written.
-// Which file: for each ACTIVE plate row of the zone's BOM_UPLOAD dispatches, the file of THAT row's dispatch with the same markKey
-// (the latest revision of every plate mark). Same mark in several sub-zones: the file of the highest dispatch_id.
+// Which file: for each ACTIVE plate row of the zone's BOM_UPLOAD dispatches, the file of THAT row's dispatch with exactly the same
+// part mark (the BOM upload's ncMap rule: file name less .nc1 = Part List mark). Several files for one row (NC upload later, or a
+// carried copy) → the newest (highest id). Same mark (markKey) in several sub-zones: the file of the highest dispatch_id.
 @Injectable()
 export class PlateStoredNcService {
   private readonly logger = new Logger(PlateStoredNcService.name)
@@ -40,19 +41,17 @@ export class PlateStoredNcService {
       ? await this.prisma.bom_nc_file.findMany({
         where: { dispatch_id: { in: dispatchIds } },
         select: { dispatch_id: true, part_mark: true, original_filename: true, storage_key: true, file_size_bytes: true, file_checksum_sha256: true },
+        orderBy: { id: 'asc' },
       })
       : []
-    const fileOf = new Map<string, (typeof files)[number]>() // `${dispatch_id}|${markKey}`
-    for (const f of files) {
-      const k = `${f.dispatch_id}|${markKey(f.part_mark)}`
-      if (!fileOf.has(k)) fileOf.set(k, f)
-    }
+    const fileOf = new Map<string, (typeof files)[number]>() // `${dispatch_id}|${part_mark}`, exact like ncMap
+    for (const f of files) fileOf.set(`${f.dispatch_id}|${f.part_mark}`, f) // id asc: the newest wins
     const markText = new Map<string, string>() // markKey -> mark as in the BOM
     const chosenOf = new Map<string, (typeof files)[number]>()
     for (const r of rows) {
       const key = markKey(r.part_mark)
       if (!markText.has(key)) markText.set(key, r.part_mark.trim())
-      const f = fileOf.get(`${r.dispatch_id}|${key}`)
+      const f = fileOf.get(`${r.dispatch_id}|${r.part_mark}`)
       const cur = chosenOf.get(key)
       if (f && (!cur || f.dispatch_id > cur.dispatch_id)) chosenOf.set(key, f)
     }

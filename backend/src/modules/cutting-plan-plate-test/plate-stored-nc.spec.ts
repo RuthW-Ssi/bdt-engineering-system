@@ -54,6 +54,27 @@ describe('PlateStoredNcService.read', () => {
     expect(r.stored.files).toBe(1)
   })
 
+  it('two files for one row (an NC upload later after the upload): ordered by id, the newest is read', async () => {
+    const { svc, storage, prisma } = build([part('SP-2', 2)], [nc('SP-2', 2), nc('SP-2', 2, { storage_key: 'bom-nc/d2/later/SP-2' })])
+    await svc.read(7, 70)
+    expect(prisma.bom_nc_file.findMany.mock.calls[0]).toEqual([expect.objectContaining({ orderBy: { id: 'asc' } })])
+    expect(storage.getObject.mock.calls).toEqual([['bom-nc/d2/later/SP-2']])
+  })
+
+  it('a carried row points at the earlier upload\'s key (copied bom_nc_file row): read from that key, not missing', async () => {
+    const { svc, storage } = build([part('SP-2', 3)], [nc('SP-2', 3, { storage_key: 'bom-nc/d1/SP-2' })])
+    const r = await svc.read(7, 70)
+    expect(storage.getObject.mock.calls).toEqual([['bom-nc/d1/SP-2']])
+    expect(r.stored).toEqual({ files: 1, missing: [] })
+  })
+
+  it('the file matches the row by the exact mark, like the BOM upload (sp-2.nc1 is not SP-2)', async () => {
+    const { svc, storage } = build([part('SP-2', 2)], [nc('SP-2', 2, { part_mark: 'sp-2', original_filename: 'sp-2.nc1' })])
+    const r = await svc.read(7, 70)
+    expect(storage.getObject).not.toHaveBeenCalled()
+    expect(r.stored).toEqual({ files: 0, missing: ['SP-2'] })
+  })
+
   it('no bom_nc_file rows: stored.files 0, missing = the plate marks in natural order, nothing downloaded', async () => {
     const { svc, storage } = build([part('SP-10', 1), part('SP-2', 1), part('sp-2', 1), part(' SP-3 ', 1)], [])
     expect(await svc.read(7, 70)).toEqual({ files: 0, nonPlate: 0, parts: [], groups: [], warnings: [], stored: { files: 0, missing: ['SP-2', 'SP-3', 'SP-10'] } })
