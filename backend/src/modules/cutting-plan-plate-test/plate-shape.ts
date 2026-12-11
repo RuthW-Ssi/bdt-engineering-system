@@ -18,10 +18,7 @@ import type { NestInput, NestPlate, Placement, PlateNestResult } from './plate-n
 
 type P = { x: number; y: number }
 
-/** CPP-D-131 a (2026-12-11): the true-shape pass is off; the code stays and must stay safe to switch on. Off, Most parts is the box
- *  plan (with its pairs and notch blocks) and free rotation is off with it. On, its result depends on the clock when the 20 s
- *  safety exit ends it before the work budget (reviewer finding 2026-12-11). */
-export const SHAPE_PASS = false
+/** Grid cell of the pass (mm). CPP-D-132 a (2026-12-11): a big job runs on a coarser cell (x 2 until cells x kinds fits), never skipped. */
 export const SHAPE_CELL_MM = 5
 /** Free rotation (Tao 2026-12-09): finer angles for a piece that fits at no right angle. */
 export const FREE_ROTATION = true
@@ -29,15 +26,25 @@ export const FREE_STEP_DEG = 15
 const FREE_ANGLES = FREE_ROTATION ? Array.from({ length: 360 / FREE_STEP_DEG }, (_, i) => i * FREE_STEP_DEG).filter(a => a % 90 !== 0) : []
 const QUARTERS = [0, 90, 180, 270]
 /** Work units of the shape pass of one group (cells tested, bitmap ranges set, words scanned). */
-export const SHAPE_BUDGET = 6_000_000_000 // ~16 s on Apple M-series, node 22 (one smoke call 2026-12-09: 1.5e9 units in 3.9 s)
+export const SHAPE_BUDGET = 2_000_000_000 // CPP-D-132 a: <= ~4 s on Apple M-series, node 22 (0X181 Z1 HY370 8 mm ~2 s; a 420-kind job at the 10 mm cell ~4 s), so ~12 s on a 3x slower CPU, well under SHAPE_SAFETY_MS
 /** Safety exit only (the work budget normally ends the pass). */
 export const SHAPE_SAFETY_MS = 20_000
 /** Bitmap words (Uint32) one packing attempt may hold at once (security review 2026-12-11): 32 Mi words = 128 MB. Over it the
  *  pass stops and the box plan stays. Allocated words also count as work, so they spend the budget like other work. */
 export const SHAPE_MAP_WORDS_CAP = 32 * 1024 * 1024
-/** The pass is skipped when the largest plate's grid cells x distinct kinds is over this: the maps would not fit the cap above
- *  (all maps of one attempt ~ cells x kinds / 8 words with 4 turns). E.g. 12,000 x 2,500 mm at 5 mm = 1.2 M cells -> 208 kinds. */
+/** Largest plate's grid cells x distinct kinds the pass runs at: over it the cell doubles (5, 10, 20 ... mm) until it fits, so all maps
+ *  of one attempt (~ cells x kinds / 8 words with 4 turns) stay under SHAPE_MAP_WORDS_CAP. 12,000 x 2,500 mm at 5 mm = 1.2 M cells. */
 export const SHAPE_CELLS_X_KINDS_MAX = 250_000_000
+/** Work units of one segment-to-cell distance test in cover() (it costs ~16 cheap units: hypot, 4 crossings); keeps units ~ time. */
+const SEG_TEST_UNITS = 16
+
+/** The cell for a job: SHAPE_CELL_MM, doubled while the largest plate's cells x kinds is over SHAPE_CELLS_X_KINDS_MAX. */
+export function shapeCellMm(maxPlate: { lengthMm: number; widthMm: number }, kinds: number): number {
+  let S = SHAPE_CELL_MM
+  while ((maxPlate.lengthMm / S) * (maxPlate.widthMm / S) * kinds > SHAPE_CELLS_X_KINDS_MAX) S *= 2
+  return S
+}
+type Meter = { work: number }
 const FLAT = PAIR_FLAT_MM // chord error of the flattening; polygons are checked at gap + 2 x FLAT
 const EPS = 1e-3
 const WIN_ITERS = 6
@@ -85,14 +92,15 @@ export function pieceShape(outer: V[], part: { box: Box; pair?: { turnDeg: numbe
 }
 
 /** null = every pair is clear; else the two marks that are too close. items: boxes (plate frame) and outlines (plate frame). */
-export function outlineClash(items: { m: string; x0: number; y0: number; x1: number; y1: number; poly: () => P[] }[], gap: number): string | null {
+export function outlineClash(items: { m: string; x0: number; y0: number; x1: number; y1: number; poly: () => P[] }[], gap: number, meter?: Meter): string | null {
   const s = [...items].sort((a, b) => a.x0 - b.x0)
   for (let i = 0; i < s.length; i++) {
     for (let j = i + 1; j < s.length && s[j].x0 < s[i].x1 + gap - EPS; j++) {
       const a = s[i]
       const b = s[j]
+      if (meter) meter.work++
       if (b.y0 >= a.y1 + gap - EPS || a.y0 >= b.y1 + gap - EPS) continue
-      if (!clear(a.poly(), b.poly(), gap + 2 * FLAT - EPS)) return `${a.m} and ${b.m}`
+      if (!clear(a.poly(), b.poly(), gap + 2 * FLAT - EPS, meter)) return `${a.m} and ${b.m}`
     }
   }
   return null
@@ -101,7 +109,6 @@ export function outlineClash(items: { m: string; x0: number; y0: number; x1: num
 // ---------------------------------------------------------------------------------------------------------------------
 // raster
 
-type Meter = { work: number }
 interface Cov { r0: number; rows: Int32Array[] } // rows[k] = runs [c0, c1) of covered columns, row r0 + k
 
 function ptRect(px: number, py: number, x0: number, y0: number, x1: number, y1: number) { const dx = Math.max(x0 - px, 0, px - x1); const dy = Math.max(y0 - py, 0, py - y1); return Math.hypot(dx, dy) }
@@ -167,12 +174,33 @@ function cover(poly: P[], ox: number, oy: number, S: number, infl: number, meter
     const cb = Math.min(nc - 1, Math.ceil((Math.max(a.x, b.x) + infl - ox) / S) + 1 - c0)
     const ra = Math.max(0, Math.floor((Math.min(a.y, b.y) - infl - oy) / S) - 1 - r0)
     const rb = Math.min(nr - 1, Math.ceil((Math.max(a.y, b.y) + infl - oy) / S) + 1 - r0)
-    for (let r = ra; r <= rb; r++) for (let c = ca; c <= cb; c++) {
+    const dy = b.y - a.y
+    for (let r = ra; r <= rb; r++) {
+      // only the columns the segment can come within infl of in this row's band (a long slanted edge has a big box, a thin band)
+      const yLo = oy + (r0 + r) * S - infl
+      const yHi = yLo + S + 2 * infl
+      let t1 = 0
+      let t2 = 1
+      if (dy !== 0) {
+        t1 = (yLo - a.y) / dy
+        t2 = (yHi - a.y) / dy
+        if (t1 > t2) { const t = t1; t1 = t2; t2 = t }
+        t1 = Math.max(0, t1)
+        t2 = Math.min(1, t2)
+        if (t1 > t2) continue
+      } else if (a.y < yLo || a.y > yHi) continue
+      const xa = a.x + (b.x - a.x) * t1
+      const xb = a.x + (b.x - a.x) * t2
+      const cr0 = Math.max(ca, Math.floor((Math.min(xa, xb) - infl - ox) / S) - 1 - c0)
+      const cr1 = Math.min(cb, Math.ceil((Math.max(xa, xb) + infl - ox) / S) + 1 - c0)
+      for (let c = cr0; c <= cr1; c++) {
       meter.work++
       if (g[r * nc + c]) continue
+      meter.work += SEG_TEST_UNITS
       const X0 = ox + (c0 + c) * S
       const Y0 = oy + (r0 + r) * S
       if (segSquare(a.x, a.y, b.x, b.y, X0, Y0, X0 + S, Y0 + S) <= infl) g[r * nc + c] = 1
+      }
     }
   }
   const rows: Int32Array[] = []
@@ -197,6 +225,7 @@ interface Grid { id: number; L: number; W: number; e: number; S: number; infl: n
 class Group {
   kinds: SKind[] = []
   index = new Map<string, number>()
+  memOut = false // the map memory cap was reached: the pass stops like on its work budget (best result so far)
   constructor(public input: NestInput, public result: PlateNestResult, public S: number, public infl: number, public meter: Meter, public mapCap = SHAPE_MAP_WORDS_CAP) {}
   kindOf(mark: string, paired: boolean): number {
     const key = `${mark}|${paired ? 1 : 0}`
@@ -212,7 +241,7 @@ class Group {
   shape(k: number, rot: number): PieceShape {
     const kd = this.kinds[k]
     let s = kd.shapes.get(rot)
-    if (!s) { s = pieceShape(kd.outer, kd.part, kd.paired, rot); kd.shapes.set(rot, s) }
+    if (!s) { s = pieceShape(kd.outer, kd.part, kd.paired, rot); kd.shapes.set(rot, s); this.meter.work += 4 * (kd.outer.length + s.poly.length) }
     return s
   }
   private variant(k: number, rot: number): Variant {
@@ -253,7 +282,7 @@ class Group {
     return p.cov
   }
   polyAbs(p: Piece): P[] {
-    if (!p.poly) p.poly = this.shape(p.k, p.rot).poly.map(q => ({ x: q.x + p.x, y: q.y + p.y }))
+    if (!p.poly) { p.poly = this.shape(p.k, p.rot).poly.map(q => ({ x: q.x + p.x, y: q.y + p.y })); this.meter.work += p.poly.length }
     return p.poly
   }
 }
@@ -278,7 +307,7 @@ class Pack {
       const y = rr0 + k
       if (y < 0 || y >= NY) continue
       const r = rows[k]
-      for (let u = 0; u < r.length; u += 2) for (let c = Math.max(0, r[u]); c < Math.min(NX, r[u + 1]); c++) this.occ[y * NX + c] = 1
+      for (let u = 0; u < r.length; u += 2) { const c0 = Math.max(0, r[u]); const c1 = Math.min(NX, r[u + 1]); this.G.meter.work += 1 + Math.max(0, c1 - c0); for (let c = c0; c < c1; c++) this.occ[y * NX + c] = 1 }
     }
     this.occRowsCache = null
   }
@@ -319,7 +348,7 @@ class Pack {
     if (Imax < 0 || Jmax < 0) return null
     const Wd = (Imax + 1 + 31) >> 5
     const words = (Jmax + 1) * Wd
-    if (this.words + words > this.G.mapCap) throw new Error(`shape pass map memory over ${this.G.mapCap} words`)
+    if (this.words + words > this.G.mapCap) { this.G.memOut = true; return null } // a hard limit: the pass stops (over()), best result so far
     this.words += words
     this.G.meter.work += words
     const m: Map2 = { k, v, Imax, Jmax, Wd, bits: new Uint32Array(words), cur: new Int32Array(Jmax + 1) }
@@ -426,7 +455,8 @@ class Pack {
       const s = m.v.shape
       const x = e + I * S
       const y = e + J * S
-      placed.set(idx, { k, x, y, rot: m.v.rot, w: s.w, h: s.h, ...(s.box ? { box: s.box } : {}) })
+      // the piece keeps the cover it was placed with (the variant's, shifted): no new cover when it is fixed in a later pack on this plate
+      placed.set(idx, { k, x, y, rot: m.v.rot, w: s.w, h: s.h, ...(s.box ? { box: s.box } : {}), cov: { r0: rr0, rows }, covKey: this.g.id })
       this.maxX = Math.max(this.maxX, x + s.w)
       if (left.get(k) === 0) this.drop(k)
       const act: Map2[] = []
@@ -468,9 +498,19 @@ async function shapeRun(input: NestInput, r: PlateNestResult, opts: ShapeOpts): 
   const endAt = Math.min(opts.deadline ?? Infinity, started + SHAPE_SAFETY_MS)
   const budget = opts.budget ?? SHAPE_BUDGET
   const meter: Meter = { work: 0 }
-  const over = () => meter.work > budget || Date.now() > endAt
-  const stat = { tries: 0, ok: 0, lostOwn: 0, none: 0, badCheck: 0, moved: 0 }
-  const S = SHAPE_CELL_MM
+  // CPP-D-132 a: the pass ends on its work budget (or the map memory cap), so the same input gives the same result. The clock is a
+  // safety net only: a run that reaches it is a fault (the result may then differ run to run), logged once.
+  let clockFault = false
+  const over = () => {
+    if (meter.work > budget || G.memOut) return true
+    if (Date.now() <= endAt) return false
+    if (!clockFault) { clockFault = true; console.error(`[cp-plate-test] FAULT: shape pass hit the time exit before its work budget (work ${meter.work} of ${budget}); this result may differ run to run`) }
+    return true
+  }
+  const stockRows = r.plates.filter(row => !row.remnant && !row.added)
+  const kindCount = new Set(stockRows.flatMap(row => row.placements.map(q => `${q.mark}|${q.paired ? 1 : 0}`))).size
+  const maxPlate = stockRows.reduce((a, row) => (row.lengthMm * row.widthMm > a.lengthMm * a.widthMm ? row : a), { lengthMm: 0, widthMm: 0 })
+  const S = shapeCellMm(maxPlate, kindCount) // a big job runs on a coarser cell, never skipped (Tao 2026-12-11)
   const gap = input.spacingMm + input.kerfMm
   const infl = (gap + 2 * FLAT) / 2 + 0.05 // covers apart => flattened outlines >= gap + 2 FLAT + 0.1 apart
   const pad = Math.ceil(infl / S) * S
@@ -495,21 +535,29 @@ async function shapeRun(input: NestInput, r: PlateNestResult, opts: ShapeOpts): 
     }
   }
   if (insts.length < 2) return r
-  if (Math.max(...insts.map(it => it.g.NX * it.g.NY)) * G.kinds.length > SHAPE_CELLS_X_KINDS_MAX) return r // maps too big: box plan stays
 
   const net = (ps: Piece[]) => ps.reduce((a, p) => a + G.kinds[p.k].area, 0)
+  // CPP-D-132 a: run only where a gain is possible: 2+ plates (above) and the emptiest plate's pieces could fit the other plates'
+  // free area (usable area less parts, EMPTY_FILL of it). Not a size skip: with less room than that no plate can go.
+  {
+    const usable = (it: Inst) => (it.g.L - 2 * it.g.e) * (it.g.W - 2 * it.g.e)
+    const order = insts.map((_, i) => i).sort((a, b) => net(insts[a].pieces) - net(insts[b].pieces) || a - b)
+    const free = order.slice(1).reduce((a, i) => a + usable(insts[i]) - net(insts[i].pieces), 0)
+    if (net(insts[order[0]].pieces) > EMPTY_FILL * free) return r
+  }
   const steelOf = (it: Inst, ps: Piece[]) => {
     if (!ps.length) return 0
     if (!rule) return it.area
     const ext = { x1: Math.max(...ps.map(p => p.x + p.w)), y1: Math.max(...ps.map(p => p.y + p.h)) }
+    meter.work += ps.length
     return it.area - twoCuts(it.row.lengthMm, it.row.widthMm, ext, rule, r.kerfMm).areaMm2
   }
   const check = (it: Inst, ps: Piece[]): boolean => {
     const { L, W, e } = it.g
     for (const p of ps) if (p.x < e - EPS || p.y < e - EPS || p.x + p.w > L - e + EPS || p.y + p.h > W - e + EPS) return false
     const items = ps.map(p => ({ m: G.kinds[p.k].mark, x0: p.x, y0: p.y, x1: p.x + p.w, y1: p.y + p.h, poly: () => G.polyAbs(p) }))
-    meter.work += ps.length * 50
-    return outlineClash(items, gap) == null
+    meter.work += ps.length
+    return outlineClash(items, gap, meter) == null
   }
   const area = (k: number) => G.kinds[k].area
   const byArea = (a: number, b: number) => area(b) - area(a) || markKey(G.kinds[a].mark).localeCompare(markKey(G.kinds[b].mark), 'en', { numeric: true }) || a - b
@@ -528,9 +576,6 @@ async function shapeRun(input: NestInput, r: PlateNestResult, opts: ShapeOpts): 
     const moved = new Set<Piece>()
     const newPieces = [...keep]
     entries.forEach((en, ei) => { const pp = placedPos.get(ei); if (pp) { newPieces.push(pp); if (!en.own) moved.add(en.src) } })
-    stat.tries++
-    if (lostOwn) stat.lostOwn++
-    else if (!moved.size) stat.none++
     return { ok: !lostOwn && moved.size > 0, pieces: newPieces, moved }
   }
 
@@ -571,10 +616,7 @@ async function shapeRun(input: NestInput, r: PlateNestResult, opts: ShapeOpts): 
           for (const p of cur) { const cx = p.x + p.w / 2; (cx >= x0 && cx < x0 + win ? ruined : keep).push(p) }
         }
         const a = attempt(it, keep, ruined, pool, t.seed, limit?.get(h))
-        if (a.ok && !check(it, a.pieces)) stat.badCheck++
-        else if (a.ok) {
-          stat.ok++
-          stat.moved += a.moved.size
+        if (a.ok && check(it, a.pieces)) {
           cur = a.pieces
           pool = pool.filter(p => !a.moved.has(p))
           next.set(h, cur)

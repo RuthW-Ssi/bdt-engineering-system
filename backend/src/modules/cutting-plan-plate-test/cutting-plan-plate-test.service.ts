@@ -66,6 +66,9 @@ export class CuttingPlanPlateTestService {
 
   // CPP-ST-004: nest one grade + thickness group on its checked stock sizes. Nothing is stored. Bad input is a 400; a
   // result that fails its own check is a 500 (never a wrong plan).
+  /** extra nester options; specs set a small shapeBudget here so a request test stays fast. Never set in the app. */
+  nestOpts: { shapeBudget?: number } = {}
+
   async nest(dto: PlateNestDto): Promise<PlateNestResult> {
     const pieces = dto.parts.reduce((s, p) => s + p.qty, 0)
     if (pieces > PLATE_NEST_MAX.pieces) throw new BadRequestException(`Too many pieces in one group: ${pieces.toLocaleString('en-US')} (up to ${PLATE_NEST_MAX.pieces.toLocaleString('en-US')})`)
@@ -84,7 +87,7 @@ export class CuttingPlanPlateTestService {
     const mode = dto.mode ?? 'most-parts'
     const { mode: _mode, ...rest } = dto
     try {
-      return await nestPlates({ ...rest, grade: dto.grade ?? null }, { mode })
+      return await nestPlates({ ...rest, grade: dto.grade ?? null }, { ...this.nestOpts, mode })
     } catch (e) {
       if (e instanceof PlateNestError) throw new BadRequestException(e.message)
       throw e

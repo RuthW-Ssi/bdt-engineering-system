@@ -411,7 +411,7 @@ export async function stockSearch(env: SearchEnv, S: Search, q: number[], list: 
   return true
 }
 
-type NestOpts = { budget?: number; moveBudget?: number; deadline?: number; pairCap?: number; blockCap?: number; mode?: 'most-parts' | 'parts-offcut'; noBlocks?: boolean }
+type NestOpts = { budget?: number; moveBudget?: number; deadline?: number; pairCap?: number; blockCap?: number; shapeBudget?: number; mode?: 'most-parts' | 'parts-offcut'; noBlocks?: boolean }
 const norm = (s: NestStock): NestStock => ({ widthMm: Math.min(s.widthMm, s.lengthMm), lengthMm: Math.max(s.widthMm, s.lengthMm) })
 const sizeKey = (s: { widthMm: number; lengthMm: number }) => `${s.widthMm}x${s.lengthMm}`
 
@@ -456,7 +456,7 @@ export async function nestPlates(input: NestInput, opts: NestOpts = {}): Promise
   const r = await nestBoxPlan(input, opts)
   if ((opts.mode ?? 'most-parts') !== 'most-parts') return r
   // true-shape consolidation (2026-12-09): Most parts only; returns r itself when nothing improves or a check fails
-  const shaped = await shapePass(input, r, { deadline: opts.deadline })
+  const shaped = await shapePass(input, r, { deadline: opts.deadline, budget: opts.shapeBudget }) // shapeBudget: specs pass a small one
   if (shaped === r) return r
   try { assertResult(input, shaped, 'most-parts') } catch (e) { console.warn(`[cp-plate-test] shape pass result failed the check, box plan kept: ${(e as Error).message}`); return r }
   return shaped
