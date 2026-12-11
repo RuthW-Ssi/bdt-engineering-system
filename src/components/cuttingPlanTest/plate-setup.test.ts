@@ -163,7 +163,7 @@ describe('clearResults (TC-08, ST-004 TC-23)', () => {
 describe('nesting mode (CPP-ST-032)', () => {
   it('opens on Most parts (CPP-D-38 a); the screen names; both modes are ready (CPP-ST-033)', () => {
     expect(DEFAULT_MODE).toBe('most-parts')
-    expect(NEST_MODES.map(m => [m.id, m.name, m.sub, m.ready])).toEqual([['most-parts', 'Most parts', 'least steel used', true], ['parts-offcut', 'Most parts + remnants', 'least scrap', true]])
+    expect(NEST_MODES.map(m => [m.id, m.name, m.sub, m.ready])).toEqual([['most-parts', 'Most parts', 'least steel used', true], ['parts-offcut', 'Most parts + remnants', 'least scrap', true], ['experimental', 'Experimental', 'try-out', true]]) // mode 3 added 2026-12-11
     expect(modeName('parts-offcut')).toBe('Most parts + remnants')
   })
   it('a mode change clears every result', () => {

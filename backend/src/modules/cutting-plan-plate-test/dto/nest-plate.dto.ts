@@ -20,8 +20,9 @@ export const PLATE_NEST_MAX = {
   coord: 1e6,
 } as const
 
-// CPP-ST-032: what the plan aims for. Wire values are code ids; the screen names are 'Most parts' / 'Most parts + remnants'.
-export const PLATE_NEST_MODES = ['most-parts', 'parts-offcut'] as const
+// CPP-ST-032: what the plan aims for. Wire values are code ids; the screen names are 'Most parts' / 'Most parts + remnants' /
+// 'Experimental' (mode 3, Tao 2026-12-11: a try-out mode, plate-experimental.ts).
+export const PLATE_NEST_MODES = ['most-parts', 'parts-offcut', 'experimental'] as const
 export type PlateNestMode = (typeof PLATE_NEST_MODES)[number]
 
 export class PlateNestStockDto {

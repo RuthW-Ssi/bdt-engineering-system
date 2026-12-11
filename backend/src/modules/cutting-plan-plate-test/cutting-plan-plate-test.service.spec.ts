@@ -188,6 +188,6 @@ describe('CuttingPlanPlateTestService.nest', () => {
     const r = await svc.nest({ grade: 'HY370', thicknessMm: 12, spacingMm: 5, marginMm: 5, kerfMm: 5, stock: [{ widthMm: 1500, lengthMm: 6000 }],
       remnantStock: [{ id: 1, offcutNo: 'R-001', widthMm: 500, lengthMm: 2000, count: 1 }], parts: [{ mark: 'A', qty: 2, netAreaM2: 0.16, outer }] })
     expect(r.plates[0].remnant).toEqual({ id: 1, offcutNo: 'R-001' })
-    expect(Object.keys(svc)).toEqual([])
+    expect(Object.keys(svc)).toEqual(['nestOpts']) // only the spec-only nester options (CPP-D-132 a), no DB handle
   })
 })

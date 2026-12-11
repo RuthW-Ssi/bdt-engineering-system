@@ -174,7 +174,7 @@ describe('PlateSetup nesting mode (CPP-ST-032)', () => {
     expect(lines[1].contains(group)).toBe(true) // [0] is the "Run settings" title
     const [most, later] = within(group).getAllByRole('radio') as HTMLInputElement[]
     expect([most.checked, most.disabled, later.checked, later.disabled]).toEqual([true, false, false, false])
-    expect(group.textContent).toBe('Most partsleast steel usedMost parts + remnantsleast scrap')
+    expect(group.textContent).toBe('Most partsleast steel usedMost parts + remnantsleast scrapExperimentaltry-out') // mode 3 added 2026-12-11
     fireEvent.click(later)
     expect(onMode).toHaveBeenCalledWith('parts-offcut')
     fireEvent.mouseEnter(within(card).getByLabelText('About nesting mode'))

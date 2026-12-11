@@ -417,9 +417,11 @@ export function refusedText(g: G, message: unknown): string {
 
 /** CPP-ST-032 (CPP-D-38 a): the page opens on Most parts. Names are the designer's; `ready` false = shown disabled. */
 export const DEFAULT_MODE: PlateNestMode = 'most-parts'
-export const NEST_MODES: { id: PlateNestMode; name: string; sub: string; ready: boolean }[] = [
+export const NEST_MODES: { id: PlateNestMode; name: string; sub: string; ready: boolean; tip?: string }[] = [
   { id: 'most-parts', name: 'Most parts', sub: 'least steel used', ready: true },
   { id: 'parts-offcut', name: 'Most parts + remnants', sub: 'least scrap', ready: true },
+  // mode 3 (Tao 2026-12-11): a try-out; the result page shows it as Most parts (steel used, remnants by the 2 cuts)
+  { id: 'experimental', name: 'Experimental', sub: 'try-out', ready: true, tip: 'Tries new layouts to beat Smart Production. Slower, and results may change between versions.' },
 ]
 export const modeName = (m: PlateNestMode) => NEST_MODES.find(x => x.id === m)?.name ?? m
 

@@ -1,6 +1,7 @@
 import { BadRequestException, Injectable } from '@nestjs/common'
 import { PlatePart, readPlate, REASON, round, markKey } from './nc-plate'
 import { boxOf, nestPlates, PlateNestError, PlateNestResult } from './plate-nester'
+import { nestExperimental } from './plate-experimental'
 import { Square, squareAngle } from './plate-turn'
 import { PLATE_NEST_MAX, PlateNestDto } from './dto/nest-plate.dto'
 
@@ -87,7 +88,9 @@ export class CuttingPlanPlateTestService {
     const mode = dto.mode ?? 'most-parts'
     const { mode: _mode, ...rest } = dto
     try {
-      return await nestPlates({ ...rest, grade: dto.grade ?? null }, { ...this.nestOpts, mode })
+      const input = { ...rest, grade: dto.grade ?? null }
+      // mode 3 has its own entry point so later work on it never touches modes 1 and 2
+      return await (mode === 'experimental' ? nestExperimental(input, this.nestOpts) : nestPlates(input, { ...this.nestOpts, mode }))
     } catch (e) {
       if (e instanceof PlateNestError) throw new BadRequestException(e.message)
       throw e

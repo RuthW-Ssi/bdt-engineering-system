@@ -336,7 +336,7 @@ export function PlateTestPanel() {
         <input type="radio" name="nesting-mode" value={m.id} checked={mode === m.id} disabled={!m.ready} onChange={() => { if (m.ready) onMode(m.id) }} style={{ accentColor: c('chrome-900') }} />
         {m.name}
       </label>
-      <InfoTip label={`About ${m.name}`} text={`${m.name}: ${m.sub}`} />
+      <InfoTip label={`About ${m.name}`} text={m.tip ?? `${m.name}: ${m.sub}`} />
     </span>
   )
   const blockerLine = blockers.length ? `${blockers[0]}${blockers.length > 1 ? ` · and ${n(blockers.length - 1)} more` : ''}` : null

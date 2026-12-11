@@ -64,7 +64,7 @@ export function getPlateStoredNcZones(projectId: number): Promise<{ zone_ids: nu
 
 // CPP-ST-004: nest one grade + thickness group (POST cutting-plan-test/plate/nest). The client runs the groups one after another.
 // CPP-ST-032: what the plan aims for; screen names 'Most parts' / 'Most parts + remnants' (plate-setup.ts NEST_MODES)
-export type PlateNestMode = 'most-parts' | 'parts-offcut'
+export type PlateNestMode = 'most-parts' | 'parts-offcut' | 'experimental' // experimental: mode 3, a try-out (Tao 2026-12-11)
 export interface PlateNestRequest {
   mode?: PlateNestMode // absent = most-parts
   remnant?: RemnantRule // CPP-ST-033: the page always sends it; the reply then carries `leftover` on every plate (both modes)

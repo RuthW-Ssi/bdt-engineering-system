@@ -210,7 +210,7 @@ describe('CuttingPlanPlateTestController POST nest', () => {
     expect(none.body).toEqual(direct)
     expect(most.body).toEqual(direct)
     const bad = await post(body({ mode: 'xyz' }))
-    expect([bad.status, bad.body.message]).toEqual([400, ['mode must be one of the following values: most-parts, parts-offcut']])
+    expect([bad.status, bad.body.message]).toEqual([400, ['mode must be one of the following values: most-parts, parts-offcut, experimental']])
   })
   // CPP-ST-033: Most parts + remnants needs the remnant rule; the DTO holds its caps
   it('parts-offcut: 400 without remnant; with it 200 and leftover on every plate; remnant caps in the DTO', async () => {
