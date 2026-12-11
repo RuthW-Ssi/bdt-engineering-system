@@ -15,7 +15,7 @@ import { BomDiffBimMatchService } from './bom-diff-bim-match.service'
 import { PaintConfigService, SavePaintConfigDto } from './paint-config.service'
 import { MarkRenameService } from './mark-rename.service'
 import { MarkRevHistoryService } from './mark-rev-history.service'
-import { parseBaseField, parseRevsField, parseRenamesField, parseKeepField, parseManualPartsField, UPLOAD_FILE_FIELDS, NC_FILE_FIELDS, NC_LATER_FILE_MAX_BYTES, parseDispatchIdField, parseRequiredBaseField, assertNc1Names } from './upload-body'
+import { parseBaseField, parseRevsField, parseRenamesField, parseKeepField, parseManualPartsField, UPLOAD_FILE_FIELDS, NC_FILE_FIELDS, NC_LATER_FILE_MAX_BYTES, parseDispatchIdField, parseRequiredBaseField, assertNcUploadFiles } from './upload-body'
 import { classifyFilename } from './filename-classifier'
 import type { BomDocType } from './filename-classifier'
 import { QueryDispatchDto, QueryDiffBimModelsDto, QueryLatestRevisionDto } from './dto/dispatch.dto'
@@ -156,6 +156,7 @@ export class BomUploadController {
       buffer: f.buffer,
       originalname: f.originalname,
     }))
+    assertNcUploadFiles(ncInputs)
 
     const uploadMode = (body['upload_mode'] === 'separate' ? 'separate' : 'combined') as 'combined' | 'separate'
     const revs = parseRevsField(body['revs'])
@@ -203,6 +204,7 @@ export class BomUploadController {
     const rawDocTypes = Array.isArray(body['doc_types']) ? body['doc_types'] : [body['doc_types']]
     const fileInputs = this.buildFileInputs(bomFiles, rawDocTypes)
     const ncInputs: NcFileInput[] = (uploadedFiles?.nc_files ?? []).map(f => ({ buffer: f.buffer, originalname: f.originalname }))
+    assertNcUploadFiles(ncInputs)
     const uploadMode = (body['upload_mode'] === 'separate' ? 'separate' : 'combined') as 'combined' | 'separate'
     return this.svc.preview(fileInputs, ncInputs, uploadMode, { projectId, zoneId, subZoneId }, parseManualPartsField(body['manual_parts']))
   }
@@ -230,7 +232,7 @@ export class BomUploadController {
   private ncInputs(uploaded: { nc_files?: MulterFile[] }): NcFileInput[] {
     const files = uploaded?.nc_files ?? []
     if (!files.length) throw new BadRequestException('No NC files uploaded')
-    assertNc1Names(files.map(f => f.originalname))
+    assertNcUploadFiles(files)
     return files.map(f => ({ buffer: f.buffer, originalname: f.originalname }))
   }
 

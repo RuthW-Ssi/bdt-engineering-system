@@ -44,6 +44,16 @@ describe('BomList — pre-shop dispatch', () => {
     render(<MemoryRouter initialEntries={[{ pathname: '/bom', state: { selectDispatch: 94, tab: 'paint' } }]}><BomList /></MemoryRouter>)
     expect(screen.getByRole('button', { name: 'Tree' })).toHaveStyle({ fontWeight: '600' })
   })
+
+  it('shows the stored NC1 file count of an upload, a dash when 0', () => {
+    cur.item = { ...item, nc_file_count: 5 }
+    const { unmount } = render(<MemoryRouter><BomList /></MemoryRouter>)
+    expect(screen.getAllByText(/NC1 files 5/).length).toBeGreaterThan(0)
+    unmount()
+    cur.item = { ...item, nc_file_count: 0 }
+    render(<MemoryRouter><BomList /></MemoryRouter>)
+    expect(screen.getAllByText(/NC1 files –/).length).toBeGreaterThan(0)
+  })
 })
 
 describe('BomList — NC status chip (2026-12-10)', () => {

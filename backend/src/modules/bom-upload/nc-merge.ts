@@ -71,7 +71,11 @@ export function assertNcHavePart(reads: Map<string, NcRead>, marks: Set<string>)
 }
 
 /** Where a part's NC values came from when the upload had no NC file for it (BDT-D-05). */
-export interface NcCarriedFrom { dispatch_id: number; upload_label: string; nc_history: unknown[] }
+export interface NcCarriedFrom {
+  dispatch_id: number; upload_label: string; nc_history: unknown[]
+  /** The row the values were copied from (its stored NC1 file is pointed at too); dispatch_id above is the first origin. */
+  source_dispatch_id?: number
+}
 
 /** The previous version's row as an NcDetail, so the carry-forward runs through mergeNc like a real NC file. */
 export function ncDetailOfRow(

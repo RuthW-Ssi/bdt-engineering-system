@@ -914,6 +914,7 @@ model bom_dispatch {
   write_date     DateTime     @default(now()) @db.Timestamptz
 
   doc_revisions      bom_doc_revision[]
+  nc_files           bom_nc_file[]
   assemblies         bom_assembly[]
   parts              bom_part[]
   paint_configs      mbom_assembly_paint[]   @relation("DispatchPaint")
@@ -988,6 +989,20 @@ model bom_doc_revision {
 
   @@unique([dispatch_id, doc_type])
   @@index([dispatch_id])
+}
+
+model bom_nc_file {
+  id                   Int          @id @default(autoincrement())
+  dispatch_id          Int
+  dispatch             bom_dispatch @relation(fields: [dispatch_id], references: [id], onDelete: Cascade)
+  part_mark            String       @db.VarChar(255) // file name less .nc1, as prepare() reads it
+  original_filename    String       @db.VarChar(255) // as multer gave it (same as bom_doc_revision)
+  storage_key          String       @db.VarChar(500)
+  file_size_bytes      Int          // buffer.length; multer caps a file at 20 MB
+  file_checksum_sha256 String       @db.VarChar(64) // hex
+  create_date          DateTime     @default(now()) @db.Timestamptz
+
+  @@unique([dispatch_id, storage_key])
 }
 
 // ── 🟥 BOM Assembly (soft ref — assembly_mark is a plain string) ─

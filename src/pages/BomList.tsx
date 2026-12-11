@@ -414,7 +414,7 @@ function VersionNode({
         </div>
 
         <div style={{ fontSize: 11, color: '#888', marginBottom: 5 }}>
-          {item.assembly_count ?? 0} asm · {item.part_count ?? 0} parts
+          {item.assembly_count ?? 0} asm · {item.part_count ?? 0} parts · NC1 files {item.nc_file_count ? item.nc_file_count : '–'}
         </div>
 
         <div style={{ fontSize: 10, color: '#999', lineHeight: 1.4 }}>

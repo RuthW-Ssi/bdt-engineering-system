@@ -37,6 +37,20 @@ export function assertNc1Names(names: string[]): void {
   if (bad.length) throw new BadRequestException(`Only .nc1 files are accepted: ${bad.slice(0, 5).join(', ')}`)
 }
 
+/** Largest NC1 file taken (CPP-T01 security #5). Real Tekla NC1 files are 1–6 KB; 64 KB leaves room and keeps junk out. */
+export const NC1_MAX_BYTES = 64 * 1024
+
+/** Every NC file of a request, before any read or write: .nc1 name, name ≤ 255 characters, size ≤ 64 KB. Else 400. */
+export function assertNcUploadFiles(files: { originalname: string; buffer: Buffer }[]): void {
+  assertNc1Names(files.map(f => f.originalname))
+  const long = files.find(f => f.originalname.length > 255)
+  if (long) throw new BadRequestException(`NC file name too long (over 255 characters): ${long.originalname.slice(0, 40)}…`)
+  const big = files.filter(f => f.buffer.length > NC1_MAX_BYTES)
+  if (big.length) {
+    throw new BadRequestException(`NC1 files must be 64 KB or less: ${big.slice(0, 5).map(f => `${f.originalname} (${Math.ceil(f.buffer.length / 1024)} KB)`).join(', ')}${big.length > 5 ? ` and ${big.length - 5} more` : ''}`)
+  }
+}
+
 /** `revs` multipart field: the review table's confirmed revs as JSON text. */
 export function parseRevsField(raw: unknown): RevEdit[] {
   if (raw == null || raw === '') return []

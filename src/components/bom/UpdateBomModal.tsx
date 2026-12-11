@@ -247,7 +247,7 @@ export function UpdateBomModal({ dispatchId, projectId, zoneId, subZoneId, uploa
           maxFiles={1500}
           currentCount={ncFiles.length}
           acceptedFormats={NC_FORMATS}
-          hint=".nc1 · max 20 MB / file · up to 1500 files"
+          hint=".nc1 · max 64 KB / file · up to 1500 files"
           onFilesAdded={(accepted) => { setNcBlock(null); setNcFiles(prev => addNcFiles(prev, accepted)) }}
           disabled={false}
         />

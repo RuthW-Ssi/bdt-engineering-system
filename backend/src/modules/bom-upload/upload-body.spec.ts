@@ -119,3 +119,24 @@ describe('later-NC route fields', () => {
     expect(() => assertNc1Names(['A.nc1', 'b.pdf'])).toThrow(BadRequestException)
   })
 })
+
+describe('assertNcUploadFiles (CPP-T01 security #5)', () => {
+  const { assertNcUploadFiles, NC1_MAX_BYTES } = require('./upload-body')
+  const f = (originalname: string, bytes = 900) => ({ originalname, buffer: Buffer.alloc(bytes) })
+  it('real NC1 sizes pass: 64 KB exactly is the limit (real files are 1–6 KB)', () => {
+    expect(NC1_MAX_BYTES).toBe(65536)
+    expect(() => assertNcUploadFiles([f('A.nc1', 5655), f('b.NC1', 65536)])).not.toThrow()
+  })
+  it('a file over 64 KB → 400 naming it with its size', () => {
+    expect(() => assertNcUploadFiles([f('A.nc1'), f('B.nc1', 65537)])).toThrow('NC1 files must be 64 KB or less: B.nc1 (65 KB)')
+  })
+  it('a name that is not .nc1 → 400', () => {
+    expect(() => assertNcUploadFiles([f('A.nc1'), f('notes.txt')])).toThrow('Only .nc1 files are accepted: notes.txt')
+  })
+  it('a name over 255 characters → 400', () => {
+    expect(() => assertNcUploadFiles([f('a'.repeat(252) + '.nc1')])).toThrow('NC file name too long (over 255 characters)')
+  })
+  it('no files → passes (the upload may have none)', () => {
+    expect(() => assertNcUploadFiles([])).not.toThrow()
+  })
+})
