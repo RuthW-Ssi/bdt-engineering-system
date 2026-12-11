@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import { toast } from 'sonner'
-import { ArrowLeft, ChevronRight, Cuboid as CuboidIcon, Layers, Loader2, Download, History, Calendar, Info, Pencil, FileText } from 'lucide-react'
+import { ArrowLeft, ChevronRight, Cuboid as CuboidIcon, Layers, Loader2, Download, Upload, History, Calendar, Info, Pencil, FileText, ListOrdered } from 'lucide-react'
 import { BimViewport } from '../components/bim/BimViewport'
 import type { BimFocusRequest, BimSelection } from '../components/bim/BimViewport'
 import { ProgressAssemblyTable } from '../components/progress/ProgressAssemblyTable'
@@ -20,11 +20,13 @@ import { useIsCustomer } from '../hooks/useIsCustomer'
 import {
   useProgressBimMatch, useProgressOverview, useProgressZoneRows, useProgressProjectRows, useProgressProjectBimMatch,
   useProgressPositions, useUpdateAssemblyProgress, useBulkUpdateAssemblyProgress, useDeletePlaceholderAssembly,
-  useDeletedPlaceholderAssemblies, useRestorePlaceholderAssembly,
+  useDeletedPlaceholderAssemblies, useRestorePlaceholderAssembly, useFabStages,
 } from '../hooks/useProjectProgress'
 import { useBimViewerToken } from '../hooks/useBim'
 import type { ProjectZoneDTO } from '../api/types'
 import { exportProgress } from '../api/projectProgress'
+import { ProgressImportModal } from '../components/progress/ProgressImportModal'
+import { FabStagesModal } from '../components/progress/FabStagesModal'
 import type { BimMatchResult, ProgressZoneRow, ProgressRollupTotals, PhaseKey, UpdateAssemblyProgressPayload, BulkUpdateAssemblyProgressPayload } from '../api/projectProgress'
 import type { ProjectDTO } from '../api/types'
 import { uploadLabel } from '../lib/bom/markRev'
@@ -446,6 +448,9 @@ export function ProjectProgress() {
   // interceptor means a plain <a href> to the endpoint wouldn't carry auth,
   // so this fetches as a blob first, then triggers the browser download.
   const [exporting, setExporting] = useState(false)
+  const [importOpen, setImportOpen] = useState(false)
+  const [stagesOpen, setStagesOpen] = useState(false)
+  useFabStages(code) // stage names for every form/label on this page
   const handleExport = async () => {
     if (!code) return
     setExporting(true)
@@ -457,6 +462,14 @@ export function ProjectProgress() {
       a.download = filename
       a.click()
       URL.revokeObjectURL(url)
+    } catch (err) {
+      // The request asks for a file, so an error body arrives as a Blob too.
+      const data = (err as { response?: { data?: unknown } }).response?.data
+      let message = 'Export failed'
+      if (data instanceof Blob) {
+        try { message = JSON.parse(await data.text()).message ?? message } catch { /* not JSON */ }
+      }
+      toast.error(message)
     } finally {
       setExporting(false)
     }
@@ -481,7 +494,7 @@ export function ProjectProgress() {
     <>
     <div className="flex flex-col" style={{ height: 'calc(100vh - 56px)', overflow: 'hidden' }}>
       {/* ── Header — matches BimViewer's page-chrome convention exactly ── */}
-      <div className="bg-white flex items-center justify-between border-b border-chrome-100 px-6" style={{ height: 56, flexShrink: 0 }}>
+      <div className="bg-white flex items-center justify-between border-b border-chrome-100 px-6 py-2" style={{ minHeight: 56, flexShrink: 0, gap: 12 }}>
         <div className="flex items-center gap-3">
           <button
             onClick={() => navigate('/projects')}
@@ -501,8 +514,9 @@ export function ProjectProgress() {
 
         {/* Meta pills — BIM/BOM version reflect whatever the 3D viewport is
             currently showing (moved out of an overlay on the viewport itself,
-            since the Forge viewer's own canvas painted over it). */}
-        <div className="flex items-center gap-2">
+            since the Forge viewer's own canvas painted over it). Wraps instead of
+            pushing History off-screen on narrow windows. */}
+        <div className="flex items-center gap-2 flex-wrap justify-end">
           {!customer && tab === 'overview' && (project.start_date || project.target_handover) && (
             <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, background: '#F5F5F5', borderRadius: 999, padding: '5px 12px', fontSize: 12, color: '#8E8E8E' }}>
               <Calendar size={12} /> <b style={{ fontFamily: 'IBM Plex Mono, ui-monospace, monospace', fontSize: 12.5, color: '#1A1A1A' }}>{formatDate(project.start_date)}</b>
@@ -538,6 +552,18 @@ export function ProjectProgress() {
           )}
           {!customer && (<>
           <button
+            onClick={() => setStagesOpen(true)}
+            title="This project's fabrication stages — names, weights and order"
+            style={{
+              whiteSpace: 'nowrap', display: 'inline-flex', alignItems: 'center', gap: 6, font: 'inherit', fontSize: 12.5, fontWeight: 600,
+              color: '#1A1A1A', background: 'white', border: '1px solid #E0E0E0', borderRadius: 8,
+              padding: '6px 12px', cursor: 'pointer',
+            }}
+          >
+            <ListOrdered size={13} />
+            Fab stages
+          </button>
+          <button
             onClick={handleExport}
             disabled={exporting}
             title="Download an Excel snapshot of current progress"
@@ -550,6 +576,20 @@ export function ProjectProgress() {
             {exporting ? <Loader2 size={13} className="animate-spin" /> : <Download size={13} />}
             Export
           </button>
+          {canUpdateProgress && (
+            <button
+              onClick={() => setImportOpen(true)}
+              title="Upload a progress Excel exported from this page — preview the changes before applying"
+              style={{
+                display: 'inline-flex', alignItems: 'center', gap: 6, font: 'inherit', fontSize: 12.5, fontWeight: 600,
+                color: '#1A1A1A', background: 'white', border: '1px solid #E0E0E0', borderRadius: 8,
+                padding: '6px 12px', cursor: 'pointer',
+              }}
+            >
+              <Upload size={13} />
+              Import
+            </button>
+          )}
           <button
             onClick={() => navigate(`/projects/${code}/progress/history`)}
             title="See every change made to progress data, with rollback"
@@ -796,6 +836,10 @@ export function ProjectProgress() {
           mark={selectedOverviewRow.mark}
           onClose={() => setOverviewDrawingOpen(false)}
         />
+      )}
+      {stagesOpen && <FabStagesModal projectCode={code!} onClose={() => setStagesOpen(false)} />}
+      {importOpen && (
+        <ProgressImportModal projectCode={code!} onClose={() => setImportOpen(false)} />
       )}
     </>
   )

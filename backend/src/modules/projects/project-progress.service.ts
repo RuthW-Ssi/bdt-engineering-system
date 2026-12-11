@@ -1,9 +1,13 @@
-import { Injectable, NotFoundException } from '@nestjs/common'
+import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common'
 import { PrismaService } from '../../prisma/prisma.service'
 import { stripContractPrefix } from '../bom-upload/xlsx-parser.service'
 import { ProgressChangeLogService, type DiffEntry } from './progress-change-log.service'
-import { STAGE_WEIGHTS, FAB_STAGES, effectiveQty, clampPct, clampPcs, PAYMENT_STATUSES, buildProgressCreateDefaults } from './progress-shared'
+import { STAGE_WEIGHTS, FAB_STAGES, effectiveQty, clampPct, clampPcs, PAYMENT_STATUSES } from './progress-shared'
 import type { FabStage, PaymentStatus } from './progress-shared'
+import {
+  computeFabPct, loadProjectStages, readViews, writeView, toView, stageKey, stageIdOf, isStageField,
+  NO_STAGES_MESSAGE, type StageDef, type ProgressView,
+} from './progress-store'
 import { assertDepartmentCanEdit } from './progress-department'
 import { uploadNumbersOf } from '../bom-upload/upload-number'
 
@@ -12,7 +16,7 @@ import { uploadNumbersOf } from '../bom-upload/upload-number'
 // here. Canonical definitions live in progress-shared.ts (progress-change-log.service.ts
 // needs them too, and importing them from THIS file would be circular
 // since this file also imports ProgressChangeLogService above).
-export { STAGE_WEIGHTS, FAB_STAGES, effectiveQty, clampPct, clampPcs, PAYMENT_STATUSES }
+export { STAGE_WEIGHTS, FAB_STAGES, effectiveQty, clampPct, clampPcs, PAYMENT_STATUSES, computeFabPct }
 export type { FabStage, PaymentStatus }
 
 export type ProgressStatus = 'notstart' | 'fabrication' | 'load' | 'erection' | 'done'
@@ -20,9 +24,7 @@ export type ProgressStatus = 'notstart' | 'fabrication' | 'load' | 'erection' | 
 // two-shade 3D coloring. Single-shade statuses always report 'light'.
 export type ProgressShade = 'light' | 'dark'
 
-type FabStageFields = Record<FabStage, number>
-
-interface ProgressFields extends FabStageFields {
+interface ProgressFields {
   fab_plan_finish_date: Date | null
   fab_actual_finish_date: Date | null
   plan_load_date: Date | null
@@ -39,7 +41,10 @@ interface ProgressFields extends FabStageFields {
 // entries, clamping is the design's own semantics), dates arrive as
 // 'YYYY-MM-DD' strings with explicit null clearing, pcs clamp to the
 // assembly's own qty. Omitted fields are left unchanged.
-export interface UpdateAssemblyProgressDto extends Partial<FabStageFields> {
+// Fabrication stages arrive as `stage:<id>` keys (per-project stages,
+// 2026-12-08) — only the project's ACTIVE stage ids are accepted.
+export type StageValues = Partial<Record<`stage:${number}`, number>>
+export interface UpdateAssemblyProgressFixedDto {
   fab_plan_finish_date?: string | null
   fab_actual_finish_date?: string | null
   plan_load_date?: string | null
@@ -50,37 +55,35 @@ export interface UpdateAssemblyProgressDto extends Partial<FabStageFields> {
   erection_actual_finish_date?: string | null
   payment_status?: string
 }
+export type UpdateAssemblyProgressDto = UpdateAssemblyProgressFixedDto & StageValues
 
 // Bulk applies ONE payload to many rows whose qty differ — loaded_pcs/
 // erected_pcs take the same raw pcs count as a single row; each row clamps
 // independently to its own qty in the loop below, so one shared value is
 // naturally capped per-assembly instead of needing a flat max up front.
-export interface BulkUpdateAssemblyProgressDto extends UpdateAssemblyProgressDto {
-  assembly_ids: number[]
-}
+export type BulkUpdateAssemblyProgressDto = UpdateAssemblyProgressDto & { assembly_ids: number[] }
 
-export function computeFabPct(p: ProgressFields | null): number {
-  if (!p) return 0
-  let sum = 0
-  for (const stage of FAB_STAGES) sum += (p[stage] ?? 0) * STAGE_WEIGHTS[stage]
-  return Math.round(sum) / 100 // 2dp — stage% × weight already scales by 100
-}
+// Fab % now depends on the project's own stage weights (2026-12-08), so
+// callers compute it once (computeFabPct from progress-store) and pass it in.
+type ProgressLike = Partial<ProgressFields> | ProgressView | null
 
 // Status = furthest phase started (same principle as v1's furthest
 // milestone) — out-of-order entry is legal, pcs are the phase signal for
 // load/erection (an actual_load_date alone does NOT advance status; the
 // migration guaranteed loaded_pcs consistency for existing rows).
 export function computeStatus(
-  p: ProgressFields | null,
+  p: ProgressLike,
   qty: unknown,
+  fab: number,
 ): { status: ProgressStatus; shade: ProgressShade } {
   if (!p) return { status: 'notstart', shade: 'light' }
   const q = effectiveQty(qty)
-  if (p.erected_pcs >= q) return { status: 'done', shade: 'light' }
-  if (p.erected_pcs > 0) return { status: 'erection', shade: 'light' }
-  if (p.loaded_pcs >= q) return { status: 'load', shade: 'dark' }
-  if (p.loaded_pcs > 0) return { status: 'load', shade: 'light' }
-  const fab = computeFabPct(p)
+  const erected = Number(p.erected_pcs ?? 0)
+  const loaded = Number(p.loaded_pcs ?? 0)
+  if (erected >= q) return { status: 'done', shade: 'light' }
+  if (erected > 0) return { status: 'erection', shade: 'light' }
+  if (loaded >= q) return { status: 'load', shade: 'dark' }
+  if (loaded > 0) return { status: 'load', shade: 'light' }
   if (fab >= 100) return { status: 'fabrication', shade: 'dark' }
   if (fab > 0) return { status: 'fabrication', shade: 'light' }
   return { status: 'notstart', shade: 'light' }
@@ -97,11 +100,10 @@ export interface PhaseState { passed: boolean; shade: ProgressShade }
 // what other phases it's also in/past. Deliberately does not reproduce
 // computeStatus()'s terminal 'done' collapse: full erection here is its own
 // passed+dark state, not folded into anything else.
-export function computePhases(p: ProgressFields | null, qty: unknown): Record<PhaseKey, PhaseState> {
+export function computePhases(p: ProgressLike, qty: unknown, fab: number): Record<PhaseKey, PhaseState> {
   const q = effectiveQty(qty)
-  const fab = computeFabPct(p)
-  const loaded = p?.loaded_pcs ?? 0
-  const erected = p?.erected_pcs ?? 0
+  const loaded = Number(p?.loaded_pcs ?? 0)
+  const erected = Number(p?.erected_pcs ?? 0)
   return {
     fabrication: { passed: fab > 0, shade: fab >= 100 ? 'dark' : 'light' },
     // 3-state status, but only "Paid" counts as passed — no partial state,
@@ -151,59 +153,34 @@ export class ProjectProgressService {
       select: { id: true, qty: true, dispatch: { select: { project_id: true } } },
     })
     if (!assembly) throw new NotFoundException(`Assembly ${assemblyId} not found in project ${projectCode}`)
+    assertNoLegacyStageKeys(dto)
     const q = effectiveQty(assembly.qty)
+    const stages = await loadProjectStages(this.prisma, assembly.dispatch.project_id)
 
-    const toDate = (v: string | null | undefined) => (v === undefined ? undefined : v ? new Date(v) : null)
-    const pct = (v: number | undefined) => (v === undefined ? undefined : clampPct(v))
-    const fields = {
-      ...Object.fromEntries(FAB_STAGES.map(s => [s, pct(dto[s])])),
-      fab_plan_finish_date: toDate(dto.fab_plan_finish_date),
-      fab_actual_finish_date: toDate(dto.fab_actual_finish_date),
-      plan_load_date: toDate(dto.plan_load_date),
-      actual_load_date: toDate(dto.actual_load_date),
+    const fields: Record<string, unknown> = {
+      ...stageFieldsOf(dto, stages),
+      ...fixedFieldsOf(dto),
       loaded_pcs: dto.loaded_pcs === undefined ? undefined : clampPcs(dto.loaded_pcs, q),
       erected_pcs: dto.erected_pcs === undefined ? undefined : clampPcs(dto.erected_pcs, q),
-      erection_plan_finish_date: toDate(dto.erection_plan_finish_date),
-      erection_actual_finish_date: toDate(dto.erection_actual_finish_date),
-      payment_status: dto.payment_status,
     }
 
-    // Transaction so the pre-write read, the upsert, and the change-log
+    // Transaction so the pre-write read, the write, and the change-log
     // batch it feeds are all atomic — a diff computed against a row that
     // could still change underneath it would be a lie.
-    const row = await this.prisma.$transaction(async tx => {
-      const current = await tx.bom_assembly_progress.findUnique({ where: { assembly_id: assemblyId } })
+    const after = await this.prisma.$transaction(async tx => {
+      const current = (await readViews(tx, [assemblyId])).get(assemblyId) ?? null
       const diff = this.changeLog.computeDiff(current, fields)
       assertDepartmentCanEdit(role, diff.map(d => d.field))
-      const upserted = await tx.bom_assembly_progress.upsert({
-        where: { assembly_id: assemblyId },
-        create: { assembly_id: assemblyId, ...buildProgressCreateDefaults(fields, userId) },
-        update: { ...fields, write_uid: userId, write_date: new Date() },
-      })
+      await writeView(tx, assemblyId, fields, userId)
       await this.changeLog.logBatch(tx, {
         projectId: assembly.dispatch.project_id,
         source: 'manual_edit',
         userId,
         rows: [{ assemblyId, diff }],
       })
-      return upserted
+      return mergeView(current, fields)
     })
-    const { status, shade } = computeStatus(row, assembly.qty)
-    // claimed_weight_kg/delivered_weight_kg dropped from the API surface —
-    // the DB columns still exist (unused now) but the app no longer reads
-    // or writes them, so they're excluded here rather than left as raw
-    // Prisma Decimal values on the response.
-    const { claimed_weight_kg: _claimed, delivered_weight_kg: _delivered, ...rowWithoutRemovedFields } = row
-    return {
-      ...rowWithoutRemovedFields,
-      fab_pct: computeFabPct(row),
-      load_pct: Math.round((row.loaded_pcs / q) * 100),
-      erect_pct: Math.round((row.erected_pcs / q) * 100),
-      payment_pct: row.payment_status === 'Paid' ? 100 : 0,
-      status,
-      shade,
-      phases: computePhases(row, assembly.qty),
-    }
+    return { assembly_id: assemblyId, ...progressOut(after, assembly.qty, stages) }
   }
 
   // BIM-first progress entry (2026-09) — lets a user remove a placeholder
@@ -280,52 +257,35 @@ export class ProjectProgressService {
   // batch of N without more plumbing than this is worth.
   async bulkUpdateAssemblyProgress(projectCode: string, dto: BulkUpdateAssemblyProgressDto, userId: number, role: string | null) {
     const project = await this.findProjectOrThrow(projectCode)
+    assertNoLegacyStageKeys(dto)
     const owned = await this.prisma.bom_assembly.findMany({
       where: { id: { in: dto.assembly_ids }, dispatch: { project_id: project.id } },
-      select: { id: true, qty: true, progress: true },
+      select: { id: true, qty: true },
     })
     if (!owned.length) return { updated: 0 }
+    const stages = await loadProjectStages(this.prisma, project.id)
 
-    const toDate = (v: string | null | undefined) => (v === undefined ? undefined : v ? new Date(v) : null)
-    const pct = (v: number | undefined) => (v === undefined ? undefined : clampPct(v))
-    // Shared across all rows; pcs are per-row via the set-full flags below
-    // (one absolute count can't apply to rows with different qty).
-    const shared = {
-      ...Object.fromEntries(FAB_STAGES.map(s => [s, pct(dto[s])])),
-      fab_plan_finish_date: toDate(dto.fab_plan_finish_date),
-      fab_actual_finish_date: toDate(dto.fab_actual_finish_date),
-      plan_load_date: toDate(dto.plan_load_date),
-      actual_load_date: toDate(dto.actual_load_date),
-      erection_plan_finish_date: toDate(dto.erection_plan_finish_date),
-      erection_actual_finish_date: toDate(dto.erection_actual_finish_date),
-      payment_status: dto.payment_status,
-    }
+    // Shared across all rows; pcs clamp per row (rows differ in qty).
+    const shared = { ...stageFieldsOf(dto, stages), ...fixedFieldsOf(dto) }
 
-    // Callback-transaction form (not the array-of-promises form this used
-    // to be) — needed so the change-log batch can be created and its id
-    // referenced by the entries in the SAME transaction as the upserts.
+    // Callback-transaction form so the change-log batch and its entries land
+    // in the SAME transaction as the writes.
     await this.prisma.$transaction(async tx => {
+      const views = await readViews(tx, owned.map(o => o.id))
       const diffRows: { assemblyId: number; diff: DiffEntry[] }[] = []
-      for (const { id, qty, progress } of owned) {
+      for (const { id, qty } of owned) {
         const q = effectiveQty(qty)
-        const fields = {
+        const fields: Record<string, unknown> = {
           ...shared,
           loaded_pcs: dto.loaded_pcs === undefined ? undefined : clampPcs(dto.loaded_pcs, q),
           erected_pcs: dto.erected_pcs === undefined ? undefined : clampPcs(dto.erected_pcs, q),
         }
-        const diff = this.changeLog.computeDiff(progress, fields)
+        const diff = this.changeLog.computeDiff(views.get(id) ?? null, fields)
         // Throwing here rolls back the whole transaction — one forbidden
         // row rejects the entire bulk apply, nothing half-written.
         assertDepartmentCanEdit(role, diff.map(d => d.field))
         diffRows.push({ assemblyId: id, diff })
-        // Every targeted row is still upserted regardless of diff (unchanged
-        // behavior — write_uid/write_date always bump on Apply, same as
-        // before) — only the LOGGING below is diff-gated, not the write.
-        await tx.bom_assembly_progress.upsert({
-          where: { assembly_id: id },
-          create: { assembly_id: id, ...buildProgressCreateDefaults(fields, userId) },
-          update: { ...fields, write_uid: userId, write_date: new Date() },
-        })
+        await writeView(tx, id, fields, userId)
       }
       await this.changeLog.logBatch(tx, {
         projectId: project.id,
@@ -347,7 +307,7 @@ export class ProjectProgressService {
       orderBy: { assembly_mark: 'asc' },
       select: {
         id: true, assembly_mark: true, weight_kg: true, qty: true,
-        progress: true,
+        progress: true, stage_progress: STAGE_PROGRESS_SELECT,
       },
     })
 
@@ -374,8 +334,9 @@ export class ProjectProgressService {
     // declares zone_id optional, while getProjectRows (which always
     // attached it) worked fine. We already fetched `zone` above; just carry
     // its id through instead of adding a query for something already known.
+    const stages = await loadProjectStages(this.prisma, project.id)
     return assemblies.map(a => ({
-      ...mapAssemblyRow(a),
+      ...mapAssemblyRow(a, stages),
       zone_id: zone.id,
       is_placeholder: zone.is_placeholder,
       stale: staleMarks ? staleMarks.has(a.assembly_mark) : false,
@@ -394,13 +355,14 @@ export class ProjectProgressService {
       orderBy: { assembly_mark: 'asc' },
       select: {
         id: true, assembly_mark: true, weight_kg: true, qty: true,
-        progress: true,
+        progress: true, stage_progress: STAGE_PROGRESS_SELECT,
         dispatch: { select: { zone: { select: { id: true, code: true, label: true } } } },
       },
     })
 
+    const stages = await loadProjectStages(this.prisma, project.id)
     return assemblies.map(a => ({
-      ...mapAssemblyRow(a),
+      ...mapAssemblyRow(a, stages),
       zone_id: a.dispatch.zone.id,
       zone_code: a.dispatch.zone.code,
       zone_label: a.dispatch.zone.label,
@@ -421,12 +383,13 @@ export class ProjectProgressService {
     // project are in the hundreds, not worth per-zone round-trips.
     const assemblies = await this.prisma.bom_assembly.findMany({
       where: { status: 'ACTIVE', dispatch: { project_id: project.id } },
-      select: { weight_kg: true, qty: true, progress: true, dispatch: { select: { zone_id: true, source: true } } },
+      select: { weight_kg: true, qty: true, progress: true, stage_progress: STAGE_PROGRESS_SELECT, dispatch: { select: { zone_id: true, source: true } } },
     })
 
+    const stages = await loadProjectStages(this.prisma, project.id)
     const perZone = zones.map(z => {
       const rows = assemblies.filter(a => a.dispatch.zone_id === z.id)
-      return { zone: z, ...rollup(rows) }
+      return { zone: z, ...rollup(rows, stages) }
     })
     // BIM-first progress entry (2026-09) — the placeholder zone's own row
     // above still reports its real (if unweighted) assembly count, but the
@@ -434,7 +397,7 @@ export class ProjectProgressService {
     // will supersede (weight_kg/qty are null on placeholder rows anyway,
     // which would otherwise silently understate a mixed total).
     const realAssemblies = assemblies.filter(a => a.dispatch.source !== 'BIM_PLACEHOLDER')
-    const total = rollup(realAssemblies)
+    const total = rollup(realAssemblies, stages)
     return {
       zones: perZone.map(({ zone, ...agg }) => ({
         zone_id: zone.id, zone_code: zone.code, zone_label: zone.label, is_placeholder: zone.is_placeholder, ...agg,
@@ -527,9 +490,10 @@ export class ProjectProgressService {
 
     const assemblies = await this.prisma.bom_assembly.findMany({
       where: { status: 'ACTIVE', dispatch: { project_id: project.id } },
-      select: { id: true, assembly_mark: true, weight_kg: true, qty: true, progress: true },
+      select: { id: true, assembly_mark: true, weight_kg: true, qty: true, progress: true, stage_progress: STAGE_PROGRESS_SELECT },
     })
-    const rows = assemblies.map(mapAssemblyRow)
+    const stages = await loadProjectStages(this.prisma, project.id)
+    const rows = assemblies.map(a => mapAssemblyRow(a, stages))
 
     if (!model) {
       return { model_id: null, model_version: null, groups: [], unmatched: rows.map(r => toPositionMark(r)) }
@@ -624,32 +588,93 @@ export class ProjectProgressService {
   }
 }
 
-function mapAssemblyRow(a: { id: number; assembly_mark: string; weight_kg: unknown; qty: unknown; progress: ProgressFields | null }) {
-  const q = effectiveQty(a.qty)
-  const p = a.progress
-  const { status, shade } = computeStatus(p, a.qty)
+const STAGE_PROGRESS_SELECT = { select: { stage_id: true, pct: true } } as const
+
+type StageRow = { stage_id: number; pct: number }
+type WithProgress = { progress: ProgressFields | null; stage_progress?: StageRow[] }
+const viewOf = (a: WithProgress) => toView(a.progress as unknown as Record<string, unknown> | null, a.stage_progress ?? [])
+
+// The progress part of a row/response: every active stage as `stage:<id>`
+// (missing = 0), the fixed fields, and the derived pcts/status/phases.
+function progressOut(p: ProgressView | null, qtyRaw: unknown, stages: StageDef[]) {
+  const q = effectiveQty(qtyRaw)
+  const fab = computeFabPct(p, stages)
+  const loaded = Number(p?.loaded_pcs ?? 0)
+  const erected = Number(p?.erected_pcs ?? 0)
+  const { status, shade } = computeStatus(p, qtyRaw, fab)
+  return {
+    ...Object.fromEntries(stages.filter(s => s.active).map(s => [stageKey(s.id), Number(p?.[stageKey(s.id)] ?? 0)])),
+    fab_plan_finish_date: p?.fab_plan_finish_date ?? null,
+    fab_actual_finish_date: p?.fab_actual_finish_date ?? null,
+    plan_load_date: p?.plan_load_date ?? null,
+    actual_load_date: p?.actual_load_date ?? null,
+    loaded_pcs: loaded,
+    erected_pcs: erected,
+    erection_plan_finish_date: p?.erection_plan_finish_date ?? null,
+    erection_actual_finish_date: p?.erection_actual_finish_date ?? null,
+    payment_status: (p?.payment_status as string | undefined) ?? 'Not Disbursed',
+    fab_pct: fab,
+    load_pct: Math.round((loaded / q) * 100),
+    erect_pct: Math.round((erected / q) * 100),
+    payment_pct: p?.payment_status === 'Paid' ? 100 : 0,
+    status,
+    shade,
+    phases: computePhases(p, qtyRaw, fab),
+  }
+}
+
+function mapAssemblyRow(a: { id: number; assembly_mark: string; weight_kg: unknown; qty: unknown } & WithProgress, stages: StageDef[]) {
   return {
     assembly_id: a.id,
     mark: a.assembly_mark,
     weight_kg: a.weight_kg != null ? Number(a.weight_kg) : null,
     qty: a.qty != null ? Number(a.qty) : null,
-    ...Object.fromEntries(FAB_STAGES.map(s => [s, p?.[s] ?? 0])),
-    fab_plan_finish_date: p?.fab_plan_finish_date ?? null,
-    fab_actual_finish_date: p?.fab_actual_finish_date ?? null,
-    plan_load_date: p?.plan_load_date ?? null,
-    actual_load_date: p?.actual_load_date ?? null,
-    loaded_pcs: p?.loaded_pcs ?? 0,
-    erected_pcs: p?.erected_pcs ?? 0,
-    erection_plan_finish_date: p?.erection_plan_finish_date ?? null,
-    erection_actual_finish_date: p?.erection_actual_finish_date ?? null,
-    payment_status: p?.payment_status ?? 'Not Disbursed',
-    fab_pct: computeFabPct(p),
-    load_pct: Math.round(((p?.loaded_pcs ?? 0) / q) * 100),
-    erect_pct: Math.round(((p?.erected_pcs ?? 0) / q) * 100),
-    payment_pct: p?.payment_status === 'Paid' ? 100 : 0,
-    status,
-    shade,
-    phases: computePhases(p, a.qty),
+    ...progressOut(viewOf(a), a.qty, stages),
+  }
+}
+
+// The view after a write: what was read, with every defined written field on top.
+function mergeView(current: ProgressView | null, fields: Record<string, unknown>): ProgressView {
+  const out: ProgressView = { ...(current ?? {}) }
+  for (const [k, v] of Object.entries(fields)) if (v !== undefined) out[k] = v
+  return out
+}
+
+// `stage:<id>` keys of a DTO → clamped percents. Only the project's ACTIVE
+// stages are accepted; a project with none can't take fab progress yet.
+function stageFieldsOf(dtoIn: object, stages: StageDef[]): Record<string, number> {
+  const dto = dtoIn as Record<string, unknown>
+  const keys = Object.keys(dto).filter(k => dto[k] !== undefined && isStageField(k))
+  if (!keys.length) return {}
+  const active = new Set(stages.filter(s => s.active).map(s => s.id))
+  if (!active.size) throw new BadRequestException(NO_STAGES_MESSAGE)
+  const out: Record<string, number> = {}
+  for (const k of keys) {
+    if (!active.has(stageIdOf(k) as number)) throw new BadRequestException('Unknown fabrication stage')
+    out[k] = clampPct(Number(dto[k]))
+  }
+  return out
+}
+
+// A tab opened before per-project stages shipped still sends `cut`, `weld1`…;
+// refuse loudly instead of answering 200 with nothing saved.
+function assertNoLegacyStageKeys(dto: object): void {
+  if (FAB_STAGES.some(k => (dto as Record<string, unknown>)[k] !== undefined)) {
+    throw new BadRequestException('This page is out of date — please reload it and enter the fabrication progress again.')
+  }
+}
+
+// Dates arrive as 'YYYY-MM-DD' with explicit null clearing; omitted = unchanged.
+function fixedFieldsOf(dto: UpdateAssemblyProgressFixedDto): Record<string, unknown> {
+  const toDate = (v: string | null | undefined) => (v === undefined ? undefined : v ? new Date(v) : null)
+  return {
+    fab_plan_finish_date: toDate(dto.fab_plan_finish_date),
+    fab_actual_finish_date: toDate(dto.fab_actual_finish_date),
+    plan_load_date: toDate(dto.plan_load_date),
+    actual_load_date: toDate(dto.actual_load_date),
+    erection_plan_finish_date: toDate(dto.erection_plan_finish_date),
+    erection_actual_finish_date: toDate(dto.erection_actual_finish_date),
+    payment_status: dto.payment_status,
   }
 }
 
@@ -714,8 +739,9 @@ export interface PlanDateBucket {
 // entered) falls back to comparing today against plan, same as "not done" —
 // the best available signal when nobody recorded exactly when it finished.
 function computePlanBreakdown(
-  rows: { progress: ProgressFields | null }[],
+  rows: WithProgress[],
   kind: 'fab' | 'erection',
+  stages: StageDef[],
 ): PlanDateBucket[] {
   const today = new Date()
   const byDate = new Map<string, { total: number; not_started: number; on_time: number; delay: number }>()
@@ -723,7 +749,7 @@ function computePlanBreakdown(
     const planDate = kind === 'fab' ? r.progress?.fab_plan_finish_date : r.progress?.erection_plan_finish_date
     if (!planDate) continue
     const actualDate = kind === 'fab' ? r.progress?.fab_actual_finish_date : r.progress?.erection_actual_finish_date
-    const started = kind === 'fab' ? computeFabPct(r.progress) > 0 : (r.progress?.erected_pcs ?? 0) > 0
+    const started = kind === 'fab' ? computeFabPct(viewOf(r), stages) > 0 : (r.progress?.erected_pcs ?? 0) > 0
 
     const key = planDate.toISOString().slice(0, 10)
     const bucket = byDate.get(key) ?? { total: 0, not_started: 0, on_time: 0, delay: 0 }
@@ -741,7 +767,7 @@ function computePlanBreakdown(
 // Three separate rollup numbers, deliberately no combined total (spec):
 // fab weighted by weight_kg (matches the Excel's own overall column),
 // load/erection by pieces (Σ/Σ, not averaged per-row).
-function rollup(rows: { weight_kg: unknown; qty: unknown; progress: ProgressFields | null }[]) {
+function rollup(rows: ({ weight_kg: unknown; qty: unknown } & WithProgress)[], stages: StageDef[]) {
   let totalWeight = 0
   let weightedFab = 0
   let weightedPayment = 0
@@ -752,13 +778,14 @@ function rollup(rows: { weight_kg: unknown; qty: unknown; progress: ProgressFiel
   for (const r of rows) {
     const w = r.weight_kg != null ? Number(r.weight_kg) : 0
     totalWeight += w
-    weightedFab += w * computeFabPct(r.progress)
+    const fab = computeFabPct(viewOf(r), stages)
+    weightedFab += w * fab
     weightedPayment += w * (r.progress?.payment_status === 'Paid' ? 100 : 0)
     const q = effectiveQty(r.qty)
     totalQty += q
     loadedPcs += Math.min(q, r.progress?.loaded_pcs ?? 0)
     erectedPcs += Math.min(q, r.progress?.erected_pcs ?? 0)
-    const { status } = computeStatus(r.progress, r.qty)
+    const { status } = computeStatus(r.progress, r.qty, fab)
     if (status === 'done') buckets.done++
     else if (status === 'notstart') buckets.notstart++
     else buckets.in_progress++
@@ -777,8 +804,8 @@ function rollup(rows: { weight_kg: unknown; qty: unknown; progress: ProgressFiel
     // Scoped to whatever `rows` this call received — a per-zone call gets a
     // zone-scoped breakdown, the project-wide call (getOverview's `total`)
     // gets a project-wide one, automatically, same as every field above.
-    fab_plan_breakdown: computePlanBreakdown(rows, 'fab'),
-    erection_plan_breakdown: computePlanBreakdown(rows, 'erection'),
+    fab_plan_breakdown: computePlanBreakdown(rows, 'fab', stages),
+    erection_plan_breakdown: computePlanBreakdown(rows, 'erection', stages),
   }
 }
 

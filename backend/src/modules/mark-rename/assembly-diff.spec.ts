@@ -11,6 +11,11 @@ const asm = (over: Partial<AsmSnapshot> = {}): AsmSnapshot => ({
 })
 
 describe('diffAssemblies', () => {
+  it('a kept row copied into a new version (new id and dispatch, same rev, values and parts) is identical', () => {
+    const kept = asm({ id: 55, dispatch_id: 31, rev: 2, parts: [...asm().parts].reverse() })
+    expect(diffAssemblies(asm({ rev: 2 }), kept).identical).toBe(true)
+  })
+
   it('identical rows → identical true', () => {
     expect(diffAssemblies(asm(), asm({ id: 2, dispatch_id: 11 }))).toEqual({ identical: true, renamed: false, fields: [], parts: [] })
   })

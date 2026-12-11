@@ -6,16 +6,17 @@
 //   Transport = BSC, Erection = BTC).
 //   2026-09-30: each section's Plan/Actual dates became their own group,
 //   editable by the section owner AND BCD.
+//   2026-12-03: BCD (Project Control) edits every group.
 export type ProgressGroupKey =
   | 'fabrication' | 'fab_dates' | 'payment' | 'transport' | 'transport_dates' | 'erection' | 'erection_dates'
 
 export const GROUP_DEPARTMENTS: Record<ProgressGroupKey, string[]> = {
-  fabrication: ['BDP'],
+  fabrication: ['BDP', 'BCD'],
   fab_dates: ['BDP', 'BCD'],
   payment: ['BCD'],
-  transport: ['BSC'],
+  transport: ['BSC', 'BCD'],
   transport_dates: ['BSC', 'BCD'],
-  erection: ['BTC'],
+  erection: ['BTC', 'BCD'],
   erection_dates: ['BTC', 'BCD'],
 }
 

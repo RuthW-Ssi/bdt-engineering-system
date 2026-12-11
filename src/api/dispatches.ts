@@ -34,7 +34,12 @@ export interface AssemblyPartDto {
   part_qty: number
   unit_weight_kg: number | null
   match_status: string | null
+  /** Set when the part was entered by hand at upload (2026-12-10) */
+  manual_entry?: ManualEntryDto | null
 }
+
+/** `bom_part.attributes.manual_entry` — who entered the part and what they changed against the prefill. */
+export interface ManualEntryDto { by: { id: number; name: string }; at: string; changes: { field: string; old: string | number | null; new: string | number | null }[] }
 
 interface AssemblyProductDto {
   id: number
@@ -62,7 +67,14 @@ export interface AssemblyDto {
   former_marks?: string[]
 }
 
+/** NC status of a BOM (2026-12-10): parts that need an NC file, how many have one, and the NC uploads made later. */
+export interface NcFilledDto { mark: string; file: string; at: string; by: { id: number; name: string } | null; changes: { field: string; old: string | number | null; new: string | number | null }[] }
+export interface NcCarriedDto { mark: string; dispatch_id: number; upload_label: string }
+export interface NcStatusDto { need: number; have: number; missing: string[]; carried: NcCarriedDto[]; filled: NcFilledDto[] }
+
 export interface DispatchDetailDto extends DispatchSummaryDto {
+  /** null for a pre-shop */
+  nc_status?: NcStatusDto | null
   doc_revisions: RevisionHistoryDto[]
   assemblies?: AssemblyDto[]
   orphan_parts?: AssemblyPartDto[]
@@ -191,16 +203,40 @@ export interface RevReviewRowDto {
   editable: boolean
   diff: MarkDiffDto | null
   slot: 'MAIN' | 'ACC' | null // separate mode; renames are offered within one slot (2026-11-23)
+  /** removed rows (2026-12-10): the part whose data changed in this upload — the mark cannot be kept; null/absent = it can */
+  keep_block?: string | null
 }
 /** A part this upload removes, or a new part (2026-11-23): removed ones are renamed or deleted before save, like marks.
  *  `still_used` = still named by the uploaded Assembly Part List or a kept assembly → the Part List may be incomplete. */
-export interface PartReviewRowDto { mark: string; kind: 'removed' | 'added'; slot: 'MAIN' | 'ACC' | null; rename_hint: string | null; still_used: boolean }
+export interface PartReviewRowDto { mark: string; kind: 'removed' | 'added'; slot: 'MAIN' | 'ACC' | null; rename_hint: string | null; still_used: boolean
+  /** ACTIVE assemblies linking this part — one the user keeps keeps the part too (2026-12-10) */
+  used_by?: string[]
+  /** assemblies of the uploaded Assembly Part List that name this part (it is missing from the uploaded Part List) */
+  apl_used_by?: string[] }
+/** `keep` of an upload: missing marks copied into the new version instead of deleted (2026-12-10). */
+export interface KeepChoice { assemblies: string[]; parts: string[] }
 /** Same part mark in both MAIN and ACC Part Lists with different data — MAIN's row is kept (2026-11-23). */
 export interface PartConflictDto { mark: string; fields: { field: string; main: string | number | null; acc: string | number | null }[] }
 /** Plate whose Part List thickness differs from its NC file — the Part List profile is kept (2026-11-25). */
 export interface NcProfileMismatchDto { mark: string; part_list: string; nc: string }
-export interface RevReviewDto { base_dispatch_id: number | null; has_dn: boolean; rows: RevReviewRowDto[]; parts?: PartReviewRowDto[]; part_conflicts?: PartConflictDto[]; nc_profile_mismatches?: NcProfileMismatchDto[]; dn_only_marks: string[]; dn_warnings: string[] }
-export interface UploadPreviewDto extends PreviewJunctionsResult { review: RevReviewDto }
+export interface RevReviewDto { base_dispatch_id: number | null; has_dn: boolean; rows: RevReviewRowDto[]; parts?: PartReviewRowDto[]; part_conflicts?: PartConflictDto[]; nc_profile_mismatches?: NcProfileMismatchDto[]; /** parts that need NC and have none — sorted marks (2026-12-10) */ nc_missing?: string[]; /** parts that took NC values from the previous version (BDT-D-05) */ nc_carried?: { mark: string; from: string }[]; nc_warnings?: string[]; dn_only_marks: string[]; dn_warnings: string[] }
+/** A part the Assembly Part List names but the Part List lacks, with what the server could prefill (2026-12-10). */
+export interface ManualPartPrefillDto {
+  part_mark: string
+  slot: 'MAIN' | 'ACC' | null
+  profile: string | null
+  grade: string | null
+  length_mm: number | null
+  weight_kg: number | null
+  qty: number
+  description: string | null
+  used_by: string[]
+  conflicts: string[]
+  nc_file: string | null
+}
+/** One manual row as sent in `manual_parts` (weight per piece, qty total). */
+export interface ManualPartInput { part_mark: string; profile: string; grade?: string; length_mm?: number; weight_kg: number; qty: number; description?: string }
+export interface UploadPreviewDto extends PreviewJunctionsResult { manual_prefill: ManualPartPrefillDto[]; review: RevReviewDto }
 export interface RevEdit { mark: string; rev: number }
 export interface MarkRevEntryDto {
   rev: number; mark: string; renamed_from: string | null; rev_source: RevSource | null; dn_status: string | null
@@ -294,6 +330,16 @@ export interface RenameListDto {
   history: RenameEventDto[]
 }
 
+/** Upload NC later (2026-12-10): what each NC file would fill or change. */
+export interface NcFillRowDto { mark: string; file: string; kind: 'fills_missing' | 'replaces' | 'same'; changes: { field: string; old: string | number | null; new: string | number | null }[] }
+export interface NcFillPreviewDto {
+  base_dispatch_id: number
+  rows: NcFillRowDto[]
+  thickness_mismatches: NcProfileMismatchDto[]
+  warnings: string[]
+  nc_status_after: { have: number; need: number; missing: string[] }
+}
+
 export const dispatchesApi = {
   list(params?: {
     project_id?: number
@@ -339,6 +385,19 @@ export const dispatchesApi = {
         onUploadProgress: onProgress
           ? e => { if (e.total) onProgress(Math.round((e.loaded / e.total) * 100)) }
           : undefined,
+      })
+      .then(r => r.data)
+  },
+
+  previewNc(formData: FormData): Promise<NcFillPreviewDto> {
+    return apiClient.post('/bom/nc/preview', formData, { headers: { 'Content-Type': 'multipart/form-data' } }).then(r => r.data)
+  },
+
+  saveNc(formData: FormData, onProgress?: (pct: number) => void): Promise<{ updated: number; rows: NcFillRowDto[]; nc_status_after: NcFillPreviewDto['nc_status_after'] }> {
+    return apiClient
+      .post('/bom/nc', formData, {
+        headers: { 'Content-Type': 'multipart/form-data' },
+        onUploadProgress: onProgress ? e => { if (e.total) onProgress(Math.round((e.loaded / e.total) * 100)) } : undefined,
       })
       .then(r => r.data)
   },

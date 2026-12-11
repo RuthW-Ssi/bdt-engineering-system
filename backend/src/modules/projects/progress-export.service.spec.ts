@@ -4,13 +4,24 @@ import { ProgressExportService } from './progress-export.service'
 import { PROGRESS_EXPORT_COLUMNS, META_SHEET_NAME, GROUP_LABELS, DATA_START_ROW, computeColumnGroups } from './progress-excel'
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
+const LEGACY_KEYS = ['cut', 'buildup', 'weld1', 'fitup_drill', 'weld2', 'qc_inspection', 'primer', 'fireproof', 'top_coat', 'qc_final']
+const LEGACY_STAGES = LEGACY_KEYS.map((k, i) => ({ id: i + 1, name: PROGRESS_EXPORT_COLUMNS.find(c => c.field === k)!.header, weight: [10, 10, 15, 10, 15, 10, 10, 5, 10, 5][i], seq: i + 1, active: true, legacy_key: k }))
+
 function makePrisma(overrides: Record<string, unknown> = {}) {
-  return {
+  const prisma = {
     project: { findUnique: jest.fn().mockResolvedValue({ id: 1, project_code: '0X220', name: 'สนามไดร์ฟกอล์ฟ บางนา' }) },
     project_zone: { findMany: jest.fn().mockResolvedValue([{ id: 10, label: 'Zone-A' }]) },
     bom_assembly: { findMany: jest.fn().mockResolvedValue([]) },
+    project_fab_stage: { findMany: jest.fn().mockResolvedValue(LEGACY_STAGES) },
     ...overrides,
   } as unknown as any
+  // Fixtures give stage values under old column names in `progress`; derive
+  // the stage rows from them (test-only adapter) unless a fixture sets its own.
+  const orig = prisma.bom_assembly.findMany
+  prisma.bom_assembly.findMany = jest.fn(async (...args: any[]) => (await orig(...args)).map((a: any) => ('stage_progress' in a ? a : {
+    ...a, stage_progress: LEGACY_STAGES.filter(st => Number(a.progress?.[st.legacy_key] ?? 0) > 0).map(st => ({ stage_id: st.id, pct: Number(a.progress[st.legacy_key]) })),
+  })))
+  return prisma
 }
 
 async function readBack(buffer: ExcelJS.Buffer) {
@@ -53,7 +64,21 @@ describe('ProgressExportService.exportProgress', () => {
     const prisma = makePrisma()
     const svc = new ProgressExportService(prisma)
     const { filename } = await svc.exportProgress('0X220')
-    expect(filename).toMatch(/^0X220_progress_\d{4}-\d{2}-\d{2}\.xlsx$/)
+    expect(filename).toMatch(/^0X220_progress_\d{4}-\d{2}-\d{2}_\d{4}\.xlsx$/)
+  })
+
+  it('filename and exported_at use Thai time — 00:30 Bangkok is already the next day', async () => {
+    jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'setTimeout', 'setInterval', 'queueMicrotask'] })
+    jest.setSystemTime(new Date('2026-12-04T17:30:05Z')) // = 2026-12-05 00:30:05 +07:00
+    try {
+      const svc = new ProgressExportService(makePrisma())
+      const { buffer, filename } = await svc.exportProgress('0X220')
+      expect(filename).toBe('0X220_progress_2026-12-05_0030.xlsx')
+      const meta = (await readBack(buffer)).getWorksheet('_meta')!
+      expect(meta.getCell(2, 2).value).toBe('2026-12-05T00:30:05+07:00')
+    } finally {
+      jest.useRealTimers()
+    }
   })
 
   it('writes a hidden _meta sheet with project_code + exported_at, added first', async () => {
@@ -65,7 +90,7 @@ describe('ProgressExportService.exportProgress', () => {
     expect(wb.worksheets[0].name).toBe(META_SHEET_NAME)
     expect(wb.worksheets[0].state).toBe('veryHidden')
     const metaRows = wb.getWorksheet(META_SHEET_NAME)!.getRows(1, 2)!.map(r => (r.values as unknown[]).slice(1))
-    expect(metaRows).toEqual([['project_code', '0X220'], ['exported_at', expect.stringMatching(/^\d{4}-\d{2}-\d{2}$/)]])
+    expect(metaRows).toEqual([['project_code', '0X220'], ['exported_at', expect.stringMatching(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+07:00$/)]])
   })
 
   it('row 1 is a title merged across every column, mentioning the project only (not the zone)', async () => {
@@ -121,6 +146,32 @@ describe('ProgressExportService.exportProgress', () => {
     expect(row4[PAYMENT_STATUS_COL - 1]).toBe('สถานะการเบิกเงิน')
   })
 
+  // 2026-12-03 — the 3 dates the app tracks but the export never carried.
+  it('exports Fab Plan/Actual Finish and Plan Erection dates in their groups', async () => {
+    const progress = {
+      fab_plan_finish_date: new Date('2026-12-10T00:00:00Z'), fab_actual_finish_date: new Date('2026-12-11T00:00:00Z'),
+      erection_plan_finish_date: new Date('2026-12-20T00:00:00Z'), loaded_pcs: 0, erected_pcs: 0, payment_status: 'Not Disbursed',
+    }
+    const prisma = makePrisma({
+      bom_assembly: {
+        findMany: jest.fn().mockResolvedValue([
+          { assembly_mark: 'TC-CO1', name: 'COLUMN', weight_kg: 100, qty: 2, surface_area_m2: null, length_mm: null, width_mm: null, height_mm: null, progress, dispatch: { zone_id: 10 } },
+        ]),
+      },
+    })
+    const { buffer } = await new ProgressExportService(prisma).exportProgress('0X220')
+    const wb = await readBack(buffer)
+    const row4 = (wb.getWorksheet('Zone-A')!.getRow(4).values as unknown[]).slice(1)
+    const qcFinal = row4.indexOf('QC Final Inspection')
+    expect(row4.slice(qcFinal, qcFinal + 3)).toEqual(['QC Final Inspection', 'Plan Finish', 'Actual Finish'])
+    const erectedPcs = row4.indexOf('Erection by Pcs.')
+    expect(row4.slice(erectedPcs, erectedPcs + 3)).toEqual(['Erection by Pcs.', 'Plan Erection', 'Actual Erection'])
+    const dataRow = (wb.getWorksheet('Zone-A')!.getRow(DATA_START_ROW).values as unknown[]).slice(1)
+    expect(dataRow[qcFinal + 1]).toBe('2026-12-10')
+    expect(dataRow[qcFinal + 2]).toBe('2026-12-11')
+    expect(dataRow[erectedPcs + 1]).toBe('2026-12-20')
+  })
+
   it('data starts at DATA_START_ROW; an assembly with no progress row yet exports blank cells, not zeros', async () => {
     const prisma = makePrisma({
       bom_assembly: {
@@ -166,12 +217,13 @@ describe('ProgressExportService.exportProgress', () => {
     // sole row in its zone -> its weighted contribution equals the zone total (100%)
     expect(dataRow[SUM_PROGRESS_COL]).toBe(100) // 'Progress Overall (%)' is the very next column
     // erected 1 of qty 2 -> 50%
-    expect(dataRow[ERECTED_PCS_COL]).toBeUndefined() // Actual Erection (date), blank here
-    expect(dataRow[ERECTED_PCS_COL + 1]).toBe(50) // 'Erection by Weight (kg.)' = weight*erected/qty = 100*1/2=50
-    expect(dataRow[ERECTED_PCS_COL + 2]).toBe(50) // 'Progress % by Pcs' = erected/qty = 1/2 = 50%
+    expect(dataRow[ERECTED_PCS_COL]).toBeUndefined() // Plan Erection (date), blank here
+    expect(dataRow[ERECTED_PCS_COL + 1]).toBeUndefined() // Actual Erection (date), blank here
+    expect(dataRow[ERECTED_PCS_COL + 2]).toBe(50) // 'Erection by Weight (kg.)' = weight*erected/qty = 100*1/2=50
+    expect(dataRow[ERECTED_PCS_COL + 3]).toBe(50) // 'Progress % by Pcs' = erected/qty = 1/2 = 50%
   })
 
-  it('fills match the legacy sheet\'s own colors: gray header, green on hand-tracked cells', async () => {
+  it('gray header; light yellow on every editable cell, nothing on locked ones', async () => {
     const progress = {
       cut: 100, buildup: 100, weld1: 100, fitup_drill: 100, weld2: 100, qc_inspection: 100, primer: 100, fireproof: 100, top_coat: 100, qc_final: 100,
       plan_load_date: null, actual_load_date: new Date('2026-06-01'), loaded_pcs: 5,
@@ -199,10 +251,36 @@ describe('ProgressExportService.exportProgress', () => {
     expect(fillArgb(2, MARK_COL)).toBe('FFD9D9D9') // header row
 
     const r = DATA_START_ROW
-    expect(fillArgb(r, CUT_COL)).toBe('FFF4FCA6') // fab stage data cell
-    expect(fillArgb(r, ERECTED_PCS_COL)).toBe('FFF4FCA6') // Erection by Pcs.
-    expect(fillArgb(r, MARK_COL)).toBeUndefined() // readonly/reference columns stay unfilled
-    expect(fillArgb(r, PAYMENT_STATUS_COL)).toBeUndefined() // no flat fill — colored via conditional formatting instead
+    PROGRESS_EXPORT_COLUMNS.forEach((col, i) => {
+      const editable = ['fab_stage', 'date', 'pcs', 'status'].includes(col.kind)
+      expect([col.header, fillArgb(r, i + 1)]).toEqual([col.header, editable ? 'FFFFF2CC' : undefined])
+    })
+  })
+
+  it('locks every sheet except the yellow cells (no password); _meta untouched', async () => {
+    const svc = new ProgressExportService(makePrisma({
+      bom_assembly: {
+        findMany: jest.fn().mockResolvedValue([
+          { assembly_mark: 'TC-CO1', name: 'COLUMN', weight_kg: 100, qty: 2, surface_area_m2: null, length_mm: null, width_mm: null, height_mm: null, progress: null, dispatch: { zone_id: 10 } },
+        ]),
+      },
+    }))
+    const { buffer } = await svc.exportProgress('0X220')
+    const wb = await readBack(buffer)
+    const sheet = wb.getWorksheet('Zone-A')!
+    const protection = (sheet as unknown as { sheetProtection: Record<string, unknown> }).sheetProtection // untyped in exceljs
+    // Written as <sheetProtection sheet="1" formatColumns="0" formatRows="0"/> — any cell
+    // can still be selected, columns/rows resized; nothing else changes.
+    expect(protection).toMatchObject({ sheet: true, formatColumns: true, formatRows: true })
+    expect(protection.selectLockedCells).not.toBe(false)
+    expect(protection.hashValue).toBeUndefined()
+    const r = DATA_START_ROW
+    PROGRESS_EXPORT_COLUMNS.forEach((col, i) => {
+      const editable = ['fab_stage', 'date', 'pcs', 'status'].includes(col.kind)
+      // a cell with no protection object inherits Excel's default: locked
+      expect([col.header, sheet.getCell(r, i + 1).protection?.locked !== false]).toEqual([col.header, !editable])
+    })
+    expect(sheet.getCell(2, MARK_COL).protection?.locked).not.toBe(false) // header locked
   })
 
   it('header rows use the legacy sheet\'s own font (Angsana New) at its per-row sizes', async () => {
@@ -269,5 +347,38 @@ describe('ProgressExportService.exportProgress', () => {
     const wb = await readBack(buffer)
     const names = wb.worksheets.map(w => w.name).filter(n => n !== META_SHEET_NAME)
     expect(names).toEqual(['Zone A', 'Zone A~1'])
+  })
+})
+
+// The file follows the project's own stages (2026-12-08).
+describe('ProgressExportService — per-project stages', () => {
+  const custom = [
+    { id: 5, name: 'Galvanize', weight: 70, seq: 2, active: true, legacy_key: null },
+    { id: 4, name: 'Cut', weight: 30, seq: 1, active: true, legacy_key: null },
+    { id: 6, name: 'Old', weight: 0, seq: 3, active: false, legacy_key: null },
+  ]
+  const asm = (stage_progress: { stage_id: number; pct: number }[]) => [{
+    assembly_mark: 'TC-CO1', name: 'COLUMN', weight_kg: 100, qty: 2, surface_area_m2: null, length_mm: null, width_mm: null, height_mm: null,
+    progress: null, stage_progress, dispatch: { zone_id: 10 },
+  }]
+
+  it('Fabrication columns are the active stages in order, with their values; _meta records the stage ids', async () => {
+    const svc = new ProgressExportService(makePrisma({
+      project_fab_stage: { findMany: jest.fn().mockResolvedValue(custom) },
+      bom_assembly: { findMany: jest.fn().mockResolvedValue(asm([{ stage_id: 5, pct: 50 }, { stage_id: 6, pct: 90 }])) },
+    }))
+    const { buffer } = await svc.exportProgress('0X220')
+    const raw = readBackRaw(buffer, 'Zone-A')
+    const cutAt = raw[3].indexOf('Cut')
+    expect(raw[3].slice(cutAt, cutAt + 4)).toEqual(['Cut', 'Galvanize', 'Plan Finish', 'Actual Finish'])
+    expect(raw[3]).not.toContain('Old')
+    expect(raw[DATA_START_ROW - 1].slice(cutAt, cutAt + 2)).toEqual([0, 50])
+    expect(raw[DATA_START_ROW - 1][raw[1].indexOf('SUM Progress By PCS.')]).toBe(35) // 0×30% + 50×70%
+    expect(readBackRaw(buffer, META_SHEET_NAME).find(r => r[0] === 'fab_stages')?.[1]).toBe('4,5')
+  })
+
+  it('refuses a project with no stages yet', async () => {
+    const svc = new ProgressExportService(makePrisma({ project_fab_stage: { findMany: jest.fn().mockResolvedValue([]) } }))
+    await expect(svc.exportProgress('0X220')).rejects.toThrow('ยังไม่ได้ตั้งค่าขั้นตอนการผลิตของโครงการ')
   })
 })

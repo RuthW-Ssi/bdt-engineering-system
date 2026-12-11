@@ -8,6 +8,7 @@ import { XlsxParserService } from './xlsx-parser.service'
 import { PaintConfigService } from './paint-config.service'
 import { MarkRenameService } from './mark-rename.service'
 import { MarkRevHistoryService } from './mark-rev-history.service'
+import { NcFillService } from './nc-fill.service'
 import { BomPreshopService } from './bom-preshop.service'
 import { PreshopService } from '../manufacturing-orders/preshop/preshop.service'
 import { FileStorageModule } from '../file-storage/file-storage.module'
@@ -19,7 +20,7 @@ import { ManufacturingOrdersModule } from '../manufacturing-orders/manufacturing
 @Module({
   imports: [FileStorageModule, ProductDerivationModule, ProductsModule, MarkRenameModule, ManufacturingOrdersModule],
   controllers: [BomUploadController],
-  providers: [BomUploadService, BomDiffService, BomDiffBimMatchService, BomMatchingService, XlsxParserService, PaintConfigService, MarkRenameService, MarkRevHistoryService, PreshopService, BomPreshopService],
+  providers: [BomUploadService, BomDiffService, BomDiffBimMatchService, BomMatchingService, XlsxParserService, PaintConfigService, MarkRenameService, MarkRevHistoryService, PreshopService, BomPreshopService, NcFillService],
   exports: [BomDiffService],
 })
 export class BomUploadModule {}

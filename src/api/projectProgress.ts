@@ -16,17 +16,64 @@ interface PhaseState { passed: boolean; shade: ProgressShade }
 export const PAYMENT_STATUSES = ['Not Disbursed', 'Disbursed', 'Paid'] as const
 export type PaymentStatus = (typeof PAYMENT_STATUSES)[number]
 
-// Fabrication stage keys, workflow order — weights live server-side
-// (STAGE_WEIGHTS, from the site team's Excel weight row verbatim).
-export const FAB_STAGES = [
-  'cut', 'buildup', 'weld1', 'fitup_drill', 'weld2',
-  'qc_inspection', 'primer', 'fireproof', 'top_coat', 'qc_final',
-] as const
-export type FabStage = (typeof FAB_STAGES)[number]
+// Fabrication stages are per project (2026-12-08): each value travels as a
+// `stage:<id>` key. Rows carry every ACTIVE stage of the project, in the
+// project's stage order; names/weights come from getFabStages.
+export type StageKey = `stage:${number}`
+export const isStageKey = (k: string): k is StageKey => /^stage:[1-9]\d*$/.test(k)
+type StageFields = { [stage: StageKey]: number }
 
-type FabStageFields = Record<FabStage, number>
+export interface FabStageDef { id: number; name: string; weight: number; seq: number; active: boolean; legacy_key: string | null }
+export interface FabStagesResponse {
+  stages: FabStageDef[]
+  can_edit: boolean
+  // The preset the stages came from; changed_since_applied = the preset was edited after it was applied.
+  preset: { id: number; name: string; changed_since_applied: boolean } | null
+}
+export interface FabStageChange { id: number; action: string; stage: string | null; old: string | null; new: string | null; by: string; at: string }
+export interface FabStageInput { id?: number; name: string; weight: number }
+export interface FabStagesPreview { dropping: { mark: string; zone: string; from: number; to: number }[] }
 
-export interface ProgressZoneRow extends FabStageFields {
+export async function getFabStages(projectCode: string): Promise<FabStagesResponse> {
+  return (await apiClient.get(`/projects/${projectCode}/fab-stages`)).data
+}
+// A project's stages change only by applying a preset (2026-12-08, option ข).
+export async function previewFabPreset(projectCode: string, presetId: number): Promise<FabStagesPreview> {
+  return (await apiClient.post(`/projects/${projectCode}/fab-stages/preview`, { preset_id: presetId })).data
+}
+export async function applyFabPreset(projectCode: string, presetId: number): Promise<FabStageDef[]> {
+  return (await apiClient.put(`/projects/${projectCode}/fab-stages`, { preset_id: presetId })).data
+}
+export async function getFabStageHistory(projectCode: string): Promise<FabStageChange[]> {
+  return (await apiClient.get(`/projects/${projectCode}/fab-stages/history`)).data
+}
+
+// `projects` = codes of the projects using this preset; saving the preset updates them all.
+export interface FabPreset { id: number; name: string; items: { name: string; weight: number; seq: number }[]; used_by: number; projects: string[] }
+export interface FabPresetUpdatePreview {
+  projects: { code: string; dropping: { mark: string; zone: string; from: number; to: number }[]; added: string[]; hidden: string[]; renamed: { from: string; to: string }[] }[]
+}
+export interface FabPresetsResponse { presets: FabPreset[]; can_edit: boolean }
+// `from` = the stage's name before this edit (a rename keeps each project's progress).
+export interface FabPresetInput { name: string; items: { name: string; weight: number; from?: string }[] }
+
+export async function getFabPresets(): Promise<FabPresetsResponse> {
+  return (await apiClient.get('/fab-stage-presets')).data
+}
+export async function createFabPreset(body: FabPresetInput): Promise<FabPreset> {
+  return (await apiClient.post('/fab-stage-presets', body)).data
+}
+export async function previewFabPresetUpdate(id: number, body: FabPresetInput): Promise<FabPresetUpdatePreview> {
+  return (await apiClient.post(`/fab-stage-presets/${id}/preview`, body)).data
+}
+export async function updateFabPreset(id: number, body: FabPresetInput): Promise<FabPreset> {
+  return (await apiClient.put(`/fab-stage-presets/${id}`, body)).data
+}
+export async function deleteFabPreset(id: number): Promise<{ deleted: true }> {
+  return (await apiClient.delete(`/fab-stage-presets/${id}`)).data
+}
+
+export interface ProgressZoneRow extends StageFields {
   assembly_id: number
   mark: string
   // Only present on project-wide rows (getProgressProjectRows) — a
@@ -186,7 +233,7 @@ export interface BimMatchResult {
 
 // Partial update — omitted fields stay unchanged, explicit null clears a
 // date. Percents clamp server-side to 0..100, pcs to the assembly's qty.
-export interface UpdateAssemblyProgressPayload extends Partial<FabStageFields> {
+export interface UpdateAssemblyProgressPayload extends Partial<StageFields> {
   fab_plan_finish_date?: string | null
   fab_actual_finish_date?: string | null
   plan_load_date?: string | null
@@ -318,7 +365,44 @@ export async function getProgressHistoryBatch(projectCode: string, batchId: numb
 }
 
 export async function rollbackProgressBatch(projectCode: string, batchId: number, force: boolean): Promise<ProgressRollbackResult> {
-  return (await apiClient.post(`/projects/${projectCode}/progress/history/${batchId}/rollback`, null, {
+  return (await apiClient.post(`/projects/${projectCode}/progress/history/${batchId}/rollback`, {}, {
     params: force ? { force: 'true' } : undefined,
+  })).data
+}
+
+// Excel import (restored 2026-12-03) — only a file exported from this page.
+export interface ProgressImportSkip { zone: string; mark: string; field: string; rawValue: unknown; reason: string }
+export interface ProgressImportUnmatched { zone: string; mark: string }
+export interface ProgressImportDuplicate { zone: string; mark: string; rows: number[] }
+export interface ProgressImportMismatch { zone: string; mark: string; column: string; fileValue: unknown; systemValue: unknown }
+export interface ProgressImportComputedEdit { zone: string; mark: string; column: string; fileValue: unknown; systemValue: number | null; editInstead: string }
+export interface ProgressImportResult {
+  changes: ProgressImportChange[]
+  skippedCells: ProgressImportSkip[]
+  // Blocking — Apply stays disabled while any of these is non-empty.
+  unknownSheets: string[] // sheet name matches no zone
+  outOfRangeCells: ProgressImportSkip[] // % or pcs outside its range
+  unmatchedMarks: ProgressImportUnmatched[] // mark not in that zone
+  duplicateMarks: ProgressImportDuplicate[] // same mark on several rows
+  mismatchedCells: ProgressImportMismatch[] // read-only cell differs from the system
+  // Not blocking — a computed cell typed over; it is never imported.
+  computedEdits?: ProgressImportComputedEdit[]
+}
+
+function importForm(file: File) {
+  const formData = new FormData()
+  formData.append('file', file)
+  return formData
+}
+
+export async function previewProgressImport(projectCode: string, file: File): Promise<ProgressImportResult> {
+  return (await apiClient.post(`/projects/${projectCode}/progress/import/preview`, importForm(file), {
+    headers: { 'Content-Type': 'multipart/form-data' },
+  })).data
+}
+
+export async function confirmProgressImport(projectCode: string, file: File): Promise<{ batchId: number | null; updated: number }> {
+  return (await apiClient.post(`/projects/${projectCode}/progress/import/confirm`, importForm(file), {
+    headers: { 'Content-Type': 'multipart/form-data' },
   })).data
 }

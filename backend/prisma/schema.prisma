@@ -341,6 +341,12 @@ model project {
   bim_models              bim_model[]             @relation("ProjectBimModels")
   drawings                drawing[]
   progress_change_batches progress_change_batch[]
+  fab_stages              project_fab_stage[]
+  // The preset its stages came from (stages are only changed by applying a
+  // preset, 2026-12-08) and when — the modal warns if the preset changed since.
+  fab_stage_preset_id     Int?
+  fab_stage_preset        fab_stage_preset?       @relation(fields: [fab_stage_preset_id], references: [id], onDelete: SetNull)
+  fab_preset_applied_at   DateTime?               @db.Timestamptz
   part_mos                manufacturing_order[]   @relation("ProjectPartMos")
   cutting_plans           cutting_plan_upload[]   @relation("ProjectCuttingPlans")
 }
@@ -1045,6 +1051,7 @@ model bom_assembly {
   work_order_marks        work_order_mark[] // Sprint 14→multi-mark redesign 2026-09-17: WO execution (F-WO), many-per-WO
   paint_configs           mbom_assembly_paint[]
   progress                bom_assembly_progress? // Sprint 24: manual progress tracking
+  stage_progress          bom_assembly_stage_progress[] // 2026-12-08: per-project fab stages
   progress_change_entries progress_change_entry[]
 
   @@unique([dispatch_id, assembly_mark])
@@ -2535,4 +2542,77 @@ model bim_element {
   properties Json // raw Forge property-tree dump for this element — everything not promoted to a column above
 
   @@index([model_id])
+}
+
+// ── Per-project fabrication stages (2026-12-08, wiki project-fab-stages-plan) ──
+// Replaces the 10 fixed stage columns on bom_assembly_progress (kept in the
+// DB unused for one release). legacy_key = which old column a migrated
+// default stage came from — lets pre-migration snapshots/Excel map over.
+model project_fab_stage {
+  id          Int                           @id @default(autoincrement())
+  project_id  Int
+  project     project                       @relation(fields: [project_id], references: [id], onDelete: Cascade)
+  name        String                        @db.VarChar(60)
+  weight      Int
+  seq         Int
+  active      Boolean                       @default(true)
+  legacy_key  String?                       @db.VarChar(20)
+  create_uid  Int
+  create_date DateTime                      @default(now()) @db.Timestamptz
+  write_uid   Int
+  write_date  DateTime                      @default(now()) @db.Timestamptz
+  progress    bom_assembly_stage_progress[]
+
+  @@index([project_id, active])
+}
+
+// One row per mark × stage; no row = 0%.
+model bom_assembly_stage_progress {
+  assembly_id Int
+  assembly    bom_assembly      @relation(fields: [assembly_id], references: [id], onDelete: Cascade)
+  stage_id    Int
+  stage       project_fab_stage @relation(fields: [stage_id], references: [id], onDelete: Restrict)
+  pct         Int               @default(0)
+  write_uid   Int
+  write_date  DateTime          @default(now()) @db.Timestamptz
+
+  @@id([assembly_id, stage_id])
+  @@index([stage_id])
+}
+
+// Named stage list reusable across projects — applying copies into the project.
+model fab_stage_preset {
+  id          Int                     @id @default(autoincrement())
+  name        String                  @unique @db.VarChar(80)
+  create_uid  Int
+  create_date DateTime                @default(now()) @db.Timestamptz
+  write_uid   Int
+  write_date  DateTime                @default(now()) @db.Timestamptz
+  items       fab_stage_preset_item[]
+  projects    project[]
+}
+
+model fab_stage_preset_item {
+  id        Int              @id @default(autoincrement())
+  preset_id Int
+  preset    fab_stage_preset @relation(fields: [preset_id], references: [id], onDelete: Cascade)
+  name      String           @db.VarChar(60)
+  weight    Int
+  seq       Int
+
+  @@index([preset_id])
+}
+
+// Config history of a project's stage list (add / rename / weight / reorder / remove / restore).
+model project_fab_stage_change {
+  id          Int      @id @default(autoincrement())
+  project_id  Int
+  stage_id    Int?
+  action      String   @db.VarChar(20)
+  old_value   String?
+  new_value   String?
+  create_uid  Int
+  create_date DateTime @default(now()) @db.Timestamptz
+
+  @@index([project_id, create_date])
 }

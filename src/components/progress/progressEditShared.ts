@@ -1,5 +1,5 @@
-import type { ProgressZoneRow, UpdateAssemblyProgressPayload, FabStage } from '../../api/projectProgress'
-import { FAB_STAGES } from '../../api/projectProgress'
+import type { ProgressZoneRow, UpdateAssemblyProgressPayload } from '../../api/projectProgress'
+import { stageKeysOf } from '../../lib/fabStageLabels'
 
 // Field lists/labels/helpers shared between ProgressAssemblyTable's inline
 // accordion + bulk-edit panel and ProgressEditForm.tsx's ProgressEditFields
@@ -18,21 +18,11 @@ export const numInput: React.CSSProperties = {
   ...dateInput, width: '100%', textAlign: 'right',
 }
 
+export const NO_STAGES_MESSAGE = 'ยังไม่ได้ตั้งค่าขั้นตอนการผลิตของโครงการ — ให้ admin / BCD ตั้งค่าที่ปุ่ม Fab stages ก่อน'
+
 // Backend @db.Date values arrive as ISO datetimes — <input type="date"> wants YYYY-MM-DD.
 export const toInputDate = (v: string | null) => (v ? v.slice(0, 10) : '')
 
-export const STAGE_LABEL: Record<FabStage, string> = {
-  cut: 'Cut',
-  buildup: 'Build-Up',
-  weld1: 'Weld',
-  fitup_drill: 'Fitup/Drill',
-  weld2: 'Weld (2)',
-  qc_inspection: 'QC Insp',
-  primer: 'Primer',
-  fireproof: 'Fireproof',
-  top_coat: 'TOP',
-  qc_final: 'QC Final',
-}
 
 export const DATE_FIELDS = ['plan_load_date', 'actual_load_date'] as const
 type DateField = (typeof DATE_FIELDS)[number]
@@ -79,10 +69,14 @@ export const PCS_LABEL: Record<PcsField, string> = {
   erected_pcs: 'Erected',
 }
 
-export const EDIT_FIELDS = [
-  ...FAB_STAGES, ...FAB_DATE_FIELDS, ...DATE_FIELDS, ...PCS_FIELDS,
+// The non-stage fields; fab stages are the row's own `stage:<id>` keys.
+export const FIXED_EDIT_FIELDS = [
+  ...FAB_DATE_FIELDS, ...DATE_FIELDS, ...PCS_FIELDS,
   'payment_status', ...ERECTION_DATE_FIELDS,
 ] as const
+
+// Every field the edit form covers for this row: its stages, then the fixed ones.
+export const editFieldsOf = (row: ProgressZoneRow): string[] => [...stageKeysOf(row), ...FIXED_EDIT_FIELDS]
 
 // Mirrors the server's clamps so what you see staged is what gets stored —
 // the real sheet has "50"-for-0.5 typo entries, clamping is the design.
@@ -92,7 +86,7 @@ export const clampPcs = (v: number, qty: number | null) =>
 
 export function rowToDraft(r: ProgressZoneRow): UpdateAssemblyProgressPayload {
   return {
-    ...Object.fromEntries(FAB_STAGES.map(s => [s, r[s]])),
+    ...Object.fromEntries(stageKeysOf(r).map(k => [k, r[k]])),
     fab_plan_finish_date: r.fab_plan_finish_date,
     fab_actual_finish_date: r.fab_actual_finish_date,
     plan_load_date: r.plan_load_date,
@@ -106,11 +100,13 @@ export function rowToDraft(r: ProgressZoneRow): UpdateAssemblyProgressPayload {
 }
 
 // Only send fields that actually changed vs. the row as loaded — keeps the
-// partial-update semantics (omitted = unchanged) instead of re-writing all 14.
+// partial-update semantics (omitted = unchanged) instead of re-writing every field.
 export function diffDraft(draft: UpdateAssemblyProgressPayload, original: ProgressZoneRow): UpdateAssemblyProgressPayload {
-  const payload: UpdateAssemblyProgressPayload = {}
-  for (const f of EDIT_FIELDS) if (draft[f] !== original[f]) (payload as Record<string, unknown>)[f] = draft[f]
-  return payload
+  const payload: Record<string, unknown> = {}
+  const d = draft as Record<string, unknown>
+  const o = original as unknown as Record<string, unknown>
+  for (const f of editFieldsOf(original)) if (d[f] !== o[f]) payload[f] = d[f]
+  return payload as UpdateAssemblyProgressPayload
 }
 
 export const groupHeader: React.CSSProperties = {
