@@ -35,7 +35,7 @@ function readSheet(rows: Row[]) {
   const col = (re: RegExp) => h.findIndex(c => re.test(c))
   const [mark, profile, no, grade, length, weight] = [col(/^Mark$/), col(/^Profile$/), col(/^No\.?$/), col(/^Grade$/), col(/^Length/), col(/^Weight/)]
   if ([mark, profile, no, length].some(i => i < 0)) return null
-  const parts: { mark: string; profile: string; grade: string | null; lengthMm: number; count: number; kgPerM: number | null }[] = []
+  const parts: PartRow[] = []
   for (const r of rows.slice(head + 1)) {
     const m = clean(r[mark]), n = num(r[no]), l = num(r[length])
     if (!m || m === 'Mark' || m.startsWith('-') || !(n > 0) || !(l > 0)) continue
@@ -59,19 +59,75 @@ function readPivot(rows: Row[]) {
   return totals
 }
 
-export function parsePartList(buffer: Buffer): PartListResult {
+export interface PartRow { mark: string; profile: string; grade: string | null; lengthMm: number; count: number; kgPerM: number | null }
+
+// The read limit: a header row + 20,000 part rows, 32 columns (a Tekla Part List uses about 7).
+const MAX_SHEET_ROWS = 20001
+const MAX_SHEET_COLS = 32
+const NO_CELLS: Row = Object.freeze([]) as unknown as Row // one shared empty row for the blank rows
+
+// The value sheet_to_json gave (raw, defval ''): text, number or true/false; an empty, error or stub cell is ''.
+const cellValue = (cell: XLSX.CellObject | undefined): unknown =>
+  cell && (cell.t === 's' || cell.t === 'n' || cell.t === 'b' || cell.t === 'd') && cell.v != null ? cell.v : ''
+
+// The rows of one sheet, built from the cells the file really holds. Every sheet goes through here (readWorkbook reads them all).
+// Why not sheet_to_json(ws, { header: 1, defval: '' }): it fills every cell of the sheet's range (!ref), and a few bytes can make
+// that range huge: a declared range (xlsx <dimension>, .xls DIMENSIONS) of A1:XFD1048576, or one real cell far away (3 rows +
+// XFD20000 = 327 M cells, out of memory). Capping the range to 20,001 x 32 still costs 640,000 cells per sheet for one stray cell,
+// times the number of sheets. Here the work follows the cell keys alone: nothing is filled across rows x columns, the rows array
+// gets one slot per row up to the last kept row (one shared empty row for the blank ones), and each row is at most 32 wide.
+// Merged ranges (!merges) and the range itself (!ref) are never read. Cells right of column 32 are left out (no Part List column
+// lives there; a header beyond it reads as "Not a part list"). A value in row 20,002 stops the read. Rows after 20,002 are never
+// read (the parser stops there, readWorkbook sheetRows): when row 20,002 is blank, any rows below it are dropped without a
+// message. A Tekla Part List has no such gap.
+function rowsOf(ws: XLSX.WorkSheet | undefined): Row[] {
+  const rows: Row[] = []
+  if (!ws) return rows // a sheet the parser left out (chart sheet)
+  for (const key of Object.keys(ws)) {
+    if (key.charCodeAt(0) === 33) continue // '!' keys: !ref, !merges, ...
+    const { r, c } = XLSX.utils.decode_cell(key)
+    if (!(r >= 0 && c >= 0 && c < MAX_SHEET_COLS)) continue
+    const v = cellValue(ws[key] as XLSX.CellObject)
+    if (r >= MAX_SHEET_ROWS) {
+      if (clean(v)) throw new PartListError('More than 20,000 rows: split the Part List')
+      continue
+    }
+    if (!rows[r]) rows[r] = []
+    rows[r][c] = v
+  }
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i]
+    if (!row) { rows[i] = NO_CELLS; continue }
+    for (let j = 0; j < row.length; j++) if (row[j] === undefined) row[j] = ''
+  }
+  return rows
+}
+
+// The rows of the sheet holding the most pieces (+ the "Sum of No." pivot, when there is one). CP-Plate-Test reads the same rows.
+function readWorkbook(buffer: Buffer) {
   let wb: XLSX.WorkBook
-  try { wb = XLSX.read(buffer, { type: 'buffer' }) } catch { throw new PartListError('Not a readable .xls / .xlsx file') }
-  let best: NonNullable<ReturnType<typeof readSheet>> | null = null
+  // sheetRows: the parser builds at most rows 1..20,002 of each sheet, so a small zip of many sheets with a million rows each
+  // cannot fill the memory before rowsOf() runs (DevSecOps 2026-12-01: 8 sheets x 1 M rows, 4.4 MB, ran out of heap after
+  // 91 s). Row 20,002 is still read, and rowsOf() refuses a value there, so a real file with too many rows is never cut
+  // silently. Rows past 20,002 after a blank gap are not seen (a Tekla Part List has no such gap).
+  try { wb = XLSX.read(buffer, { type: 'buffer', sheetRows: MAX_SHEET_ROWS + 1 }) } catch { throw new PartListError('Not a readable .xls / .xlsx file') }
+  let best: PartRow[] | null = null
   let pivot: Map<string, number> | null = null
   for (const name of wb.SheetNames) {
-    const rows = XLSX.utils.sheet_to_json<Row>(wb.Sheets[name], { header: 1, defval: '' })
+    const rows = rowsOf(wb.Sheets[name])
     pivot ??= readPivot(rows)
     const parts = readSheet(rows)
     const total = (ps: { count: number }[]) => ps.reduce((n, x) => n + x.count, 0)
     if (parts && parts.length && (!best || total(parts) > total(best))) best = parts
   }
   if (!best) throw new PartListError('Not a part list: no sheet with Mark, Profile, No. and Length columns')
+  return { best, pivot }
+}
+
+export const readPartRows = (buffer: Buffer): PartRow[] => readWorkbook(buffer).best
+
+export function parsePartList(buffer: Buffer): PartListResult {
+  const { best, pivot } = readWorkbook(buffer)
 
   const sizes = new Map<string, PartListSize>()
   const weights = new Map<string, number[]>()
