@@ -4,8 +4,7 @@ import {
   LayoutDashboard, FolderOpen, Package, GitBranch,
   Workflow, FileWarning, ShieldCheck, BarChart3,
   ChevronLeft, ChevronRight, ChevronDown, Boxes, MapPin, Users, BookOpen, Puzzle, Activity, Cog,
-  ClipboardList, Scissors, Cuboid, UserCog, FileText, CalendarClock, LifeBuoy,
-} from 'lucide-react'
+  ClipboardList, Scissors, Cuboid, UserCog, FileText, CalendarClock, LifeBuoy, Wallet } from 'lucide-react'
 import { useAuth } from '../../context/AuthContext'
 import { canViewAny, customerCanOpen, isCustomer } from '../../lib/moduleAccess'
 
@@ -38,6 +37,7 @@ export const SECTIONS: { title: string; items: NavItem[] }[] = [
     items: [
       { label: 'Customers', icon: <Users size={18} />, path: '/customers', viewModules: ['customers'] },
       { label: 'Projects', icon: <FolderOpen size={18} />, path: '/projects', viewModules: ['projects'] },
+      { label: 'Project Cost', icon: <Wallet size={18} />, path: '/costs', viewModules: ['costs'] },
       { label: 'Zones', icon: <MapPin size={18} />, path: '/zones', viewModules: ['project-zones', 'sub-zones'] },
     ],
   },

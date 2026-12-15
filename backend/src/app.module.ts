@@ -44,6 +44,7 @@ import { BimModule } from './modules/bim/bim.module'
 // Sprint 27
 import { UsersModule } from './modules/users/users.module'
 import { DocumentsModule } from './modules/documents/documents.module'
+import { CostsModule } from './modules/costs/costs.module'
 
 @Module({
   imports: [
@@ -91,6 +92,7 @@ import { DocumentsModule } from './modules/documents/documents.module'
     // Sprint 27
     UsersModule,
     DocumentsModule,
+    CostsModule,
   ],
   // Customer users: default-deny + project scoping + weight/date stripping
   providers: [
