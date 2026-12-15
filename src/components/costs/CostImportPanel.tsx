@@ -1,11 +1,12 @@
 import { useRef, useState } from 'react'
 import { Download, Upload, Loader2, CheckCircle2, Undo2 } from 'lucide-react'
 import { toast } from 'sonner'
-import { downloadCostTemplate, type CostKind, type StagedBatch } from '../../api/costs'
+import { downloadCostTemplate, type BatchKind, type StagedBatch } from '../../api/costs'
 import { useCostBatches, usePostCostBatch, useRevertCostBatch, useUploadCostFile } from '../../hooks/useCosts'
 import { usePermission } from '../../hooks/usePermission'
 import { useConfirm } from '../ui/ConfirmDialog'
 import { getErrorMessage } from '../../lib/getErrorMessage'
+import { AliasCard } from './AliasCard'
 import { KIND_LABEL, STATUS_STYLE, card, fmtTHB, td, th } from './costFormat'
 
 // Upload → check → post. Nothing counts in the reports until a batch is posted;
@@ -14,7 +15,7 @@ export function CostImportPanel() {
   const canCreate = usePermission('costs', 'create')
   const canUpdate = usePermission('costs', 'update')
   const confirm = useConfirm()
-  const [kind, setKind] = useState<CostKind>('ACTUAL')
+  const [kind, setKind] = useState<BatchKind>('ACTUAL')
   const [staged, setStaged] = useState<StagedBatch | null>(null)
   const fileRef = useRef<HTMLInputElement>(null)
   const upload = useUploadCostFile()
@@ -64,7 +65,7 @@ export function CostImportPanel() {
       <div style={card}>
         <div style={{ fontSize: 14, fontWeight: 600, marginBottom: 4 }}>นำเข้าต้นทุนจาก Excel</div>
         <div style={{ fontSize: 12, color: '#8E8E8E', marginBottom: 12 }}>
-          ประมาณการ / งบประมาณ: อัปโหลดใหม่ = แทนฉบับเดิมของโครงการนั้น · ต้นทุนจริง: แต่ละไฟล์บวกสะสม (เช่น โหลดรายเดือน)
+          ประมาณการ / งบประมาณ: อัปโหลดใหม่ = แทนฉบับเดิมของโครงการนั้น · ต้นทุนจริง: แต่ละไฟล์บวกสะสม (เช่น โหลดรายเดือน) · ผลผลิต: ใช้ไฟล์ Production Report ของโรงงานได้เลย อัปโหลดใหม่ = แทนเดือนเดิม
         </div>
         <div className="flex items-center" style={{ gap: 8, flexWrap: 'wrap' }}>
           <button onClick={() => downloadCostTemplate().catch(e => toast.error(getErrorMessage(e, 'ดาวน์โหลดไม่สำเร็จ')))}
@@ -73,9 +74,9 @@ export function CostImportPanel() {
           </button>
           {canCreate && (
             <>
-              <select value={kind} onChange={e => setKind(e.target.value as CostKind)}
+              <select value={kind} onChange={e => setKind(e.target.value as BatchKind)}
                 style={{ height: 32, padding: '0 10px', fontSize: 13, border: '1px solid #C2C2C2', borderRadius: 4, background: '#fff' }}>
-                {(['ACTUAL', 'BUDGET', 'ESTIMATE'] as CostKind[]).map(k => <option key={k} value={k}>{KIND_LABEL[k]}</option>)}
+                {(['ACTUAL', 'BUDGET', 'ESTIMATE', 'OUTPUT'] as BatchKind[]).map(k => <option key={k} value={k}>{KIND_LABEL[k]}</option>)}
               </select>
               <input ref={fileRef} type="file" accept=".xlsx,.xls" hidden onChange={e => onFile(e.target.files?.[0])} />
               <button onClick={() => fileRef.current?.click()} disabled={upload.isPending}
@@ -90,7 +91,7 @@ export function CostImportPanel() {
           <div style={{ marginTop: 14, borderTop: '1px solid #F0F0F0', paddingTop: 12 }}>
             <div style={{ fontSize: 13 }}>
               Batch {staged.id} · {KIND_LABEL[staged.kind]} · <b>{staged.file_name}</b> — {staged.row_count} แถวถูกต้อง,{' '}
-              <span style={{ color: staged.error_count ? '#C8202A' : '#1E7F4F' }}>{staged.error_count} แถวผิด</span> · รวม {fmtTHB(staged.total_amount)} บาท
+              <span style={{ color: staged.error_count ? '#C8202A' : '#1E7F4F' }}>{staged.error_count} แถวผิด</span> · รวม {fmtTHB(staged.total_amount)} {staged.kind === 'OUTPUT' ? 'กก.' : 'บาท'}
             </div>
             {staged.duplicate_of && (
               <div style={{ fontSize: 12, color: '#A15C00', marginTop: 6 }}>
@@ -98,8 +99,8 @@ export function CostImportPanel() {
               </div>
             )}
             {staged.errors.length > 0 && (
-              <ul style={{ fontSize: 12, color: '#C8202A', margin: '8px 0', paddingLeft: 18, maxHeight: 180, overflowY: 'auto' }}>
-                {staged.errors.map((er, i) => <li key={i}>{er.row ? `แถว ${er.row}: ` : ''}{er.message}</li>)}
+              <ul style={{ fontSize: 12, margin: '8px 0', paddingLeft: 18, maxHeight: 180, overflowY: 'auto' }}>
+                {staged.errors.map((er, i) => <li key={i} style={{ color: er.level === 'warn' ? '#A15C00' : '#C8202A' }}>{er.row ? `แถว ${er.row}: ` : ''}{er.message}</li>)}
               </ul>
             )}
             <div className="flex" style={{ gap: 8, marginTop: 8 }}>
@@ -121,6 +122,8 @@ export function CostImportPanel() {
         )}
       </div>
 
+      <AliasCard />
+
       <div style={{ ...card, padding: 0, overflowX: 'auto' }}>
         <div style={{ fontSize: 14, fontWeight: 600, padding: '12px 16px' }}>ประวัติการนำเข้า</div>
         <table style={{ width: '100%', borderCollapse: 'collapse' }}>
@@ -131,7 +134,7 @@ export function CostImportPanel() {
               <th style={{ ...th, textAlign: 'left' }}>ไฟล์</th>
               <th style={th}>แถว</th>
               <th style={th}>ผิด</th>
-              <th style={th}>รวม (บาท)</th>
+              <th style={th}>รวม</th>
               <th style={{ ...th, textAlign: 'left' }}>สถานะ</th>
               <th style={{ ...th, textAlign: 'left' }}>วันที่</th>
               <th style={th}></th>
@@ -147,7 +150,7 @@ export function CostImportPanel() {
                   <td style={{ ...td, textAlign: 'left', maxWidth: 260, overflow: 'hidden', textOverflow: 'ellipsis' }}>{b.file_name}</td>
                   <td style={td}>{b.row_count}</td>
                   <td style={{ ...td, color: b.error_count ? '#C8202A' : undefined }}>{b.error_count}</td>
-                  <td style={td}>{fmtTHB(b.total_amount)}</td>
+                  <td style={td}>{fmtTHB(b.total_amount)}{b.kind === 'OUTPUT' ? ' กก.' : ''}</td>
                   <td style={{ ...td, textAlign: 'left' }}>
                     <span style={{ background: st.bg, color: st.fg, borderRadius: 999, padding: '2px 8px', fontSize: 11, fontWeight: 600 }}>{st.label}</span>
                   </td>

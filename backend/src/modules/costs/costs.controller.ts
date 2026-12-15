@@ -1,5 +1,5 @@
 import {
-  BadRequestException, Body, Controller, Get, Param, ParseIntPipe, Post, Res,
+  BadRequestException, Body, Controller, Delete, Get, Param, ParseIntPipe, Post, Query, Res,
   UploadedFile, UseGuards, UseInterceptors,
 } from '@nestjs/common'
 import { FileInterceptor } from '@nestjs/platform-express'
@@ -13,6 +13,7 @@ import { CurrentUser } from '../../common/decorators/current-user.decorator'
 import { JwtPayload } from '../auth/auth.service'
 import { CostsService } from './costs.service'
 import { UploadCostImportDto } from './dto/upload-cost-import.dto'
+import { CreateAliasDto, ProjectCostQueryDto } from './dto/output.dto'
 
 const MAX_SIZE = 10 * 1024 * 1024
 
@@ -57,6 +58,38 @@ export class CostsController {
     return this.svc.stage(dto.kind, file, user.sub)
   }
 
+  @Post('output-imports')
+  @RequiresPermission('costs', 'create')
+  @ApiOperation({ summary: 'Upload the plant Production Report → STAGED OUTPUT batch (kg / pcs per process, project, lot)' })
+  @ApiConsumes('multipart/form-data')
+  @UseInterceptors(FileInterceptor('file', { storage: memoryStorage(), limits: { fileSize: MAX_SIZE } }))
+  uploadOutput(@CurrentUser() user: JwtPayload, @UploadedFile() file?: { originalname: string; buffer: Buffer }) {
+    if (!file) throw new BadRequestException('file is required')
+    if (!/\.xlsx?$/i.test(file.originalname)) throw new BadRequestException('รับเฉพาะ .xlsx หรือ .xls')
+    return this.svc.stageOutput(file, user.sub)
+  }
+
+  @Get('aliases')
+  @RequiresPermission('costs', 'view')
+  @ApiOperation({ summary: 'Project names used in plant / accounting files → project' })
+  aliases() {
+    return this.svc.listAliases()
+  }
+
+  @Post('aliases')
+  @RequiresPermission('costs', 'create')
+  @ApiOperation({ summary: 'Map a file name (e.g. "Celestica") to a project code' })
+  addAlias(@Body() dto: CreateAliasDto, @CurrentUser() user: JwtPayload) {
+    return this.svc.addAlias(dto.alias, dto.project_code, user.sub)
+  }
+
+  @Delete('aliases/:id')
+  @RequiresPermission('costs', 'delete')
+  @ApiOperation({ summary: 'Remove a project name mapping' })
+  removeAlias(@Param('id', ParseIntPipe) id: number) {
+    return this.svc.removeAlias(id)
+  }
+
   @Get('imports')
   @RequiresPermission('costs', 'view')
   @ApiOperation({ summary: 'Latest 100 import batches' })
@@ -95,7 +128,7 @@ export class CostsController {
   @Get('projects/:code')
   @RequiresPermission('costs', 'view')
   @ApiOperation({ summary: 'One project: by cost element, actual by zone and by month, batches' })
-  project(@Param('code') code: string) {
-    return this.svc.projectDetail(code)
+  project(@Param('code') code: string, @Query() q: ProjectCostQueryDto) {
+    return this.svc.projectDetail(code, q.basis)
   }
 }

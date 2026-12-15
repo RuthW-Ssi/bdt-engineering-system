@@ -5,6 +5,10 @@ import { PrismaService } from '../../prisma/prisma.service'
 import { zoneTotalWeightKg } from '../projects/progress-excel'
 import { buildCostTemplate, CostLookups, parseCostWorkbook, ParsedCostRow } from './cost-import-parser'
 import { BatchInfo, CostKind, emptyTotals, KindTotals, LineGroup, rollup, round2 } from './cost-rollup'
+import { OutputRow, parseProductionReport } from './production-report-parser'
+import { allocateByOutput, OutputLine } from './output-allocation'
+
+interface StagedOutputRow extends OutputRow { project_id: number }
 
 const REVENUE = 'REVENUE'
 const BATCH_LIST_SELECT = {
@@ -76,7 +80,6 @@ export class CostsService {
     if (!b) throw new NotFoundException(`ไม่พบ batch ${id}`)
     if (b.status !== 'STAGED') throw new ConflictException(`batch ${id} อยู่สถานะ ${b.status} — post ได้เฉพาะ STAGED`)
     if (b.error_count > 0) throw new BadRequestException(`batch ${id} มี ${b.error_count} แถวผิด — แก้ไฟล์แล้วอัปโหลดใหม่`)
-    const rows = b.rows as unknown as ParsedCostRow[]
     await this.prisma.$transaction(async tx => {
       // Guard against a double click: only the call that flips STAGED → POSTED writes lines.
       const flipped = await tx.cost_import_batch.updateMany({
@@ -84,6 +87,17 @@ export class CostsService {
         data: { status: 'POSTED', posted_uid: uid, posted_at: new Date() },
       })
       if (flipped.count !== 1) throw new ConflictException(`batch ${id} ถูก post ไปแล้ว`)
+      if (b.kind === 'OUTPUT') {
+        const out = b.rows as unknown as StagedOutputRow[]
+        await tx.production_output.createMany({
+          data: out.map(r => ({
+            batch_id: id, project_id: r.project_id, period: r.period,
+            lot: r.lot.slice(0, 120), process: r.process.slice(0, 160), pcs: r.pcs, kg: r.kg,
+          })),
+        })
+        return
+      }
+      const rows = b.rows as unknown as ParsedCostRow[]
       await tx.cost_line.createMany({
         data: rows.map(r => ({
           batch_id: id, project_id: r.project_id, zone_id: r.zone_id, element_id: r.element_id, period: r.period,
@@ -107,6 +121,114 @@ export class CostsService {
       throw new ConflictException(`batch ${id} ถูกย้อนไปแล้ว`)
     }
     return this.getBatch(id)
+  }
+
+  // ── Production output (level 2 draft) ───────────────────────────────
+
+  /** alias (lower) / project_code (upper→lower) / exact project name (lower) → project id */
+  private async projectMatcher(): Promise<(name: string) => number | undefined> {
+    const [aliases, projects] = await Promise.all([
+      this.prisma.project_alias.findMany({ select: { alias: true, project_id: true } }),
+      this.prisma.project.findMany({ select: { id: true, project_code: true, name: true } }),
+    ])
+    const m = new Map<string, number>()
+    for (const p of projects) {
+      m.set(p.name.trim().toLowerCase(), p.id)
+      m.set(p.project_code.toLowerCase(), p.id)
+    }
+    for (const a of aliases) m.set(a.alias, a.project_id) // an alias wins over a same-named project
+    return name => m.get(name.trim().toLowerCase())
+  }
+
+  /** Production Report → STAGED OUTPUT batch. Unknown project names are skipped with a warning (not an error). */
+  async stageOutput(file: { originalname: string; buffer: Buffer }, uid: number) {
+    let parsed: ReturnType<typeof parseProductionReport>
+    try {
+      parsed = parseProductionReport(file.buffer)
+    } catch {
+      throw new BadRequestException('อ่านไฟล์ไม่ได้ — ต้องเป็น Production Report (.xlsx)')
+    }
+    const match = await this.projectMatcher()
+    const rows: StagedOutputRow[] = []
+    const unknown = new Map<string, { rows: number; kg: number }>()
+    for (const r of parsed.rows) {
+      const projectId = match(r.project_name)
+      if (projectId === undefined) {
+        const u = unknown.get(r.project_name) ?? { rows: 0, kg: 0 }
+        u.rows++
+        u.kg += r.kg
+        unknown.set(r.project_name, u)
+        continue
+      }
+      rows.push({ ...r, project_id: projectId, kg: Math.round(r.kg * 1000) / 1000, pcs: Math.round(r.pcs * 1000) / 1000 })
+    }
+    const warnings = [
+      ...parsed.warnings.map(message => ({ row: 0, message, level: 'warn' })),
+      ...[...unknown].map(([name, u]) => ({
+        row: 0, level: 'warn',
+        message: `ไม่รู้จักโครงการ "${name}" (${u.rows} แถว, ${Math.round(u.kg).toLocaleString('en-US')} กก.) — ข้ามไว้ · เพิ่มชื่อนี้ในตารางจับคู่แล้วอัปโหลดใหม่ถ้าต้องการ`,
+      })),
+    ]
+    const checksum = createHash('sha256').update(file.buffer).digest('hex')
+    const duplicate = await this.prisma.cost_import_batch.findFirst({
+      where: { checksum, status: { in: ['STAGED', 'POSTED'] } }, select: { id: true, status: true },
+    })
+    const totalKg = round2(rows.reduce((s, r) => s + r.kg, 0))
+    const batch = await this.prisma.cost_import_batch.create({
+      data: {
+        kind: 'OUTPUT', file_name: file.originalname.slice(0, 255), checksum,
+        row_count: rows.length, error_count: rows.length ? 0 : 1, total_amount: totalKg,
+        rows: rows as unknown as Prisma.InputJsonValue,
+        errors: (rows.length ? warnings : [{ row: 0, message: 'ไม่มีแถวที่จับคู่โครงการได้' }, ...warnings]) as unknown as Prisma.InputJsonValue,
+        create_uid: uid,
+      },
+      select: BATCH_LIST_SELECT,
+    })
+    const errors = batch.error_count ? [{ row: 0, message: 'ไม่มีแถวที่จับคู่โครงการได้' }, ...warnings] : warnings
+    return { ...batch, total_amount: Number(batch.total_amount), duplicate_of: duplicate, errors: errors.slice(0, 200) }
+  }
+
+  listAliases() {
+    return this.prisma.project_alias.findMany({
+      orderBy: { alias: 'asc' },
+      select: { id: true, alias: true, project: { select: { project_code: true, name: true } } },
+    })
+  }
+
+  async addAlias(alias: string, projectCode: string, uid: number) {
+    const project = await this.prisma.project.findUnique({ where: { project_code: projectCode }, select: { id: true } })
+    if (!project) throw new NotFoundException(`ไม่พบโครงการ ${projectCode}`)
+    const key = alias.trim().toLowerCase()
+    if (!key) throw new BadRequestException('ชื่อว่าง')
+    const exists = await this.prisma.project_alias.findUnique({ where: { alias: key } })
+    if (exists) throw new ConflictException(`"${alias}" ผูกกับโครงการอื่นอยู่แล้ว`)
+    return this.prisma.project_alias.create({
+      data: { alias: key, project_id: project.id, create_uid: uid },
+      select: { id: true, alias: true, project: { select: { project_code: true, name: true } } },
+    })
+  }
+
+  async removeAlias(id: number) {
+    const r = await this.prisma.project_alias.deleteMany({ where: { id } })
+    if (!r.count) throw new NotFoundException(`ไม่พบ alias ${id}`)
+    return { id }
+  }
+
+  /** Output rows that count: per period, the latest POSTED OUTPUT batch that has rows for the project. */
+  private async projectOutput(projectId: number): Promise<OutputLine[]> {
+    const rows = await this.prisma.production_output.findMany({
+      where: { project_id: projectId, batch: { status: 'POSTED' } },
+      select: { period: true, lot: true, process: true, pcs: true, kg: true, batch: { select: { id: true, posted_at: true } } },
+    })
+    const latest = new Map<string, { id: number; t: number }>()
+    for (const r of rows) {
+      const t = r.batch.posted_at?.getTime() ?? 0
+      const cur = latest.get(r.period)
+      if (!cur || t > cur.t || (t === cur.t && r.batch.id > cur.id)) latest.set(r.period, { id: r.batch.id, t })
+    }
+    return rows
+      .filter(r => latest.get(r.period)?.id === r.batch.id)
+      .map(r => ({ period: r.period, lot: r.lot, process: r.process, pcs: Number(r.pcs), kg: Number(r.kg) }))
   }
 
   // ── Reports ────────────────────────────────────────────────────────────
@@ -177,7 +299,7 @@ export class CostsService {
       .sort((a, b) => a.project_code.localeCompare(b.project_code))
   }
 
-  async projectDetail(code: string) {
+  async projectDetail(code: string, basis?: string) {
     const project = await this.prisma.project.findUnique({ where: { project_code: code }, select: { id: true, project_code: true, name: true, state: true } })
     if (!project) throw new NotFoundException(`ไม่พบโครงการ ${code}`)
     const { tree, batches, lineGroups, elements } = await this.postedRollup(project.id)
@@ -212,9 +334,13 @@ export class CostsService {
       where: { id: { in: [...touching] } }, orderBy: { id: 'desc' }, select: BATCH_LIST_SELECT,
     })
 
+    const actualByPeriod = periodGroups.map(g => ({ period: g.period, actual: round2(Number(g._sum.amount ?? 0)) }))
+    const output = allocateByOutput(await this.projectOutput(project.id), actualByPeriod, basis)
+
     return {
       project,
       summary: CostsService.summarize(perEl, revenueIds, kg),
+      output,
       by_element: byElement,
       actual_by_zone: zoneGroups.map(g => ({
         zone_id: g.zone_id,
@@ -222,7 +348,7 @@ export class CostsService {
         label: g.zone_id ? zoneById.get(g.zone_id)?.label ?? null : 'ไม่ระบุโซน (ระดับโครงการ)',
         actual: round2(Number(g._sum.amount ?? 0)),
       })),
-      actual_by_period: periodGroups.map(g => ({ period: g.period, actual: round2(Number(g._sum.amount ?? 0)) })),
+      actual_by_period: actualByPeriod,
       batches: projectBatches.map(b => ({ ...b, total_amount: Number(b.total_amount) })),
     }
   }
