@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { useNavigate, useParams } from 'react-router-dom'
 import { ChevronRight, Layers, LayoutDashboard, Cuboid as CuboidIcon, History } from 'lucide-react'
-import { useProgressOverview, useProgressProjectRows, useProgressProjectBimMatch } from '../../hooks/useProjectProgress'
+import { useProgressOverview, useProgressProjectRows, useProgressProjectBimMatch, useProgressStages } from '../../hooks/useProjectProgress'
 import { useProject } from '../../hooks/useProjects'
 import { useProjectZones } from '../../hooks/useProjectZones'
 import { MobileHeader } from '../../components/mobile/MobileHeader'
@@ -14,6 +14,8 @@ import { MobileTabBar } from '../../components/mobile/MobileTabBar'
 import { useIsCustomer } from '../../hooks/useIsCustomer'
 import { computeDelayInfo, DELAY_STATUS_COLOR, type DelayInfo } from '../../components/progress/delayStatus'
 import { Info as InfoIcon } from 'lucide-react'
+import { PhasePctList, HeldKgNotes } from '../../components/progress/PhasePctList'
+import { livePhaseList } from '../../components/progress/statusMeta'
 
 // Same format as ProjectList.tsx's/MobileDateRangeCard's fmtDate — kept as a
 // local copy, matching this repo's convention of a small per-file duplicate
@@ -37,6 +39,7 @@ export function MobileZoneList() {
   const { data: projectBimMatch } = useProgressProjectBimMatch(code, true)
   const { data: projectZones } = useProjectZones(project?.id)
   const zones = data?.zones ?? []
+  const livePhases = livePhaseList(useProgressStages(code).data?.phases ?? [])
   const total = data?.total
   const zoneMetaById = new Map((projectZones ?? []).map(z => [z.id, z]))
   const [zoneSheetOpen, setZoneSheetOpen] = useState(false)
@@ -67,7 +70,7 @@ export function MobileZoneList() {
               end={project.target_handover}
             />
           )}
-          {total && <MobileProgressStatCards total={total} schedule={data?.schedule_progress} />}
+          {total && <MobileProgressStatCards total={total} schedule={data?.schedule_progress} phases={livePhases} />}
           {!customer && projectZones && <MobileDelaySummary zones={zones} zoneMeta={projectZones} />}
         </div>
 
@@ -99,7 +102,7 @@ export function MobileZoneList() {
           )}
           {zones.filter(z => !(z.is_placeholder && z.assembly_count === 0)).map(z => {
             const meta = zoneMetaById.get(z.zone_id)
-            const delayInfo = meta && !customer ? computeDelayInfo(meta.target_start, meta.target_end, z.fab_pct * 0.5 + z.erect_pct * 0.5) : null
+            const delayInfo = meta && !customer && z.combined_pct != null ? computeDelayInfo(meta.target_start, meta.target_end, z.combined_pct) : null
             return (
               <button
                 key={z.zone_id}
@@ -112,8 +115,12 @@ export function MobileZoneList() {
                 <div className="min-w-0 flex-1">
                   <div className="font-semibold text-chrome-900 text-[15px] truncate">
                     {z.zone_label}
+                    {!customer && (z.kg_over_count ?? 0) > 0 && (
+                      <span className="ml-2 align-middle text-[10.5px] font-bold rounded-full px-1.5 py-px" style={{ color: 'var(--color-ssi-600)', background: 'var(--color-ssi-50)' }}>{z.kg_over_count} over</span>
+                    )}
                   </div>
-                  <div className="text-xs text-chrome-400 font-mono">{z.zone_code} · {z.assembly_count} pcs · Fab {Math.round(z.fab_pct)}%</div>
+                  <div className="text-xs text-chrome-400 font-mono">{z.zone_code} · {z.assembly_count} pcs · <PhasePctList dim phases={livePhases} pcts={Object.fromEntries(z.phases.map(x => [x.phase_id, x.pct]))} separator="/" /></div>
+                  {!customer && <HeldKgNotes phases={livePhases} rollups={z.phases} />}
                   {!customer && meta?.target_start && meta?.target_end && (
                     <span
                       onClick={e => {

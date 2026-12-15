@@ -2,6 +2,7 @@ import { BadRequestException, ConflictException } from '@nestjs/common'
 import { Prisma } from '@prisma/client'
 import { MarkRenameService } from './mark-rename.service'
 import { BomDiffService } from './bom-diff.service'
+import { phase, phaseRows, stage } from '../projects/progress-test-fixtures'
 
 // Mirrors BomDiffService's own slotAwareWhere() shape — copied verbatim from
 // bom-diff.service.spec.ts's matchesSlotAwareWhere().
@@ -25,30 +26,45 @@ const A = (id: number, d: number, mark: string, status = 'ACTIVE', slot: string 
 const PRT = (id: number, d: number, mark: string, status = 'ACTIVE', slot: string | null = null): Row =>
   ({ id, dispatch_id: d, slot, status, part_mark: mark, profile: 'PL25x400', grade: 'SM520', length_mm: '10550', weight_kg: '828.17' })
 
-// Project 3's stages = the 10 migrated defaults (id 1 = cut … 10 = qc_final).
+// Project 3: Fabrication phase (id 1) = the 10 migrated stages (id 1 = cut … 10 = qc_final), dates on.
+// Fixtures describe a mark's progress with the old names (cut …, fab_plan_finish_date …); they are stored the
+// way the tables hold them now: one stage row per non-zero value, one phase-date row per mark.
 const LEGACY = ['cut', 'buildup', 'weld1', 'fitup_drill', 'weld2', 'qc_inspection', 'primer', 'fireproof', 'top_coat', 'qc_final']
-const STAGES = LEGACY.map((k, i) => ({ id: i + 1, name: k, weight: 10, seq: i + 1, active: true, legacy_key: k }))
+const STAGES = LEGACY.map((k, i) => ({ id: i + 1, name: k, weight: 10, seq: i + 1, active: true, legacy_key: k, input_type: 'pct', status_values: [] as string[], status_done: null, phase_id: 1 }))
+// Transportation (phase 2, dates on): one stage of each other input type — 11 kg, 12 pcs, 13 status (A / B, B = done).
+const EXTRA_STAGES = [
+  { id: 11, name: 'Paid kg', weight: 40, seq: 1, active: true, legacy_key: null, input_type: 'kg', status_values: [] as string[], status_done: null, phase_id: 2 },
+  { id: 12, name: 'Loaded', weight: 30, seq: 2, active: true, legacy_key: null, input_type: 'pcs', status_values: [] as string[], status_done: null, phase_id: 2 },
+  { id: 13, name: 'Docs', weight: 30, seq: 3, active: true, legacy_key: null, input_type: 'status', status_values: ['A', 'B'], status_done: 'B', phase_id: 2 },
+]
+STAGES.push(...EXTRA_STAGES as any)
+const CONFIG = phaseRows([
+  phase(1, STAGES.slice(0, 10).map(s => stage(s.id, { name: s.name, weight: s.weight, legacy_key: s.legacy_key })), { name: 'Fabrication', has_dates: true, legacy_key: 'fabrication' }),
+  phase(2, EXTRA_STAGES.map(s => stage(s.id, { name: s.name, weight: s.weight, input_type: s.input_type as any, status_values: s.status_values, status_done: s.status_done })), { name: 'Transportation', has_dates: true, seq: 2 }),
+])
+const DATE_KEYS: Record<string, [number, 'plan_date' | 'actual_date']> = { fab_plan_finish_date: [1, 'plan_date'], fab_actual_finish_date: [1, 'actual_date'] }
 
-function make(o: { asm: Row[]; parts?: Row[]; groups: any; progress?: any[]; paint?: any[]; renames?: any[]; entries?: number; sync?: any }) {
-  // Fixtures describe progress with the old column names; split them the way
-  // the tables are now: fixed row + one stage row per non-zero value.
-  const progress: any[] = []
-  const stages: { assembly_id: number; stage_id: number; pct: number }[] = []
+// rawStages / rawDates: stage rows (kg / pcs / status) and phase-2 dates stored as-is.
+function make(o: { asm: Row[]; parts?: Row[]; groups: any; progress?: any[]; paint?: any[]; renames?: any[]; entries?: number; sync?: any; rawStages?: any[]; rawDates?: any[] }) {
+  const stages: { assembly_id: number; stage_id: number; pct: number; pcs: number | null; kg: number | null; status_value: string | null; stage: { input_type: string } }[] = (o.rawStages ?? []).map(r => ({ pct: 0, pcs: null, kg: null, status_value: null, stage: { input_type: STAGES.find(x => x.id === r.stage_id)!.input_type }, ...r }))
+  const dates: { assembly_id: number; phase_id: number; plan_date: Date | null; actual_date: Date | null }[] = [...(o.rawDates ?? [])]
   for (const row of o.progress ?? []) {
-    const fixed: any = {}
     for (const [k, v] of Object.entries(row)) {
       const i = LEGACY.indexOf(k)
-      if (i < 0) fixed[k] = v
-      else if (Number(v) > 0) stages.push({ assembly_id: row.assembly_id, stage_id: i + 1, pct: Number(v) })
+      if (i >= 0 && Number(v) > 0) stages.push({ assembly_id: row.assembly_id, stage_id: i + 1, pct: Number(v), pcs: null, kg: null, status_value: null, stage: { input_type: 'pct' } })
+      else if (DATE_KEYS[k] && v) {
+        let d = dates.find(x => x.assembly_id === row.assembly_id && x.phase_id === DATE_KEYS[k][0])
+        if (!d) { d = { assembly_id: row.assembly_id, phase_id: DATE_KEYS[k][0], plan_date: null, actual_date: null }; dates.push(d) }
+        d[DATE_KEYS[k][1]] = v as Date
+      }
     }
-    progress.push(fixed)
   }
   // A mark's progress under the old names, for assertions (undefined = no data at all).
-  const view = (id: number) => {
-    const fixed = progress.find(p => p.assembly_id === id)
+  const view = (id: number): Record<string, any> | undefined => {
     const own = stages.filter(st => st.assembly_id === id)
-    if (!fixed && !own.length) return undefined
-    return { ...(fixed ?? {}), ...Object.fromEntries(LEGACY.map((k, i) => [k, own.find(st => st.stage_id === i + 1)?.pct ?? 0])) }
+    const dt = dates.find(d => d.assembly_id === id && d.phase_id === 1)
+    if (!own.length && !dates.some(d => d.assembly_id === id)) return undefined
+    return { ...Object.fromEntries(LEGACY.map((k, i) => [k, own.find(st => st.stage_id === i + 1)?.pct ?? 0])), fab_plan_finish_date: dt?.plan_date ?? null, fab_actual_finish_date: dt?.actual_date ?? null }
   }
   const paint = [...(o.paint ?? [])]
   const renames = [...(o.renames ?? [])]
@@ -66,29 +82,29 @@ function make(o: { asm: Row[]; parts?: Row[]; groups: any; progress?: any[]; pai
       findUnique: jest.fn(({ where }: any) => Promise.resolve((o.parts ?? []).find(r => r.id === where.id) ?? null)),
       count: jest.fn(({ where }: any) => Promise.resolve((o.parts ?? []).filter(r => r.dispatch_id === where.dispatch_id && r.status === 'ACTIVE').length)),
     },
-    bom_assembly_progress: {
-      findMany: jest.fn(({ where }: any) => Promise.resolve(progress.filter(p => where.assembly_id.in.includes(p.assembly_id)))),
-      findUnique: jest.fn(({ where }: any) => Promise.resolve(progress.find(p => p.assembly_id === where.assembly_id) ?? null)),
-      create: jest.fn(({ data }: any) => { progress.push({ ...data }); return Promise.resolve(data) }),
-      update: jest.fn(({ where, data }: any) => { Object.assign(progress.find(p => p.assembly_id === where.assembly_id), data); return Promise.resolve() }),
-      delete: jest.fn(({ where }: any) => { progress.splice(progress.findIndex(p => p.assembly_id === where.assembly_id), 1); return Promise.resolve() }),
-      deleteMany: jest.fn(({ where }: any) => { const i = progress.findIndex(p => p.assembly_id === where.assembly_id); if (i >= 0) progress.splice(i, 1); return Promise.resolve() }),
-      upsert: jest.fn(({ where, create, update }: any) => {
-        const cur = progress.find(p => p.assembly_id === where.assembly_id)
-        if (cur) Object.assign(cur, update); else progress.push({ ...create })
-        return Promise.resolve()
-      }),
-    },
     bom_assembly_stage_progress: {
       findMany: jest.fn(({ where }: any) => Promise.resolve(stages.filter(st => where.assembly_id.in.includes(st.assembly_id)))),
       upsert: jest.fn(({ where, create, update }: any) => {
         const k = where.assembly_id_stage_id
         const cur = stages.find(st => st.assembly_id === k.assembly_id && st.stage_id === k.stage_id)
-        if (cur) cur.pct = update.pct; else stages.push({ assembly_id: create.assembly_id, stage_id: create.stage_id, pct: create.pct })
+        const row = { pct: 0, pcs: null, kg: null, status_value: null, ...(cur ?? create) }
+        Object.assign(row, Object.fromEntries(['pct', 'pcs', 'kg', 'status_value'].filter(c => (cur ? update : create)[c] !== undefined).map(c => [c, (cur ? update : create)[c]])))
+        if (cur) Object.assign(cur, row); else stages.push({ ...row, assembly_id: create.assembly_id, stage_id: create.stage_id, stage: { input_type: STAGES.find(x => x.id === create.stage_id)!.input_type } })
         return Promise.resolve()
       }),
       deleteMany: jest.fn(({ where }: any) => { for (let i = stages.length - 1; i >= 0; i--) if (stages[i].assembly_id === where.assembly_id) stages.splice(i, 1); return Promise.resolve() }),
     },
+    bom_assembly_phase_date: {
+      findMany: jest.fn(({ where }: any) => Promise.resolve(dates.filter(d => where.assembly_id.in.includes(d.assembly_id)))),
+      upsert: jest.fn(({ where, create, update }: any) => {
+        const k = where.assembly_id_phase_id
+        const cur = dates.find(d => d.assembly_id === k.assembly_id && d.phase_id === k.phase_id)
+        if (cur) Object.assign(cur, update); else dates.push({ assembly_id: create.assembly_id, phase_id: create.phase_id, plan_date: create.plan_date ?? null, actual_date: create.actual_date ?? null })
+        return Promise.resolve()
+      }),
+      deleteMany: jest.fn(({ where }: any) => { for (let i = dates.length - 1; i >= 0; i--) if (dates[i].assembly_id === where.assembly_id) dates.splice(i, 1); return Promise.resolve() }),
+    },
+    project_progress_phase: { findMany: jest.fn().mockResolvedValue(CONFIG) },
     project_fab_stage: { findMany: jest.fn().mockResolvedValue(STAGES) },
     mbom_assembly_paint: {
       // the include of material is honoured: rows get { material: { name } } like Prisma returns
@@ -120,7 +136,7 @@ function make(o: { asm: Row[]; parts?: Row[]; groups: any; progress?: any[]; pai
     $transaction: jest.fn((cb: any) => cb(prisma)),
   }
   const diff: any = { findPreviousGroup: jest.fn().mockResolvedValue(o.groups), renameDispatchIds: jest.fn().mockReturnValue([9]) }
-  return { svc: new MarkRenameService(prisma, diff, o.sync ?? NO_SYNC), prisma, progress, stages, view, paint, renames, events }
+  return { svc: new MarkRenameService(prisma, diff, o.sync ?? NO_SYNC), prisma, stages, dates, view, paint, renames, events }
 }
 
 const COMBINED = { current: { mainId: 9, accId: 9 }, previous: { mainId: 5, accId: 5 } }
@@ -165,7 +181,7 @@ describe('MarkRenameService.pair', () => {
   it('carries progress + paint onto a new mark with no data of its own, records carried + History', async () => {
     const m = make({ ...base(), progress: [prog(1, { cut: 50 })], paint: [{ id: 1, dispatch_id: 5, assembly_id: 1, paint_type: 'primer', material_id: 1, layers: 2, material: { name: 'Zinc' } }] })
     await m.svc.pair(9, [{ kind: 'ASSEMBLY', from_mark: 'BUH1B-18', to_mark: '3BUH1B-18' }], 7, 'tao')
-    expect(m.view(11)).toMatchObject({ cut: 50, write_uid: 7 })
+    expect(m.view(11)).toMatchObject({ cut: 50 })
     expect(m.paint.filter(p => p.assembly_id === 11)).toEqual([expect.objectContaining({ dispatch_id: 9, paint_type: 'primer', material_id: 1, layers: 2 })])
     expect(m.renames[0]).toMatchObject({ project_id: 3, zone_id: 6, sub_zone_id: null, dispatch_id: 9, kind: 'ASSEMBLY', from_ref_id: 1, to_ref_id: 11, confirmed_by: 'tao',
       carried: { keep: 'old', progress: { created: true, before: null }, paint: { created_ids: [expect.any(Number)], before: [] } } })
@@ -246,6 +262,25 @@ describe('MarkRenameService.pair', () => {
 
     await m.svc.undo(9, 1, 7, 'tao')
     expect(m.paint.filter(p => p.assembly_id === 11).map(p => [p.paint_type, p.layers])).toEqual([['topcoat', 1]])
+  })
+
+  it('carries kg / pcs / status values and a non-Fabrication phase\'s dates to the new name, as-is (no clamp to the new weight); undo takes them off again', async () => {
+    const m = make({
+      ...base(), progress: [],
+      rawStages: [{ assembly_id: 1, stage_id: 11, kg: 9999.5 }, { assembly_id: 1, stage_id: 12, pcs: 3 }, { assembly_id: 1, stage_id: 13, status_value: 'B' }],
+      rawDates: [{ assembly_id: 1, phase_id: 2, plan_date: new Date('2026-12-01T00:00:00.000Z'), actual_date: new Date('2026-12-05T00:00:00.000Z') }],
+    })
+    await m.svc.pair(9, [{ kind: 'ASSEMBLY', from_mark: 'BUH1B-18', to_mark: '3BUH1B-18' }], 7, 'tao')
+    const mine = (id: number) => Object.fromEntries(m.stages.filter(st => st.assembly_id === id && st.stage_id >= 11).map(st => [st.stage_id, st.kg ?? st.pcs ?? st.status_value]))
+    // the new mark's BOM weight is 3561.15 kg — the 9999.5 kg still carries over untouched
+    expect(mine(11)).toEqual({ 11: 9999.5, 12: 3, 13: 'B' })
+    expect(m.dates.find(d => d.assembly_id === 11 && d.phase_id === 2)).toMatchObject({ plan_date: new Date('2026-12-01T00:00:00.000Z'), actual_date: new Date('2026-12-05T00:00:00.000Z') })
+    expect(mine(1)).toEqual({ 11: 9999.5, 12: 3, 13: 'B' }) // the old name keeps its own
+    expect(m.events[0].changes).toEqual(expect.arrayContaining([{ field: 'stage:11', old: 0, new: 9999.5 }, { field: 'stage:13', old: 0, new: 'B' }, { field: 'phase:2:plan', old: null, new: '2026-12-01' }]))
+
+    await m.svc.undo(9, 1, 7, 'tao')
+    expect(m.view(11)).toBeUndefined()
+    expect(mine(11)).toEqual({})
   })
 
   it('b2 keep "new": nothing copied, carried says so', async () => {
@@ -362,8 +397,8 @@ describe('MarkRenameService.pair', () => {
       asm: [A(1, 5, 'P1', 'INACTIVE'), A(2, 5, 'P2', 'INACTIVE'), A(11, 9, 'N1'), A(12, 9, 'N2')],
       progress: [prog(1, { cut: 30 }), prog(2, { cut: 40 })] })
     await m.svc.pair(9, [{ kind: 'ASSEMBLY', from_mark: 'P1', to_mark: 'N1' }, { kind: 'ASSEMBLY', from_mark: 'P2', to_mark: 'N2' }], 7, 'tao')
-    expect(m.prisma.bom_assembly_progress.findMany).toHaveBeenCalledTimes(1)
-    expect(m.prisma.bom_assembly_progress.findUnique).not.toHaveBeenCalled()
+    expect(m.prisma.bom_assembly_stage_progress.findMany).toHaveBeenCalledTimes(1)
+    expect(m.prisma.bom_assembly_phase_date.findMany).toHaveBeenCalledTimes(1)
     expect(m.prisma.mbom_assembly_paint.findMany).toHaveBeenCalledTimes(1)
     expect(m.view(11)!.cut).toBe(30)
     expect(m.view(12)!.cut).toBe(40)
@@ -440,8 +475,8 @@ describe('MarkRenameService.candidates — end-to-end with real BomDiffService (
         findMany: jest.fn(({ where }: any) => Promise.resolve(partRows.filter(r => matchesSlotAwareWhere(r, where)))),
         count: jest.fn(({ where }: any) => Promise.resolve(partRows.filter(r => r.dispatch_id === where.dispatch_id && r.status === 'ACTIVE').length)),
       },
-      bom_assembly_progress: { findMany: jest.fn().mockResolvedValue([]) },
       bom_assembly_stage_progress: { findMany: jest.fn().mockResolvedValue([]) },
+      bom_assembly_phase_date: { findMany: jest.fn().mockResolvedValue([]) },
       mbom_assembly_paint: { findMany: jest.fn().mockResolvedValue([]) },
       bom_mark_rename: { findMany: jest.fn().mockResolvedValue([]) },
     }

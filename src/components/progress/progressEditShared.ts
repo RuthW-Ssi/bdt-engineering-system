@@ -1,10 +1,10 @@
-import type { ProgressZoneRow, UpdateAssemblyProgressPayload } from '../../api/projectProgress'
-import { stageKeysOf } from '../../lib/fabStageLabels'
+import type { InputType, PhaseDateKey, ProgressPhaseDef, ProgressStageDef, ProgressZoneRow, UpdateAssemblyProgressPayload } from '../../api/projectProgress'
 
 // Field lists/labels/helpers shared between ProgressAssemblyTable's inline
-// accordion + bulk-edit panel and ProgressEditForm.tsx's ProgressEditFields
-// (used inline there, and inside ProgressEditModal from the Overview tab's
-// 3D-click flow) — one set of definitions instead of copies drifting apart.
+// accordion + bulk-edit panel, ProgressEditForm.tsx's ProgressEditFields and the
+// mobile form — one set of definitions instead of copies drifting apart. A row's
+// form is its project's phases (from useProgressStages): each phase's active
+// stages, then its Plan / Actual dates when it has them (2026-12-14).
 // Plain constants/functions only, no components — react-refresh/only-
 // export-components requires a components-only file for Fast Refresh to
 // work, hence the split from ProgressEditForm.tsx.
@@ -18,65 +18,11 @@ export const numInput: React.CSSProperties = {
   ...dateInput, width: '100%', textAlign: 'right',
 }
 
-export const NO_STAGES_MESSAGE = 'ยังไม่ได้ตั้งค่าขั้นตอนการผลิตของโครงการ — ให้ admin / BCD ตั้งค่าที่ปุ่ม Fab stages ก่อน'
+export const NO_STAGES_MESSAGE = 'Progress stages not set up yet — ask admin or BCD to pick a preset under Progress stages.'
+export const WAITS_FOR_WEIGHT = '% waits for BOM weight'
 
 // Backend @db.Date values arrive as ISO datetimes — <input type="date"> wants YYYY-MM-DD.
 export const toInputDate = (v: string | null) => (v ? v.slice(0, 10) : '')
-
-
-export const DATE_FIELDS = ['plan_load_date', 'actual_load_date'] as const
-type DateField = (typeof DATE_FIELDS)[number]
-export const DATE_LABEL: Record<DateField, string> = {
-  plan_load_date: 'Plan Load',
-  actual_load_date: 'Actual Load',
-}
-
-// Phase-level Plan/Actual Finish — Fabrication has no per-stage date (the
-// 10 stages above are percent-only); Erection pairs this with its existing
-// Actual Finish. Both mirror Transport's Plan→Actual ordering convention.
-export const FAB_DATE_FIELDS = ['fab_plan_finish_date', 'fab_actual_finish_date'] as const
-type FabDateField = (typeof FAB_DATE_FIELDS)[number]
-export const FAB_DATE_LABEL: Record<FabDateField, string> = {
-  fab_plan_finish_date: 'Plan Finish',
-  fab_actual_finish_date: 'Actual Finish',
-}
-
-export const ERECTION_DATE_FIELDS = ['erection_plan_finish_date', 'erection_actual_finish_date'] as const
-type ErectionDateField = (typeof ERECTION_DATE_FIELDS)[number]
-export const ERECTION_DATE_LABEL: Record<ErectionDateField, string> = {
-  erection_plan_finish_date: 'Plan Finish',
-  erection_actual_finish_date: 'Actual Finish',
-}
-
-// Section-qualified labels for the date-input guard toast — FAB_DATE_LABEL
-// and ERECTION_DATE_LABEL both say "Plan/Actual Finish" on their own (fine
-// as a column header next to its section header), which would make two
-// different fields show the same ambiguous toast. This map is guard-only;
-// it doesn't touch the on-screen FieldGroup labels above.
-export const DATE_GUARD_LABEL: Record<DateField | FabDateField | ErectionDateField, string> = {
-  plan_load_date: 'Plan Load',
-  actual_load_date: 'Actual Load',
-  fab_plan_finish_date: 'Fab Plan Finish',
-  fab_actual_finish_date: 'Fab Actual Finish',
-  erection_plan_finish_date: 'Erection Plan Finish',
-  erection_actual_finish_date: 'Erection Actual Finish',
-}
-
-const PCS_FIELDS = ['loaded_pcs', 'erected_pcs'] as const
-type PcsField = (typeof PCS_FIELDS)[number]
-export const PCS_LABEL: Record<PcsField, string> = {
-  loaded_pcs: 'Loaded',
-  erected_pcs: 'Erected',
-}
-
-// The non-stage fields; fab stages are the row's own `stage:<id>` keys.
-export const FIXED_EDIT_FIELDS = [
-  ...FAB_DATE_FIELDS, ...DATE_FIELDS, ...PCS_FIELDS,
-  'payment_status', ...ERECTION_DATE_FIELDS,
-] as const
-
-// Every field the edit form covers for this row: its stages, then the fixed ones.
-export const editFieldsOf = (row: ProgressZoneRow): string[] => [...stageKeysOf(row), ...FIXED_EDIT_FIELDS]
 
 // Mirrors the server's clamps so what you see staged is what gets stored —
 // the real sheet has "50"-for-0.5 typo entries, clamping is the design.
@@ -84,29 +30,68 @@ export const clampPct = (v: number) => Math.min(100, Math.max(0, Math.round(v)))
 export const clampPcs = (v: number, qty: number | null) =>
   Math.min(Math.max(1, Math.round(qty ?? 1)), Math.max(0, Math.round(v)))
 
-export function rowToDraft(r: ProgressZoneRow): UpdateAssemblyProgressPayload {
-  return {
-    ...Object.fromEntries(stageKeysOf(r).map(k => [k, r[k]])),
-    fab_plan_finish_date: r.fab_plan_finish_date,
-    fab_actual_finish_date: r.fab_actual_finish_date,
-    plan_load_date: r.plan_load_date,
-    actual_load_date: r.actual_load_date,
-    loaded_pcs: r.loaded_pcs,
-    erected_pcs: r.erected_pcs,
-    payment_status: r.payment_status,
-    erection_plan_finish_date: r.erection_plan_finish_date,
-    erection_actual_finish_date: r.erection_actual_finish_date,
-  }
+// Phases the form shows: active, with at least one active stage, in order.
+export const livePhases = (phases: ProgressPhaseDef[]): ProgressPhaseDef[] =>
+  phases.filter(p => p.active && p.stages.some(s => s.active)).sort((a, b) => a.seq - b.seq)
+export const activeStagesOf = (p: ProgressPhaseDef): ProgressStageDef[] => p.stages.filter(s => s.active).sort((a, b) => a.seq - b.seq)
+
+// A phase with a kg stage on a mark with no weight: no % yet, the header shows the kg typed instead.
+export const hasWeight = (weightKg: number | null) => !!weightKg && weightKg > 0
+export function waitsForWeight(p: ProgressPhaseDef, weightKg: number | null): boolean {
+  return !hasWeight(weightKg) && activeStagesOf(p).some(s => s.input_type === 'kg')
+}
+export const fmtKg = (n: number) => n.toLocaleString('en-US', { maximumFractionDigits: 3 })
+export function waitingText(p: ProgressPhaseDef, draft: Record<string, unknown>): string {
+  const kg = activeStagesOf(p).filter(s => s.input_type === 'kg')
+  const total = kg.reduce((a, s) => a + Number(draft[`stage:${s.id}`] ?? 0), 0)
+  return `${fmtKg(total)} kg ${kg.length === 1 ? kg[0].name.toLowerCase() : 'entered'} · ${WAITS_FOR_WEIGHT}`
+}
+
+export const stageKeyOf = (s: { id: number }) => `stage:${s.id}` as const
+export const dateKeyOf = (p: { id: number }, which: 'plan' | 'actual') => `phase:${p.id}:${which}` as PhaseDateKey
+
+// Date labels: the migrated Transportation phase keeps its load wording, others say finish.
+export function dateLabels(p: Pick<ProgressPhaseDef, 'legacy_key'>): { plan: string; actual: string } {
+  return p.legacy_key === 'transport'
+    ? { plan: 'Plan load date', actual: 'Actual load date' }
+    : { plan: 'Plan finish', actual: 'Actual finish' }
+}
+
+// Every field the form covers for these phases: stage values, then the dates of phases that have them.
+export const editFieldsOf = (phases: ProgressPhaseDef[]): string[] =>
+  livePhases(phases).flatMap(p => [...activeStagesOf(p).map(stageKeyOf), ...(p.has_dates ? [dateKeyOf(p, 'plan'), dateKeyOf(p, 'actual')] : [])])
+
+export function rowToDraft(r: ProgressZoneRow, phases: ProgressPhaseDef[]): UpdateAssemblyProgressPayload {
+  const row = r as unknown as Record<string, unknown>
+  return Object.fromEntries(editFieldsOf(phases).map(f => [f, row[f] ?? null])) as unknown as UpdateAssemblyProgressPayload
 }
 
 // Only send fields that actually changed vs. the row as loaded — keeps the
 // partial-update semantics (omitted = unchanged) instead of re-writing every field.
-export function diffDraft(draft: UpdateAssemblyProgressPayload, original: ProgressZoneRow): UpdateAssemblyProgressPayload {
+// An emptied number box counts as 0.
+export function diffDraft(draft: UpdateAssemblyProgressPayload, original: ProgressZoneRow, phases: ProgressPhaseDef[]): UpdateAssemblyProgressPayload {
   const payload: Record<string, unknown> = {}
   const d = draft as Record<string, unknown>
   const o = original as unknown as Record<string, unknown>
-  for (const f of editFieldsOf(original)) if (d[f] !== o[f]) payload[f] = d[f]
+  for (const f of editFieldsOf(phases)) {
+    const v = d[f] === '' ? 0 : d[f]
+    if (v !== o[f] && !(v == null && o[f] == null)) payload[f] = v
+  }
   return payload as UpdateAssemblyProgressPayload
+}
+
+// ── Live phase % in the form header (same rule as the server's computePhasePct) ──
+export function stageFraction(s: ProgressStageDef, value: unknown, qty: number | null, weightKg: number | null): number {
+  const n = Number(value ?? 0)
+  const type: InputType = s.input_type
+  if (type === 'pct') return clampPct(n) / 100
+  if (type === 'pcs') { const q = Math.max(1, Math.round(qty ?? 1)); return Math.min(Math.max(0, n), q) / q }
+  if (type === 'kg') { const w = weightKg ?? 0; return w > 0 ? Math.min(Math.max(0, n), w) / w : 0 }
+  return s.status_done != null && value === s.status_done ? 1 : 0
+}
+export function phasePct(p: ProgressPhaseDef, draft: Record<string, unknown>, qty: number | null, weightKg: number | null): number {
+  const sum = activeStagesOf(p).reduce((a, s) => a + stageFraction(s, draft[stageKeyOf(s)], qty, weightKg) * s.weight, 0)
+  return Math.round(sum * 100) / 100
 }
 
 export const groupHeader: React.CSSProperties = {

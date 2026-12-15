@@ -336,19 +336,20 @@ model project {
 
   zones                   project_zone[]
   products                products[]
-  boms                    product_bom[]           @relation("ProjectBom")
-  dispatches              bom_dispatch[]          @relation("ProjectDispatches")
-  bim_models              bim_model[]             @relation("ProjectBimModels")
+  boms                    product_bom[]            @relation("ProjectBom")
+  dispatches              bom_dispatch[]           @relation("ProjectDispatches")
+  bim_models              bim_model[]              @relation("ProjectBimModels")
   drawings                drawing[]
   progress_change_batches progress_change_batch[]
   fab_stages              project_fab_stage[]
+  progress_phases         project_progress_phase[]
   // The preset its stages came from (stages are only changed by applying a
   // preset, 2026-12-08) and when — the modal warns if the preset changed since.
   fab_stage_preset_id     Int?
-  fab_stage_preset        fab_stage_preset?       @relation(fields: [fab_stage_preset_id], references: [id], onDelete: SetNull)
-  fab_preset_applied_at   DateTime?               @db.Timestamptz
-  part_mos                manufacturing_order[]   @relation("ProjectPartMos")
-  cutting_plans           cutting_plan_upload[]   @relation("ProjectCuttingPlans")
+  fab_stage_preset        fab_stage_preset?        @relation(fields: [fab_stage_preset_id], references: [id], onDelete: SetNull)
+  fab_preset_applied_at   DateTime?                @db.Timestamptz
+  part_mos                manufacturing_order[]    @relation("ProjectPartMos")
+  cutting_plans           cutting_plan_upload[]    @relation("ProjectCuttingPlans")
 }
 
 // ── 🟥 Project Zone (erection sequence — F23 / PD-37) ──────────
@@ -998,7 +999,7 @@ model bom_nc_file {
   part_mark            String       @db.VarChar(255) // file name less .nc1, as prepare() reads it
   original_filename    String       @db.VarChar(255) // as multer gave it (same as bom_doc_revision)
   storage_key          String       @db.VarChar(500)
-  file_size_bytes      Int          // buffer.length; multer caps a file at 20 MB
+  file_size_bytes      Int // buffer.length; multer caps a file at 20 MB
   file_checksum_sha256 String       @db.VarChar(64) // hex
   create_date          DateTime     @default(now()) @db.Timestamptz
 
@@ -1052,6 +1053,7 @@ model bom_assembly {
   paint_configs           mbom_assembly_paint[]
   progress                bom_assembly_progress? // Sprint 24: manual progress tracking
   stage_progress          bom_assembly_stage_progress[] // 2026-12-08: per-project fab stages
+  phase_dates             bom_assembly_phase_date[] // 2026-12-14: per-phase plan/actual dates
   progress_change_entries progress_change_entry[]
 
   @@unique([dispatch_id, assembly_mark])
@@ -2549,32 +2551,80 @@ model bim_element {
 // DB unused for one release). legacy_key = which old column a migrated
 // default stage came from — lets pre-migration snapshots/Excel map over.
 model project_fab_stage {
-  id          Int                           @id @default(autoincrement())
+  id            Int                           @id @default(autoincrement())
+  project_id    Int
+  project       project                       @relation(fields: [project_id], references: [id], onDelete: Cascade)
+  name          String                        @db.VarChar(60)
+  weight        Int
+  seq           Int
+  active        Boolean                       @default(true)
+  legacy_key    String?                       @db.VarChar(20)
+  // Progress stages (2026-12-14, wiki project-progress-stages-plan): every stage lives in a phase.
+  phase_id      Int
+  phase         project_progress_phase        @relation(fields: [phase_id], references: [id], onDelete: Restrict)
+  input_type    String                        @default("pct") @db.VarChar(10) // pct | pcs | kg | status
+  status_values String[]                      @default([])
+  status_done   String?                       @db.VarChar(40)
+  create_uid    Int
+  create_date   DateTime                      @default(now()) @db.Timestamptz
+  write_uid     Int
+  write_date    DateTime                      @default(now()) @db.Timestamptz
+  progress      bom_assembly_stage_progress[]
+
+  @@index([project_id, active])
+  @@index([phase_id])
+}
+
+// A project's phase (Fabrication, Transportation, ...) above its stages. departments =
+// extra departments that may edit it (BCD and admin are implicit, never stored).
+model project_progress_phase {
+  id          Int                       @id @default(autoincrement())
   project_id  Int
-  project     project                       @relation(fields: [project_id], references: [id], onDelete: Cascade)
-  name        String                        @db.VarChar(60)
-  weight      Int
+  project     project                   @relation(fields: [project_id], references: [id], onDelete: Cascade)
+  name        String                    @db.VarChar(60)
   seq         Int
-  active      Boolean                       @default(true)
-  legacy_key  String?                       @db.VarChar(20)
+  active      Boolean                   @default(true)
+  has_dates   Boolean                   @default(false)
+  departments String[]                  @default([])
+  legacy_key  String?                   @db.VarChar(20) // fabrication | transport | payment | erection
+  color       String                    @default("#8E8E8E") @db.VarChar(7) // user-chosen #RRGGBB; the lighter "in progress" shade is derived
   create_uid  Int
-  create_date DateTime                      @default(now()) @db.Timestamptz
+  create_date DateTime                  @default(now()) @db.Timestamptz
   write_uid   Int
-  write_date  DateTime                      @default(now()) @db.Timestamptz
-  progress    bom_assembly_stage_progress[]
+  write_date  DateTime                  @default(now()) @db.Timestamptz
+  stages      project_fab_stage[]
+  dates       bom_assembly_phase_date[]
 
   @@index([project_id, active])
 }
 
+// Plan / actual dates of a phase for one mark (value storage arrives with slice B).
+model bom_assembly_phase_date {
+  assembly_id Int
+  assembly    bom_assembly           @relation(fields: [assembly_id], references: [id], onDelete: Cascade)
+  phase_id    Int
+  phase       project_progress_phase @relation(fields: [phase_id], references: [id], onDelete: Restrict)
+  plan_date   DateTime?              @db.Date
+  actual_date DateTime?              @db.Date
+  write_uid   Int
+  write_date  DateTime               @default(now()) @db.Timestamptz
+
+  @@id([assembly_id, phase_id])
+  @@index([phase_id])
+}
+
 // One row per mark × stage; no row = 0%.
 model bom_assembly_stage_progress {
-  assembly_id Int
-  assembly    bom_assembly      @relation(fields: [assembly_id], references: [id], onDelete: Cascade)
-  stage_id    Int
-  stage       project_fab_stage @relation(fields: [stage_id], references: [id], onDelete: Restrict)
-  pct         Int               @default(0)
-  write_uid   Int
-  write_date  DateTime          @default(now()) @db.Timestamptz
+  assembly_id  Int
+  assembly     bom_assembly      @relation(fields: [assembly_id], references: [id], onDelete: Cascade)
+  stage_id     Int
+  stage        project_fab_stage @relation(fields: [stage_id], references: [id], onDelete: Restrict)
+  pct          Int               @default(0)
+  pcs          Int?
+  kg           Decimal?          @db.Decimal(12, 3)
+  status_value String?           @db.VarChar(40)
+  write_uid    Int
+  write_date   DateTime          @default(now()) @db.Timestamptz
 
   @@id([assembly_id, stage_id])
   @@index([stage_id])
@@ -2589,16 +2639,38 @@ model fab_stage_preset {
   write_uid   Int
   write_date  DateTime                @default(now()) @db.Timestamptz
   items       fab_stage_preset_item[]
+  phases      progress_preset_phase[]
   projects    project[]
 }
 
 model fab_stage_preset_item {
-  id        Int              @id @default(autoincrement())
-  preset_id Int
-  preset    fab_stage_preset @relation(fields: [preset_id], references: [id], onDelete: Cascade)
-  name      String           @db.VarChar(60)
-  weight    Int
-  seq       Int
+  id            Int                   @id @default(autoincrement())
+  preset_id     Int
+  preset        fab_stage_preset      @relation(fields: [preset_id], references: [id], onDelete: Cascade)
+  name          String                @db.VarChar(60)
+  weight        Int
+  seq           Int
+  phase_id      Int
+  phase         progress_preset_phase @relation(fields: [phase_id], references: [id], onDelete: Cascade)
+  input_type    String                @default("pct") @db.VarChar(10)
+  status_values String[]              @default([])
+  status_done   String?               @db.VarChar(40)
+
+  @@index([preset_id])
+  @@index([phase_id])
+}
+
+model progress_preset_phase {
+  id          Int                     @id @default(autoincrement())
+  preset_id   Int
+  preset      fab_stage_preset        @relation(fields: [preset_id], references: [id], onDelete: Cascade)
+  name        String                  @db.VarChar(60)
+  seq         Int
+  has_dates   Boolean                 @default(false)
+  departments String[]                @default([])
+  legacy_key  String?                 @db.VarChar(20)
+  color       String                  @default("#8E8E8E") @db.VarChar(7)
+  items       fab_stage_preset_item[]
 
   @@index([preset_id])
 }
@@ -2608,6 +2680,7 @@ model project_fab_stage_change {
   id          Int      @id @default(autoincrement())
   project_id  Int
   stage_id    Int?
+  phase_id    Int?
   action      String   @db.VarChar(20)
   old_value   String?
   new_value   String?

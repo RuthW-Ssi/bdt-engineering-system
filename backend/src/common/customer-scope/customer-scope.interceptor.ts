@@ -54,7 +54,16 @@ export class CustomerScopeInterceptor implements NestInterceptor {
       if (owners.some((o) => o !== user.partner_id)) throw new NotFoundException('Not found')
     }
 
-    return next.handle().pipe(map(stripCustomerFields))
+    // kg stage values of the project (weights by another name) are hidden too.
+    let kgKeys: Set<string> | undefined
+    if (req.params.project_code) {
+      const kg = await this.prisma.project_fab_stage.findMany({
+        where: { input_type: 'kg', project: { project_code: req.params.project_code } },
+        select: { id: true },
+      })
+      kgKeys = new Set(kg.map(s => `stage:${s.id}`))
+    }
+    return next.handle().pipe(map(v => stripCustomerFields(v, kgKeys)))
   }
 
   private userId(req: { user?: JwtPayload; headers: Record<string, string | undefined> }): number | undefined {

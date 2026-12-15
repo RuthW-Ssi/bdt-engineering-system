@@ -3,6 +3,12 @@ import { ProgressHistoryService } from './progress-history.service'
 import { ProgressChangeLogService } from './progress-change-log.service'
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
+import { phaseRows, standardConfig, stage } from './progress-test-fixtures'
+
+// Standard layout + a hidden stage (id 9) on Fabrication.
+const CONFIG = standardConfig()
+CONFIG[0].stages.push(stage(9, { name: 'Galvanize', weight: 0, active: false }))
+
 function makePrisma(overrides: Record<string, unknown> = {}) {
   const base = {
     project: { findUnique: jest.fn().mockResolvedValue({ id: 1, project_code: '0X220' }) },
@@ -15,20 +21,14 @@ function makePrisma(overrides: Record<string, unknown> = {}) {
       findMany: jest.fn().mockResolvedValue([]),
       createMany: jest.fn(),
     },
-    bom_assembly: { findMany: jest.fn().mockResolvedValue([]) },
-    bom_assembly_progress: { findMany: jest.fn().mockResolvedValue([]), upsert: jest.fn().mockResolvedValue({}) },
+    bom_assembly: { findMany: jest.fn().mockResolvedValue([]), findFirst: jest.fn().mockResolvedValue({ id: 80 }) },
     bom_assembly_stage_progress: { findMany: jest.fn().mockResolvedValue([]), upsert: jest.fn().mockResolvedValue({}) },
-    project_fab_stage: {
-      findMany: jest.fn().mockResolvedValue([
-        { id: 1, name: 'Cut', weight: 100, seq: 1, active: true, legacy_key: 'cut' },
-        { id: 2, name: 'Galvanize', weight: 0, seq: 2, active: false, legacy_key: null },
-      ]),
-    },
+    bom_assembly_phase_date: { findMany: jest.fn().mockResolvedValue([]), upsert: jest.fn().mockResolvedValue({}) },
+    project_progress_phase: { findMany: jest.fn().mockResolvedValue(phaseRows(CONFIG)) },
     project_zone: { findMany: jest.fn().mockResolvedValue([]) },
   }
   // Shallow-merge each top-level module so e.g. overriding
-  // `progress_change_batch: { findFirst }` doesn't clobber the base's
-  // `create` mock — same convention as project-progress.service.spec.ts.
+  // `progress_change_batch: { findFirst }` doesn't clobber the base's `create` mock.
   const merged: Record<string, unknown> = { ...base }
   for (const [key, value] of Object.entries(overrides)) {
     const baseValue = (base as Record<string, unknown>)[key]
@@ -95,7 +95,7 @@ describe('ProgressHistoryService.getBatchDetail', () => {
     })
     const svc = makeService(prisma)
     const detail = await svc.getBatchDetail('0X220', 1)
-    expect(detail.changes).toEqual([{ zone: 'Zone-A', mark: 'TC-CO1', field: 'stage:1', label: 'Cut', old: '3', new: '80' }])
+    expect(detail.changes).toEqual([{ zone: 'Zone-A', mark: 'TC-CO1', field: 'stage:1', label: 'Cut', unit: null, old: '3', new: '80' }])
   })
 
   it('throws NotFoundException for a batch that does not belong to this project', async () => {
@@ -141,7 +141,7 @@ describe('ProgressHistoryService.rollback', () => {
     expect(prisma.bom_assembly_stage_progress.upsert).not.toHaveBeenCalled()
   })
 
-  it('rejects up front (before the conflict prompt) when the batch touches a section the department does not own', async () => {
+  it('rejects up front (before the conflict prompt) when the batch touches a phase the department does not own', async () => {
     const findMany = jest.fn()
     const prisma = makePrisma({
       progress_change_batch: { findFirst: jest.fn().mockResolvedValueOnce(targetBatch).mockResolvedValueOnce(null) },
@@ -157,8 +157,8 @@ describe('ProgressHistoryService.rollback', () => {
     const prisma = makePrisma({
       progress_change_batch: { findFirst: jest.fn().mockResolvedValueOnce(targetBatch).mockResolvedValueOnce(null) },
       progress_change_entry: { findMany: jest.fn().mockResolvedValue([]), createMany: jest.fn() },
-      bom_assembly: { findMany: jest.fn().mockResolvedValue([{ id: 80, qty: 4 }]) },
-      bom_assembly_stage_progress: { findMany: jest.fn().mockResolvedValue([{ assembly_id: 80, stage_id: 1, pct: 80 }]), upsert: jest.fn().mockResolvedValue({}) },
+      bom_assembly: { findMany: jest.fn().mockResolvedValue([{ id: 80, qty: 4, weight_kg: 100 }]) },
+      bom_assembly_stage_progress: { findMany: jest.fn().mockResolvedValue([{ assembly_id: 80, stage_id: 1, pct: 80, pcs: null, kg: null, status_value: null, stage: { input_type: 'pct' } }]), upsert: jest.fn().mockResolvedValue({}) },
     })
     const svc = makeService(prisma)
     await expect(svc.rollback('0X220', 1, 7, true, 'BSC')).rejects.toThrow(ForbiddenException)
@@ -172,8 +172,8 @@ describe('ProgressHistoryService.rollback', () => {
         findMany: jest.fn().mockResolvedValue([{ assembly_id: 80, field: 'stage:1', batch: { create_date: D2, create_user: { name: 'X' } } }]),
         createMany: jest.fn(),
       },
-      bom_assembly: { findMany: jest.fn().mockResolvedValue([{ id: 80, qty: 4 }]) },
-      bom_assembly_stage_progress: { findMany: jest.fn().mockResolvedValue([{ assembly_id: 80, stage_id: 1, pct: 80 }]), upsert: jest.fn().mockResolvedValue({}) },
+      bom_assembly: { findMany: jest.fn().mockResolvedValue([{ id: 80, qty: 4, weight_kg: 100 }]) },
+      bom_assembly_stage_progress: { findMany: jest.fn().mockResolvedValue([{ assembly_id: 80, stage_id: 1, pct: 80, pcs: null, kg: null, status_value: null, stage: { input_type: 'pct' } }]), upsert: jest.fn().mockResolvedValue({}) },
     })
     const svc = makeService(prisma)
     const result = await svc.rollback('0X220', 1, 7, true, 'admin')
@@ -191,8 +191,8 @@ describe('ProgressHistoryService.rollback', () => {
   it('a no-conflict rollback needs no force flag and still produces a new batch', async () => {
     const prisma = makePrisma({
       progress_change_batch: { findFirst: jest.fn().mockResolvedValueOnce(targetBatch).mockResolvedValueOnce(null) },
-      bom_assembly: { findMany: jest.fn().mockResolvedValue([{ id: 80, qty: 4 }]) },
-      bom_assembly_stage_progress: { findMany: jest.fn().mockResolvedValue([{ assembly_id: 80, stage_id: 1, pct: 80 }]), upsert: jest.fn().mockResolvedValue({}) },
+      bom_assembly: { findMany: jest.fn().mockResolvedValue([{ id: 80, qty: 4, weight_kg: 100 }]) },
+      bom_assembly_stage_progress: { findMany: jest.fn().mockResolvedValue([{ assembly_id: 80, stage_id: 1, pct: 80, pcs: null, kg: null, status_value: null, stage: { input_type: 'pct' } }]), upsert: jest.fn().mockResolvedValue({}) },
     })
     const svc = makeService(prisma)
     const result = await svc.rollback('0X220', 1, 7, false, 'admin')
@@ -207,10 +207,10 @@ describe('ProgressHistoryService.rollback', () => {
   it('still returns a real batch id even when the write ends up being a no-op', async () => {
     const prisma = makePrisma({
       progress_change_batch: { findFirst: jest.fn().mockResolvedValueOnce(targetBatch).mockResolvedValueOnce(null) },
-      bom_assembly: { findMany: jest.fn().mockResolvedValue([{ id: 80, qty: 4 }]) },
+      bom_assembly: { findMany: jest.fn().mockResolvedValue([{ id: 80, qty: 4, weight_kg: 100 }]) },
       // Current value already equals what rollback is about to write (3) —
       // zero-diff write, but the batch must still be created.
-      bom_assembly_stage_progress: { findMany: jest.fn().mockResolvedValue([{ assembly_id: 80, stage_id: 1, pct: 3 }]), upsert: jest.fn().mockResolvedValue({}) },
+      bom_assembly_stage_progress: { findMany: jest.fn().mockResolvedValue([{ assembly_id: 80, stage_id: 1, pct: 3, pcs: null, kg: null, status_value: null, stage: { input_type: 'pct' } }]), upsert: jest.fn().mockResolvedValue({}) },
     })
     const svc = makeService(prisma)
     const result = await svc.rollback('0X220', 1, 7, false, 'admin')
@@ -229,38 +229,112 @@ describe('ProgressHistoryService.rollback', () => {
   })
 })
 
-describe('ProgressHistoryService — removed stages', () => {
-  it('labels an entry of a hidden stage with "(hidden)"; a fixed field gets no label', async () => {
+describe('ProgressHistoryService — labels', () => {
+  it('labels a hidden stage "(hidden)", a date "<Phase> plan", and an old payment_status entry "Material Payment (old status)"', async () => {
     const prisma = makePrisma({
       progress_change_batch: {
         findFirst: jest.fn().mockResolvedValue({
           id: 5, source: 'manual_edit', file_name: null, rolled_back_batch_id: null, create_date: D1, create_user: { name: 'Tao' },
           entries: [
-            { assembly_id: 80, field: 'stage:2', old_value: '0', new_value: '50' },
-            { assembly_id: 80, field: 'loaded_pcs', old_value: '0', new_value: '1' },
+            { assembly_id: 80, field: 'stage:9', old_value: '0', new_value: '50' },
+            { assembly_id: 80, field: 'phase:3:plan', old_value: null, new_value: '2026-12-01' },
+            { assembly_id: 80, field: 'payment_status', old_value: 'Not Disbursed', new_value: 'Paid' },
+            { assembly_id: 80, field: 'stage:3', old_value: '0', new_value: '500' },
           ],
         }),
       },
     })
     const detail = await makeService(prisma).getBatchDetail('0X220', 5)
-    expect(detail.changes.map((c: any) => c.label)).toEqual(['Galvanize (hidden)', null])
+    expect(detail.changes.map((c: any) => c.label)).toEqual(['Galvanize (hidden)', 'Transportation plan', 'Material Payment (old status)', 'Paid (kg)'])
+    expect(detail.changes.map((c: any) => c.unit)).toEqual([null, null, null, 'kg'])
   })
+})
 
-  it('rolling back an entry of a removed stage still writes that stage row, all-or-nothing', async () => {
-    const prisma = makePrisma({
-      progress_change_batch: {
-        findFirst: jest.fn()
-          .mockResolvedValueOnce({ id: 5, create_date: D1, entries: [{ assembly_id: 80, field: 'stage:2', old_value: '0', new_value: '50' }] })
-          .mockResolvedValueOnce(null),
-        create: jest.fn().mockResolvedValue({ id: 99 }),
-      },
-      bom_assembly: { findMany: jest.fn().mockResolvedValue([{ id: 80, qty: 1 }]) },
-      bom_assembly_stage_progress: { findMany: jest.fn().mockResolvedValue([{ assembly_id: 80, stage_id: 2, pct: 50 }]), upsert: jest.fn().mockResolvedValue({}) },
-    })
+describe('ProgressHistoryService.rollback — values', () => {
+  const rollbackOf = (entries: any[], assembly: any, current: any[] = []) => makePrisma({
+    progress_change_batch: { findFirst: jest.fn().mockResolvedValueOnce({ id: 5, create_date: D1, entries }).mockResolvedValueOnce(null) },
+    bom_assembly: { findMany: jest.fn().mockResolvedValue([{ id: 80, ...assembly }]) },
+    bom_assembly_stage_progress: { findMany: jest.fn().mockResolvedValue(current), upsert: jest.fn().mockResolvedValue({}) },
+  })
+  const kgRow = (kg: number) => ({ assembly_id: 80, stage_id: 3, pct: 0, pcs: null, kg, status_value: null, stage: { input_type: 'kg' } })
+
+  it('rolling back an entry of a hidden stage still writes that stage row, all-or-nothing', async () => {
+    const prisma = rollbackOf([{ assembly_id: 80, field: 'stage:9', old_value: '0', new_value: '50' }], { qty: 1, weight_kg: 100 },
+      [{ assembly_id: 80, stage_id: 9, pct: 50, pcs: null, kg: null, status_value: null, stage: { input_type: 'pct' } }])
     const result = await makeService(prisma).rollback('0X220', 5, 1, false, 'admin')
     expect(result.newBatchId).toBe(99)
     expect(prisma.bom_assembly_stage_progress.upsert).toHaveBeenCalledWith(
-      expect.objectContaining({ where: { assembly_id_stage_id: { assembly_id: 80, stage_id: 2 } }, update: expect.objectContaining({ pct: 0 }) }),
+      expect.objectContaining({ where: { assembly_id_stage_id: { assembly_id: 80, stage_id: 9 } }, update: expect.objectContaining({ pct: 0 }) }),
     )
+  })
+
+  it('an old payment_status "Paid" entry rolls back to the mark\'s CURRENT weight in kg', async () => {
+    const prisma = rollbackOf([{ assembly_id: 80, field: 'payment_status', old_value: 'Paid', new_value: 'Not Disbursed' }], { qty: 1, weight_kg: 420 })
+    await makeService(prisma).rollback('0X220', 5, 1, false, 'admin')
+    expect(prisma.bom_assembly_stage_progress.upsert).toHaveBeenCalledWith(
+      expect.objectContaining({ where: { assembly_id_stage_id: { assembly_id: 80, stage_id: 3 } }, update: expect.objectContaining({ kg: 420 }) }),
+    )
+  })
+
+  it('an old payment_status other than Paid rolls back to 0 kg', async () => {
+    const prisma = rollbackOf([{ assembly_id: 80, field: 'payment_status', old_value: 'Disbursed', new_value: 'Paid' }], { qty: 1, weight_kg: 420 }, [kgRow(420)])
+    await makeService(prisma).rollback('0X220', 5, 1, false, 'admin')
+    expect(prisma.bom_assembly_stage_progress.upsert).toHaveBeenCalledWith(expect.objectContaining({ update: expect.objectContaining({ kg: 0 }) }))
+  })
+
+  it('a kg value is clamped to the mark\'s current weight (the weight dropped since)', async () => {
+    const prisma = rollbackOf([{ assembly_id: 80, field: 'stage:3', old_value: '500', new_value: '0' }], { qty: 1, weight_kg: 300 })
+    await makeService(prisma).rollback('0X220', 5, 1, false, 'admin')
+    expect(prisma.bom_assembly_stage_progress.upsert).toHaveBeenCalledWith(expect.objectContaining({ update: expect.objectContaining({ kg: 300 }) }))
+  })
+
+  it('a pcs value is clamped to the mark\'s qty', async () => {
+    const prisma = rollbackOf([{ assembly_id: 80, field: 'stage:4', old_value: '9', new_value: '0' }], { qty: 4, weight_kg: 1 })
+    await makeService(prisma).rollback('0X220', 5, 1, false, 'admin')
+    expect(prisma.bom_assembly_stage_progress.upsert).toHaveBeenCalledWith(expect.objectContaining({ update: expect.objectContaining({ pcs: 4 }) }))
+  })
+
+  it('a date entry rolls back to the old date (or clears it)', async () => {
+    const prisma = rollbackOf([{ assembly_id: 80, field: 'phase:3:plan', old_value: null, new_value: '2026-12-01' }], { qty: 1, weight_kg: 1 },
+      [])
+    prisma.bom_assembly_phase_date.findMany = jest.fn().mockResolvedValue([{ assembly_id: 80, phase_id: 3, plan_date: new Date('2026-12-01'), actual_date: null }])
+    await makeService(prisma).rollback('0X220', 5, 1, false, 'admin')
+    expect(prisma.bom_assembly_phase_date.upsert).toHaveBeenCalledWith(expect.objectContaining({ update: expect.objectContaining({ plan_date: null }) }))
+  })
+})
+
+describe('ProgressHistoryService — filters', () => {
+  const call = (q: any, prisma = makePrisma()) => makeService(prisma).listBatches('0X220', q).then(() => prisma.progress_change_batch.findMany.mock.calls[0][0].where)
+
+  it('phase_ids narrows to the entries of that phase\'s stages and dates (plus the old payment_status for the payment phase)', async () => {
+    const where = await call({ phase_ids: '2,3' })
+    expect(where.project_id).toBe(1)
+    expect(where.entries.some.field.in.sort()).toEqual(['payment_status', 'phase:2:actual', 'phase:2:plan', 'phase:3:actual', 'phase:3:plan', 'stage:3', 'stage:4'].sort())
+  })
+
+  it('user_id filters by the batch creator', async () => {
+    expect((await call({ user_id: '7' })).create_uid).toBe(7)
+  })
+
+  it('from / to are inclusive days (to = start of the next day, exclusive)', async () => {
+    const where = await call({ from: '2026-12-01', to: '2026-12-03' })
+    expect(where.create_date).toEqual({ gte: new Date('2026-12-01T00:00:00.000Z'), lt: new Date('2026-12-04T00:00:00.000Z') })
+  })
+
+  it('rejects malformed input and phases of another project', async () => {
+    await expect(call({ phase_ids: 'abc' })).rejects.toThrow(BadRequestException)
+    await expect(call({ phase_ids: '99' })).rejects.toThrow('not in this project')
+    await expect(call({ user_id: 'x' })).rejects.toThrow(BadRequestException)
+    await expect(call({ from: '2026-13-45' })).rejects.toThrow(BadRequestException)
+    await expect(call({ from: '2026-12-05', to: '2026-12-01' })).rejects.toThrow('from must not be after to')
+  })
+
+  it('a mark\'s own history applies the phase filter to its entries', async () => {
+    const prisma = makePrisma()
+    await makeService(prisma).getAssemblyHistory('0X220', 80, { phase_ids: '1' })
+    const where = prisma.progress_change_entry.findMany.mock.calls[0][0].where
+    expect(where.assembly_id).toBe(80)
+    expect(where.field.in).toEqual(expect.arrayContaining(['stage:1', 'stage:2', 'stage:9', 'phase:1:plan', 'phase:1:actual']))
+    expect(where.batch.entries).toBeUndefined()
   })
 })

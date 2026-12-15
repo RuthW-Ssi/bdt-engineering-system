@@ -2,11 +2,14 @@ import { Injectable, NotFoundException, BadRequestException } from '@nestjs/comm
 import * as XLSX from 'xlsx'
 import { PrismaService } from '../../prisma/prisma.service'
 import { stripContractPrefix } from '../bom-upload/xlsx-parser.service'
-import { META_SHEET_NAME, sanitizeSheetNames, computeColumnGroups, HEADER_ROWS, DATA_START_ROW, computeProgressMetrics, zoneTotalWeightKg, buildProgressColumns, legacyProgressColumns, type ProgressComputedKind, type ProgressColumnSpec } from './progress-excel'
-import { effectiveQty, PAYMENT_STATUSES } from './progress-shared'
-import { NO_STAGES_MESSAGE, isLegacyDefault, loadProjectStages, readViews, writeView } from './progress-store'
+import {
+  META_SHEET_NAME, EXCEL_FORMAT, EXCEL_OLD_FORMAT_MESSAGE, CONFIG_CHANGED_MESSAGE, sanitizeSheetNames, computeColumnGroups, HEADER_ROWS, DATA_START_ROW,
+  computedValue, phaseFractionsOf, zoneTotalWeightKg, buildProgressColumns, configSignature, weightsSignature, type ProgressColumnSpec,
+} from './progress-excel'
+import { effectiveQty } from './progress-shared'
+import { NO_STAGES_MESSAGE, activePhases, loadProjectConfig, readViews, stageTypesOf, writeView, clampKg, MAX_KG, KG_TOO_BIG_MESSAGE, type PhaseDef } from './progress-store'
 import { ProgressChangeLogService, type AuditableField, type DiffEntry } from './progress-change-log.service'
-import { assertDepartmentCanEdit } from './progress-department'
+import { assertCanEditFields } from './progress-department'
 
 // Far above any real zone (hundreds of marks); guards memory on a crafted file.
 const MAX_SHEET_ROWS = 20000
@@ -18,22 +21,13 @@ const MAX_SHEET_COLS = 200
 const NUMBER_TOLERANCE = 0.01
 
 // What a file must look like, for the columns it was made with (the
-// project's own stages since 2026-12-08). Structural header checks:
+// project's own phases and stages). Structural header checks:
 // rows 2 (group/standalone labels) and 4 (sub-headers) carry real contract
 // text; rows 1 and 3 are decorative and deliberately not validated.
-// `stage`: a Fabrication stage's own header — a mismatch there means the stage was renamed since export.
-interface HeaderCheck { fileRow: number; col: number; expected: string; stage?: boolean }
+// `config`: a phase name or stage header — a mismatch there means the project's
+// phases / stages were renamed since export, so the whole file is refused.
+interface HeaderCheck { fileRow: number; col: number; expected: string; config?: boolean }
 function buildContract(columns: ProgressColumnSpec[]) {
-  const fab = columns.filter(c => c.kind === 'fab_stage').map(c => c.header)
-  // Per-row computed columns, and where the user should type instead. The two
-  // zone-share columns are left out: a BOM change in the zone shifts every
-  // row's share, which would read as the user editing them all.
-  const editInstead: Partial<Record<ProgressComputedKind, string>> = {
-    fab_overall_pct: fab.length > 1 ? `${fab[0]} … ${fab[fab.length - 1]}` : (fab[0] ?? ''),
-    load_pct: 'จำนวนที่โหลด (Pcs.)',
-    erection_weight_kg: 'Erection by Pcs.',
-    erection_pcs_pct: 'Erection by Pcs.',
-  }
   const groups = computeColumnGroups(columns)
   const groupAtCol = new Map<number, (typeof groups)[number]>()
   groups.forEach(g => { for (let c = g.startCol; c <= g.endCol; c++) groupAtCol.set(c, g) })
@@ -42,8 +36,8 @@ function buildContract(columns: ProgressColumnSpec[]) {
     const colNum = i + 1
     const group = groupAtCol.get(colNum)
     if (group) {
-      if (colNum === group.startCol) headerChecks.push({ fileRow: 2, col: colNum, expected: group.label })
-      headerChecks.push({ fileRow: 4, col: colNum, expected: col.header, ...(col.kind === 'fab_stage' ? { stage: true } : {}) })
+      if (colNum === group.startCol) headerChecks.push({ fileRow: 2, col: colNum, expected: group.label, config: true })
+      headerChecks.push({ fileRow: 4, col: colNum, expected: col.header, config: true })
     } else {
       headerChecks.push({ fileRow: 2, col: colNum, expected: col.header })
     }
@@ -51,16 +45,15 @@ function buildContract(columns: ProgressColumnSpec[]) {
   return {
     markCol: columns.findIndex(c => c.kind === 'mark'), // 0-indexed
     readonly: columns.flatMap((c, i) => (c.kind === 'readonly' && c.field ? [{ index: i, field: c.field, header: c.header }] : [])),
-    computed: columns.flatMap((c, i) => {
-      const instead = c.computed && editInstead[c.computed]
-      return c.computed && instead ? [{ index: i, kind: c.computed, header: c.header, editInstead: instead }] : []
-    }),
+    // Per-row computed columns, and where the user should type instead. The two
+    // zone-share columns have no editInstead and are left out: a BOM change in
+    // the zone shifts every row's share, which would read as the user editing them all.
+    computed: columns.flatMap((c, i) => (c.kind === 'computed' && c.editInstead ? [{ index: i, col: c, header: c.header, editInstead: c.editInstead }] : [])),
     headerChecks,
   }
 }
 
-export const STAGES_CHANGED_MESSAGE =
-  "This project's fabrication stages changed after this file was exported — export again and edit that copy."
+export const STAGES_CHANGED_MESSAGE = CONFIG_CHANGED_MESSAGE
 
 export interface ProgressImportChange { zone: string; mark: string; field: AuditableField; old: unknown; new: unknown }
 export interface ProgressImportSkip { zone: string; mark: string; field: AuditableField; rawValue: unknown; reason: string }
@@ -109,8 +102,8 @@ export class ProgressImportService {
   // the user confirms (2026-12-03).
   async previewImport(projectCode: string, buffer: Buffer, role: string | null): Promise<ProgressImportResult> {
     // eslint-disable-next-line @typescript-eslint/no-unused-vars
-    const { rows, stageIds: _ids, ...issues } = await this.parseAndValidate(projectCode, buffer)
-    assertRowsAllowed(role, rows)
+    const { rows, stageIds: _ids, config, ...issues } = await this.parseAndValidate(projectCode, buffer)
+    assertRowsAllowed(role, rows, config)
     return {
       changes: rows.flatMap(r => r.diff.map(d => ({ zone: r.zone, mark: r.mark, field: d.field, old: d.old, new: d.new }))),
       ...issues,
@@ -122,7 +115,7 @@ export class ProgressImportService {
     // client-held preview payload — cheap (small files), and the only way
     // to guarantee what gets written is exactly what was actually reviewed.
     const project = await this.findProjectOrThrow(projectCode)
-    const { rows, stageIds, ...issues } = await this.parseAndValidate(projectCode, buffer)
+    const { rows, stageIds, config: parsedConfig, ...issues } = await this.parseAndValidate(projectCode, buffer)
     const blocking = blockingIssueSummary(issues)
     if (blocking) throw new BadRequestException(`Cannot apply: ${blocking}. Fix the file and upload it again.`)
     const touched = rows.filter(r => r.diff.length > 0)
@@ -136,20 +129,21 @@ export class ProgressImportService {
       // Lock the project (preset apply/save takes the same lock), then check
       // the stages again: one saved since the parse would hide what we write.
       await tx.$queryRaw`SELECT id FROM project WHERE id = ${project.id} FOR UPDATE`
-      const now = (await loadProjectStages(tx, project.id)).filter(s => s.active).sort((a, b) => a.seq - b.seq || a.id - b.id).map(s => s.id).join(',')
-      if (now !== stageIds) throw new BadRequestException(STAGES_CHANGED_MESSAGE)
+      const config = await loadProjectConfig(tx, project.id)
+      if (configSignature(config) !== stageIds) throw new BadRequestException(CONFIG_CHANGED_MESSAGE)
+      const types = stageTypesOf(config)
       const changed: ParsedRow[] = []
       for (const row of touched) {
         const current = (await readViews(tx, [row.assemblyId])).get(row.assemblyId) ?? null
-        const diff = this.changeLog.computeDiff(current, row.fields)
+        const diff = this.changeLog.computeDiff(current, row.fields, types)
         if (diff.length) changed.push({ ...row, diff })
       }
-      assertRowsAllowed(role, changed)
+      assertRowsAllowed(role, changed, config)
       for (const row of changed) {
         // Every value already passed parseCell's per-kind validation.
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
         const fields = Object.fromEntries(row.diff.map(d => [d.field, row.fields[d.field]])) as Record<string, any>
-        await writeView(tx, row.assemblyId, fields, userId)
+        await writeView(tx, row.assemblyId, fields, userId, types)
       }
       if (!changed.length) return { batchId: null, updated: 0 }
       const { batchId } = await this.changeLog.logBatch(tx, {
@@ -181,10 +175,11 @@ export class ProgressImportService {
   private async parseAndValidate(
     projectCode: string,
     buffer: Buffer,
-  ): Promise<Omit<ProgressImportResult, 'changes'> & { rows: ParsedRow[]; stageIds: string }> {
+  ): Promise<Omit<ProgressImportResult, 'changes'> & { rows: ParsedRow[]; stageIds: string; config: PhaseDef[] }> {
     const project = await this.findProjectOrThrow(projectCode)
-    const stages = await loadProjectStages(this.prisma, project.id)
-    if (!stages.some(s => s.active)) throw new BadRequestException(NO_STAGES_MESSAGE)
+    const config = await loadProjectConfig(this.prisma, project.id)
+    if (!activePhases(config).length) throw new BadRequestException(NO_STAGES_MESSAGE)
+    const types = stageTypesOf(config)
     const zones = await this.prisma.project_zone.findMany({
       where: { project_id: project.id, active: true },
       // Same order as the export — sanitizeSheetNames' ~1 de-dupe suffix
@@ -214,35 +209,25 @@ export class ProgressImportService {
     if (metaProjectCode !== project.project_code) {
       throw new BadRequestException(`This file was exported from project "${metaProjectCode ?? '?'}", not "${project.project_code}".`)
     }
-    // The file's Fabrication columns are the stages it was exported with
-    // (_meta fab_stages). They must still be the project's stages, in order —
-    // otherwise a column would land on the wrong stage. A file from before
-    // per-project stages has no fab_stages: its old fixed columns fit only a
-    // project still on the ten migrated stages.
     const metaValue = (key: string): unknown => {
       for (let r = 0; r < 10; r++) {
         if (metaSheet[XLSX.utils.encode_cell({ r, c: 0 })]?.v === key) return metaSheet[XLSX.utils.encode_cell({ r, c: 1 })]?.v ?? ''
       }
       return undefined
     }
-    const metaStages = metaValue('fab_stages')
-    const activeIds = stages.filter(s => s.active).sort((a, b) => a.seq - b.seq || a.id - b.id).map(s => s.id).join(',')
-    let columns: ProgressColumnSpec[]
-    if (metaStages === undefined) {
-      if (!isLegacyDefault(stages)) throw new BadRequestException(STAGES_CHANGED_MESSAGE)
-      columns = legacyProgressColumns(stages)
-    } else {
-      if (String(metaStages) !== activeIds) throw new BadRequestException(STAGES_CHANGED_MESSAGE)
-      columns = buildProgressColumns(stages)
-    }
+    // Files without the current layout version (older exports) are refused.
+    if (metaValue('format') !== EXCEL_FORMAT) throw new BadRequestException(EXCEL_OLD_FORMAT_MESSAGE)
+    // The file's phase blocks are the phases and stages it was exported with
+    // (_meta progress_config). They must still be the project's, in order —
+    // otherwise a column would land on the wrong stage.
+    const activeSig = configSignature(config)
+    if (String(metaValue('progress_config') ?? '') !== activeSig) throw new BadRequestException(CONFIG_CHANGED_MESSAGE)
+    const columns = buildProgressColumns(config)
     const contract = buildContract(columns)
-    // Weights changed since export (same stages): the file's fab % was right
+    // Weights changed since export (same stages): the file's % columns were right
     // for the old weights — not something the user typed over.
-    const metaWeights = metaValue('fab_weights')
-    const activeWeights = stages.filter(s => s.active).sort((a, b) => a.seq - b.seq || a.id - b.id).map(s => s.weight).join(',')
-    if (metaWeights !== undefined && String(metaWeights) !== activeWeights) {
-      contract.computed = contract.computed.filter(c => c.kind !== 'fab_overall_pct')
-    }
+    const weightsChanged = String(metaValue('progress_weights') ?? '') !== weightsSignature(config)
+    if (weightsChanged) contract.computed = []
 
     // Any other sheet means the user renamed a zone sheet (or the zone was
     // removed since export) — its rows would be dropped without a word.
@@ -284,7 +269,7 @@ export class ProgressImportService {
       for (const check of contract.headerChecks) {
         const rowArr = (aoa[check.fileRow - 1] ?? []) as unknown[]
         const found = rowArr[check.col - 1]
-        if (found !== check.expected && check.stage && metaStages !== undefined) throw new BadRequestException(STAGES_CHANGED_MESSAGE)
+        if (found !== check.expected && check.config) throw new BadRequestException(CONFIG_CHANGED_MESSAGE)
         if (found !== check.expected) {
           throw new BadRequestException(
             `Sheet '${sheetName}', row ${check.fileRow} column ${check.col}: expected '${check.expected}', found '${found ?? ''}'. Re-export and edit that copy instead of changing column names/order.`,
@@ -340,71 +325,71 @@ export class ProgressImportService {
             mismatchedCells.push({ zone: zone.label, mark, column: col.header, fileValue, systemValue: systemValue == null ? null : col.field === 'name' ? systemValue : Number(systemValue) })
           }
         }
-        const qty = effectiveQty(assembly.qty)
-
+                const qty = effectiveQty(assembly.qty)
         const view = (await readViews(this.prisma, [assembly.id])).get(assembly.id) ?? null
-        const current = view as Record<string, unknown> | null
+        const meta = { qty: assembly.qty, weightKg: assembly.weight_kg }
         // A computed cell that no longer matches the system's own formula was
         // typed over. Blank = no-op, like every other cell.
-        const metrics = computeProgressMetrics(assembly, current, totalWeightKg, stages)
+        const fractions = view ? phaseFractionsOf(config, view, meta) : null
         for (const col of contract.computed) {
           const raw = dataRow[col.index]
           if (raw == null || String(raw).trim() === '') continue
-          const expected = metrics[col.kind]
+          const expected = computedValue(col.col, assembly, fractions, totalWeightKg)
           if (expected == null || !(Math.abs(Number(raw) - expected) <= NUMBER_TOLERANCE)) {
             computedEdits.push({ zone: zone.label, mark, column: col.header, fileValue: raw, systemValue: expected, editInstead: col.editInstead })
           }
         }
-        const fields: Partial<Record<AuditableField, unknown>> = {}
+        const fields: Record<string, unknown> = {}
         columns.forEach((col, i) => {
           if (!col.field || col.kind === 'readonly') return
           let raw = dataRow[i]
           if (typeof raw === 'string') raw = raw.trim() // a stray space typed in Excel
-          const numeric = col.kind === 'fab_stage' || col.kind === 'pcs'
-          // Blank number cell = 0 (2026-12-04); blank date/status = no-op.
+          const numeric = col.kind === 'pct' || col.kind === 'pcs' || col.kind === 'kg'
+          const stored = view?.[col.field as string]
+          // Blank number cell = 0, blank status = its first value (2026-12-04); blank date = no-op.
           if (raw === null || raw === undefined || raw === '') {
-            if (!numeric) return
-            raw = 0
+            if (col.kind === 'date') return
+            raw = col.kind === 'status' ? (col.statusValues?.[0] ?? '') : 0
           }
-          // "50%" typed in Excel is stored as 0.5 with a % format — read it back as 50.
-          if (col.kind === 'fab_stage' && typeof raw === 'number' && isPercentCell(sheet, DATA_START_ROW - 1 + rowIdx, i)) {
-            raw = raw * 100
+          // "50%" typed in Excel is stored as 0.5 with a % format — read it back as 50; typed as text "50%" it is 50 too.
+          if (col.kind === 'pct') {
+            if (typeof raw === 'string' && /^-?\d+(\.\d+)?\s*%$/.test(raw)) raw = Number(raw.replace('%', '').trim())
+            else if (typeof raw === 'number' && isPercentCell(sheet, DATA_START_ROW - 1 + rowIdx, i)) raw = raw * 100
           }
-          const parsed = this.parseCell(col.kind, raw, qty)
+          // The value the system already holds is never a change (even one stored beyond
+          // today's qty / weight after a BOM change), so an untouched re-export stays at zero.
+          if (numeric && typeof stored === 'number' && typeof raw !== 'boolean' && raw !== '' && Math.abs(Number(raw) - stored) < 1e-6) return
+          const parsed = this.parseCell(col, raw, qty, assembly.weight_kg != null ? Number(assembly.weight_kg) : 0)
           if (parsed.error) {
             skippedCells.push({ zone: zone.label, mark, field: col.field as string, rawValue: raw, reason: parsed.error })
             return
           }
-          // A value already stored that way (e.g. erected_pcs carried over
-          // after a BOM qty cut) was written by the system, not the user —
-          // it diffs to nothing, so it must not block an untouched re-export.
           if (parsed.outOfRange) {
-            const stored = current?.[col.field as string]
-            if (stored == null || Math.round(Number(raw)) !== Number(stored)) {
-              outOfRangeCells.push({ zone: zone.label, mark, field: col.field as string, rawValue: raw, reason: parsed.outOfRange })
-            }
+            outOfRangeCells.push({ zone: zone.label, mark, field: col.field as string, rawValue: raw, reason: parsed.outOfRange })
             return
           }
-          // 0 over nothing stored yet means the same thing — not a change, so an
+          // The default (0 / first status value) over nothing stored yet is not a change, so an
           // untouched re-export of a mark with no progress stays at zero changes.
-          if (numeric && parsed.value === 0 && current?.[col.field as string] == null) return
-          fields[col.field as AuditableField] = parsed.value
+          if (stored == null && (parsed.value === 0 || (col.kind === 'status' && parsed.value === col.statusValues?.[0]))) return
+          fields[col.field as string] = parsed.value
         })
-
-        const diff = this.changeLog.computeDiff(view, fields as Record<string, unknown>)
-        rows.push({ assemblyId: assembly.id, zone: zone.label, mark, fields: fields as Record<string, unknown>, diff })
+        const diff = this.changeLog.computeDiff(view, fields, types)
+        rows.push({ assemblyId: assembly.id, zone: zone.label, mark, fields, diff })
       }
       for (const { mark, rows: at } of rowsByAssembly.values()) {
         if (at.length > 1) duplicateMarks.push({ zone: zone.label, mark, rows: at })
       }
     }
 
-    return { rows, unmatchedMarks, skippedCells, unknownSheets, outOfRangeCells, duplicateMarks, mismatchedCells, computedEdits, stageIds: activeIds }
+    return { rows, unmatchedMarks, skippedCells, unknownSheets, outOfRangeCells, duplicateMarks, mismatchedCells, computedEdits, stageIds: activeSig, config }
   }
 
-  private parseCell(kind: string, raw: unknown, qty: number): { value?: unknown; error?: string; outOfRange?: string } {
-    switch (kind) {
-      case 'fab_stage': {
+  // pct 0–100 (outside it is blocking, never clamped silently); pcs clamp to 0..qty; kg capped at the
+  // mark's weight when it has one, stored raw (≥ 0) when it has none; status one of the stage's values
+  // (trim, case-insensitive).
+  private parseCell(col: ProgressColumnSpec, raw: unknown, qty: number, weightKg: number): { value?: unknown; error?: string; outOfRange?: string } {
+    switch (col.kind) {
+      case 'pct': {
         const n = Math.round(Number(raw))
         if (Number.isNaN(n)) return { error: 'not a number' }
         return n < 0 || n > 100 ? { outOfRange: 'must be 0–100' } : { value: n }
@@ -412,18 +397,21 @@ export class ProgressImportService {
       case 'pcs': {
         const n = Math.round(Number(raw))
         if (Number.isNaN(n)) return { error: 'not a number' }
-        return n < 0 || n > qty ? { outOfRange: `must be 0–${qty}` } : { value: n }
+        return { value: Math.min(qty, Math.max(0, n)) }
       }
       case 'date': {
         const d = parseDateCell(raw)
         return d ? { value: d } : { error: 'not a valid date' }
       }
+      case 'kg': {
+        const n = Number(raw)
+        if (raw === '' || Number.isNaN(n)) return { error: 'not a number' }
+        if (n > MAX_KG) return { error: KG_TOO_BIG_MESSAGE }
+        return { value: weightKg > 0 ? clampKg(n, weightKg) : Math.round(Math.max(0, n) * 1000) / 1000 }
+      }
       case 'status': {
-        const s = String(raw)
-        if (!(PAYMENT_STATUSES as readonly string[]).includes(s)) {
-          return { error: `must be one of: ${PAYMENT_STATUSES.join(', ')}` }
-        }
-        return { value: s }
+        const hit = (col.statusValues ?? []).find(v => v.trim().toLowerCase() === String(raw).trim().toLowerCase())
+        return hit != null ? { value: hit } : { outOfRange: `must be one of: ${(col.statusValues ?? []).join(', ')}` }
       }
       default:
         return { error: 'unsupported column' }
@@ -434,8 +422,8 @@ export class ProgressImportService {
 // Department rule over every changed field in the file — same check as the
 // other write paths (progress-department.ts). One denied field rejects the
 // whole import.
-function assertRowsAllowed(role: string | null, rows: ParsedRow[]): void {
-  assertDepartmentCanEdit(role, [...new Set(rows.flatMap(r => r.diff.map(d => d.field)))])
+function assertRowsAllowed(role: string | null, rows: ParsedRow[], config: PhaseDef[]): void {
+  assertCanEditFields(role, [...new Set(rows.flatMap(r => r.diff.map(d => d.field)))], config)
 }
 
 // One line naming every blocking issue in the file, or '' when there is none.

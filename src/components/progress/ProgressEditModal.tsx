@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { X } from 'lucide-react'
-import type { ProgressZoneRow, UpdateAssemblyProgressPayload } from '../../api/projectProgress'
+import type { ProgressPhaseDef, ProgressZoneRow, UpdateAssemblyProgressPayload } from '../../api/projectProgress'
 import { ProgressEditFields } from './ProgressEditForm'
 import { rowToDraft, diffDraft } from './progressEditShared'
 
@@ -11,13 +11,14 @@ const mono: React.CSSProperties = { fontFamily: 'IBM Plex Mono, ui-monospace, mo
 // just in a modal instead of a table row, since Overview has no per-zone
 // assembly table to expand a row inside of. Same backdrop/card convention
 // as ConfirmDialog.tsx (fixed inset overlay, click-outside-to-close).
-export function ProgressEditModal({ row, saving, onUpdate, onClose }: {
+export function ProgressEditModal({ row, phases, saving, onUpdate, onClose }: {
   row: ProgressZoneRow
+  phases: ProgressPhaseDef[]
   saving: boolean
   onUpdate: (assemblyId: number, payload: UpdateAssemblyProgressPayload) => void
   onClose: () => void
 }) {
-  const [draft, setDraft] = useState<UpdateAssemblyProgressPayload>(() => rowToDraft(row))
+  const [draft, setDraft] = useState<UpdateAssemblyProgressPayload>(() => rowToDraft(row, phases))
 
   return (
     <div
@@ -54,11 +55,12 @@ export function ProgressEditModal({ row, saving, onUpdate, onClose }: {
         <div style={{ padding: '18px 20px' }}>
           <ProgressEditFields
             row={row}
+            phases={phases}
             draft={draft}
             onChange={setDraft}
             saving={saving}
             onSave={() => {
-              const payload = diffDraft(draft, row)
+              const payload = diffDraft(draft, row, phases)
               if (Object.keys(payload).length) onUpdate(row.assembly_id, payload)
               onClose()
             }}
