@@ -5,10 +5,12 @@ import { ProgressChangeLogService, type DiffEntry } from './progress-change-log.
 import { STAGE_WEIGHTS, FAB_STAGES, effectiveQty, clampPct, clampPcs, PAYMENT_STATUSES } from './progress-shared'
 import type { FabStage, PaymentStatus } from './progress-shared'
 import {
-  computeFabPct, loadProjectStages, readViews, writeView, toView, stageKey, stageIdOf, isStageField,
-  NO_STAGES_MESSAGE, type StageDef, type ProgressView,
+  computePhasePct, phaseFraction, clampKg, MAX_KG, KG_TOO_BIG_MESSAGE, loadProjectConfig, readViews, writeView, stageTypesOf, stageKey, phaseKey, stageIdOf, phaseFieldOf,
+  isStageField, isPhaseField, phaseBasisIsPcs, buildView, activeStages, LEGACY_FIXED_KEYS, NO_STAGES_MESSAGE,
+  STAGE_ROWS_SELECT, PHASE_DATES_SELECT,
+  type PhaseDef, type ProgressView, type StageRowIn, type PhaseDateRowIn,
 } from './progress-store'
-import { assertDepartmentCanEdit } from './progress-department'
+import { assertCanEditFields } from './progress-department'
 import { uploadNumbersOf } from '../bom-upload/upload-number'
 
 // Re-exported for backward compatibility — every other call site in this
@@ -16,103 +18,66 @@ import { uploadNumbersOf } from '../bom-upload/upload-number'
 // here. Canonical definitions live in progress-shared.ts (progress-change-log.service.ts
 // needs them too, and importing them from THIS file would be circular
 // since this file also imports ProgressChangeLogService above).
-export { STAGE_WEIGHTS, FAB_STAGES, effectiveQty, clampPct, clampPcs, PAYMENT_STATUSES, computeFabPct }
+export { STAGE_WEIGHTS, FAB_STAGES, effectiveQty, clampPct, clampPcs, PAYMENT_STATUSES }
 export type { FabStage, PaymentStatus }
 
-export type ProgressStatus = 'notstart' | 'fabrication' | 'load' | 'erection' | 'done'
+// A row's overall state: notstart, in a phase (the furthest one with progress, in
+// the project's phase order), or done (every active phase at 100%).
+export type ProgressStatus = 'notstart' | 'progress' | 'done'
 // Light = phase in progress, dark = phase complete-and-waiting — drives the
-// two-shade 3D coloring. Single-shade statuses always report 'light'.
+// two-shade 3D coloring. Done and notstart always report 'light'.
 export type ProgressShade = 'light' | 'dark'
 
-interface ProgressFields {
-  fab_plan_finish_date: Date | null
-  fab_actual_finish_date: Date | null
-  plan_load_date: Date | null
-  actual_load_date: Date | null
-  loaded_pcs: number
-  erected_pcs: number
-  erection_plan_finish_date: Date | null
-  erection_actual_finish_date: Date | null
-  payment_status: string
-}
+// Plain-interface DTO (paint-config precedent) — a flat map of `stage:<id>`
+// values and `phase:<id>:plan|actual` dates. The server clamps: pct 0..100
+// (never 400: the real sheet has "50"-for-0.5 typo entries), pcs to the mark's
+// qty, kg to its weight (stored raw when the mark has no weight yet); a status
+// must be one of the stage's values. Dates arrive as 'YYYY-MM-DD' strings with
+// explicit null clearing. Omitted fields are left unchanged.
+export type ConfigValues = Partial<Record<`stage:${number}`, number | string>> & Partial<Record<`phase:${number}:plan` | `phase:${number}:actual`, string | null>>
+export type UpdateAssemblyProgressDto = ConfigValues
 
-// Plain-interface DTO (paint-config precedent) — stage percents clamp
-// server-side to 0..100 (never 400: the real sheet has "50"-for-0.5 typo
-// entries, clamping is the design's own semantics), dates arrive as
-// 'YYYY-MM-DD' strings with explicit null clearing, pcs clamp to the
-// assembly's own qty. Omitted fields are left unchanged.
-// Fabrication stages arrive as `stage:<id>` keys (per-project stages,
-// 2026-12-08) — only the project's ACTIVE stage ids are accepted.
-export type StageValues = Partial<Record<`stage:${number}`, number>>
-export interface UpdateAssemblyProgressFixedDto {
-  fab_plan_finish_date?: string | null
-  fab_actual_finish_date?: string | null
-  plan_load_date?: string | null
-  actual_load_date?: string | null
-  loaded_pcs?: number
-  erected_pcs?: number
-  erection_plan_finish_date?: string | null
-  erection_actual_finish_date?: string | null
-  payment_status?: string
-}
-export type UpdateAssemblyProgressDto = UpdateAssemblyProgressFixedDto & StageValues
-
-// Bulk applies ONE payload to many rows whose qty differ — loaded_pcs/
-// erected_pcs take the same raw pcs count as a single row; each row clamps
-// independently to its own qty in the loop below, so one shared value is
-// naturally capped per-assembly instead of needing a flat max up front.
+// Bulk applies ONE payload to many rows whose qty / weight differ — pcs and kg
+// take the same raw value as a single row; each row clamps independently to its
+// own qty / weight in the loop below.
 export type BulkUpdateAssemblyProgressDto = UpdateAssemblyProgressDto & { assembly_ids: number[] }
 
-// Fab % now depends on the project's own stage weights (2026-12-08), so
-// callers compute it once (computeFabPct from progress-store) and pass it in.
-type ProgressLike = Partial<ProgressFields> | ProgressView | null
-
-// Status = furthest phase started (same principle as v1's furthest
-// milestone) — out-of-order entry is legal, pcs are the phase signal for
-// load/erection (an actual_load_date alone does NOT advance status; the
-// migration guaranteed loaded_pcs consistency for existing rows).
-export function computeStatus(
-  p: ProgressLike,
-  qty: unknown,
-  fab: number,
-): { status: ProgressStatus; shade: ProgressShade } {
-  if (!p) return { status: 'notstart', shade: 'light' }
-  const q = effectiveQty(qty)
-  const erected = Number(p.erected_pcs ?? 0)
-  const loaded = Number(p.loaded_pcs ?? 0)
-  if (erected >= q) return { status: 'done', shade: 'light' }
-  if (erected > 0) return { status: 'erection', shade: 'light' }
-  if (loaded >= q) return { status: 'load', shade: 'dark' }
-  if (loaded > 0) return { status: 'load', shade: 'light' }
-  if (fab >= 100) return { status: 'fabrication', shade: 'dark' }
-  if (fab > 0) return { status: 'fabrication', shade: 'light' }
-  return { status: 'notstart', shade: 'light' }
-}
-
-export type PhaseKey = 'fabrication' | 'payment' | 'load' | 'erection'
 export interface PhaseState { passed: boolean; shade: ProgressShade }
-
-// Independent per-phase pass/shade — NOT a ladder, unlike computeStatus()
-// above. Each phase reasons only about its own field(s): an assembly can
-// legally pass Payment while still mid-fabrication, or pass Erection while
-// still unpaid. Feeds the 4 filter pills — clicking one highlights every
-// assembly that has passed or is passing that specific phase, regardless of
-// what other phases it's also in/past. Deliberately does not reproduce
-// computeStatus()'s terminal 'done' collapse: full erection here is its own
-// passed+dark state, not folded into anything else.
-export function computePhases(p: ProgressLike, qty: unknown, fab: number): Record<PhaseKey, PhaseState> {
-  const q = effectiveQty(qty)
-  const loaded = Number(p?.loaded_pcs ?? 0)
-  const erected = Number(p?.erected_pcs ?? 0)
-  return {
-    fabrication: { passed: fab > 0, shade: fab >= 100 ? 'dark' : 'light' },
-    // 3-state status, but only "Paid" counts as passed — no partial state,
-    // so shade is only ever 'dark' (only read when passed === true).
-    payment: { passed: p?.payment_status === 'Paid', shade: 'dark' },
-    load: { passed: loaded > 0, shade: loaded >= q ? 'dark' : 'light' },
-    erection: { passed: erected > 0, shade: erected >= q ? 'dark' : 'light' },
-  }
+export interface MarkStates {
+  // Each live phase's % for the mark (2dp); null = a kg stage on a mark with no weight yet (waits for the BOM weight).
+  phase_pct: Record<number, number | null>
+  // Independent per-phase pass/shade — feeds the filter pills. A phase is passed once its % is above 0.
+  phases: Record<number, PhaseState>
+  status: ProgressStatus
+  status_phase_id: number | null
+  shade: ProgressShade
 }
+
+// Every live phase (active, with an active stage) in the project's order: its %,
+// whether the mark has passed it, and the mark's overall status. Status = the
+// furthest passed phase in preset order (out-of-order entry is legal); done =
+// every live phase at 100%. A phase with no weight-dependent % (kg, no BOM
+// weight) is neither passed nor 100%.
+export function computePhaseStates(config: PhaseDef[], view: ProgressView | null, meta: { qty: unknown; weightKg: unknown }): MarkStates {
+  const noWeight = !(meta.weightKg != null && Number(meta.weightKg) > 0)
+  const live = config.filter(p => p.active && activeStages(p).length)
+  const phase_pct: Record<number, number | null> = {}
+  const phases: Record<number, PhaseState> = {}
+  let furthest: PhaseDef | null = null
+  let allDone = live.length > 0
+  for (const p of live) {
+    const pct = noWeight && activeStages(p).some(s => s.input_type === 'kg') ? null : computePhasePct(p.stages, view, meta)
+    phase_pct[p.id] = pct
+    const passed = pct != null && pct > 0
+    phases[p.id] = { passed, shade: pct != null && pct >= 100 ? 'dark' : 'light' }
+    if (passed) furthest = p
+    if (pct == null || pct < 100) allDone = false
+  }
+  if (allDone) return { phase_pct, phases, status: 'done', status_phase_id: null, shade: 'light' }
+  if (furthest) return { phase_pct, phases, status: 'progress', status_phase_id: furthest.id, shade: phases[furthest.id].shade }
+  return { phase_pct, phases, status: 'notstart', status_phase_id: null, shade: 'light' }
+}
+
 
 @Injectable()
 export class ProjectProgressService {
@@ -146,32 +111,26 @@ export class ProjectProgressService {
   // progress section is editable by one department only, see progress-department.ts.
   async updateAssemblyProgress(projectCode: string, assemblyId: number, dto: UpdateAssemblyProgressDto, userId: number, role: string | null) {
     // Scope check through the dispatch's project — a valid assembly id from a
-    // DIFFERENT project must 404, not silently write across projects. qty is
-    // selected here too so pcs clamping needs no extra round-trip.
+    // DIFFERENT project must 404, not silently write across projects. qty and
+    // weight are selected here too so clamping needs no extra round-trip.
     const assembly = await this.prisma.bom_assembly.findFirst({
       where: { id: assemblyId, dispatch: { project: { project_code: projectCode } } },
-      select: { id: true, qty: true, dispatch: { select: { project_id: true } } },
+      select: { id: true, qty: true, weight_kg: true, dispatch: { select: { project_id: true } } },
     })
     if (!assembly) throw new NotFoundException(`Assembly ${assemblyId} not found in project ${projectCode}`)
-    assertNoLegacyStageKeys(dto)
-    const q = effectiveQty(assembly.qty)
-    const stages = await loadProjectStages(this.prisma, assembly.dispatch.project_id)
-
-    const fields: Record<string, unknown> = {
-      ...stageFieldsOf(dto, stages),
-      ...fixedFieldsOf(dto),
-      loaded_pcs: dto.loaded_pcs === undefined ? undefined : clampPcs(dto.loaded_pcs, q),
-      erected_pcs: dto.erected_pcs === undefined ? undefined : clampPcs(dto.erected_pcs, q),
-    }
+    assertNoLegacyKeys(dto)
+    const config = await loadProjectConfig(this.prisma, assembly.dispatch.project_id)
+    const types = stageTypesOf(config)
+    const { fields } = configFieldsOf(dto, config, { qty: assembly.qty, weightKg: assembly.weight_kg })
 
     // Transaction so the pre-write read, the write, and the change-log
     // batch it feeds are all atomic — a diff computed against a row that
     // could still change underneath it would be a lie.
     const after = await this.prisma.$transaction(async tx => {
       const current = (await readViews(tx, [assemblyId])).get(assemblyId) ?? null
-      const diff = this.changeLog.computeDiff(current, fields)
-      assertDepartmentCanEdit(role, diff.map(d => d.field))
-      await writeView(tx, assemblyId, fields, userId)
+      const diff = this.changeLog.computeDiff(current, fields, types)
+      assertCanEditFields(role, diff.map(d => d.field), config)
+      await writeView(tx, assemblyId, fields, userId, types)
       await this.changeLog.logBatch(tx, {
         projectId: assembly.dispatch.project_id,
         source: 'manual_edit',
@@ -180,7 +139,7 @@ export class ProjectProgressService {
       })
       return mergeView(current, fields)
     })
-    return { assembly_id: assemblyId, ...progressOut(after, assembly.qty, stages) }
+    return { assembly_id: assemblyId, ...progressOut(after, assembly.qty, assembly.weight_kg, config) }
   }
 
   // BIM-first progress entry (2026-09) — lets a user remove a placeholder
@@ -257,35 +216,30 @@ export class ProjectProgressService {
   // batch of N without more plumbing than this is worth.
   async bulkUpdateAssemblyProgress(projectCode: string, dto: BulkUpdateAssemblyProgressDto, userId: number, role: string | null) {
     const project = await this.findProjectOrThrow(projectCode)
-    assertNoLegacyStageKeys(dto)
+    assertNoLegacyKeys(dto)
     const owned = await this.prisma.bom_assembly.findMany({
       where: { id: { in: dto.assembly_ids }, dispatch: { project_id: project.id } },
-      select: { id: true, qty: true },
+      select: { id: true, assembly_mark: true, qty: true, weight_kg: true },
     })
     if (!owned.length) return { updated: 0 }
-    const stages = await loadProjectStages(this.prisma, project.id)
-
-    // Shared across all rows; pcs clamp per row (rows differ in qty).
-    const shared = { ...stageFieldsOf(dto, stages), ...fixedFieldsOf(dto) }
+    const config = await loadProjectConfig(this.prisma, project.id)
+    const types = stageTypesOf(config)
 
     // Callback-transaction form so the change-log batch and its entries land
     // in the SAME transaction as the writes.
     await this.prisma.$transaction(async tx => {
       const views = await readViews(tx, owned.map(o => o.id))
       const diffRows: { assemblyId: number; diff: DiffEntry[] }[] = []
-      for (const { id, qty } of owned) {
-        const q = effectiveQty(qty)
-        const fields: Record<string, unknown> = {
-          ...shared,
-          loaded_pcs: dto.loaded_pcs === undefined ? undefined : clampPcs(dto.loaded_pcs, q),
-          erected_pcs: dto.erected_pcs === undefined ? undefined : clampPcs(dto.erected_pcs, q),
-        }
-        const diff = this.changeLog.computeDiff(views.get(id) ?? null, fields)
+      for (const { id, qty, weight_kg } of owned) {
+        // pcs / kg clamp per row (rows differ in qty and weight); a row with no
+        // weight yet takes the raw kg.
+        const { fields } = configFieldsOf(dto, config, { qty, weightKg: weight_kg })
+        const diff = this.changeLog.computeDiff(views.get(id) ?? null, fields, types)
         // Throwing here rolls back the whole transaction — one forbidden
         // row rejects the entire bulk apply, nothing half-written.
-        assertDepartmentCanEdit(role, diff.map(d => d.field))
+        assertCanEditFields(role, diff.map(d => d.field), config)
         diffRows.push({ assemblyId: id, diff })
-        await writeView(tx, id, fields, userId)
+        await writeView(tx, id, fields, userId, types)
       }
       await this.changeLog.logBatch(tx, {
         projectId: project.id,
@@ -307,7 +261,7 @@ export class ProjectProgressService {
       orderBy: { assembly_mark: 'asc' },
       select: {
         id: true, assembly_mark: true, weight_kg: true, qty: true,
-        progress: true, stage_progress: STAGE_PROGRESS_SELECT,
+        stage_progress: STAGE_ROWS_SELECT, phase_dates: PHASE_DATES_SELECT,
       },
     })
 
@@ -334,9 +288,9 @@ export class ProjectProgressService {
     // declares zone_id optional, while getProjectRows (which always
     // attached it) worked fine. We already fetched `zone` above; just carry
     // its id through instead of adding a query for something already known.
-    const stages = await loadProjectStages(this.prisma, project.id)
+    const config = await loadProjectConfig(this.prisma, project.id)
     return assemblies.map(a => ({
-      ...mapAssemblyRow(a, stages),
+      ...mapAssemblyRow(a, config),
       zone_id: zone.id,
       is_placeholder: zone.is_placeholder,
       stale: staleMarks ? staleMarks.has(a.assembly_mark) : false,
@@ -355,14 +309,14 @@ export class ProjectProgressService {
       orderBy: { assembly_mark: 'asc' },
       select: {
         id: true, assembly_mark: true, weight_kg: true, qty: true,
-        progress: true, stage_progress: STAGE_PROGRESS_SELECT,
+        stage_progress: STAGE_ROWS_SELECT, phase_dates: PHASE_DATES_SELECT,
         dispatch: { select: { zone: { select: { id: true, code: true, label: true } } } },
       },
     })
 
-    const stages = await loadProjectStages(this.prisma, project.id)
+    const config = await loadProjectConfig(this.prisma, project.id)
     return assemblies.map(a => ({
-      ...mapAssemblyRow(a, stages),
+      ...mapAssemblyRow(a, config),
       zone_id: a.dispatch.zone.id,
       zone_code: a.dispatch.zone.code,
       zone_label: a.dispatch.zone.label,
@@ -383,27 +337,28 @@ export class ProjectProgressService {
     // project are in the hundreds, not worth per-zone round-trips.
     const assemblies = await this.prisma.bom_assembly.findMany({
       where: { status: 'ACTIVE', dispatch: { project_id: project.id } },
-      select: { weight_kg: true, qty: true, progress: true, stage_progress: STAGE_PROGRESS_SELECT, dispatch: { select: { zone_id: true, source: true } } },
+      select: { weight_kg: true, qty: true, stage_progress: STAGE_ROWS_SELECT, phase_dates: PHASE_DATES_SELECT, dispatch: { select: { zone_id: true, source: true } } },
     })
 
-    const stages = await loadProjectStages(this.prisma, project.id)
+    const config = await loadProjectConfig(this.prisma, project.id)
+    const prepared = assemblies.map(a => ({ ...prepare(a, config), dispatch: a.dispatch }))
     const perZone = zones.map(z => {
-      const rows = assemblies.filter(a => a.dispatch.zone_id === z.id)
-      return { zone: z, ...rollup(rows, stages) }
+      const rows = prepared.filter(a => a.dispatch.zone_id === z.id)
+      return { zone: z, ...rollup(rows, config) }
     })
     // BIM-first progress entry (2026-09) — the placeholder zone's own row
     // above still reports its real (if unweighted) assembly count, but the
     // PROJECT total must never include BIM-only data the eventual real BOM
     // will supersede (weight_kg/qty are null on placeholder rows anyway,
     // which would otherwise silently understate a mixed total).
-    const realAssemblies = assemblies.filter(a => a.dispatch.source !== 'BIM_PLACEHOLDER')
-    const total = rollup(realAssemblies, stages)
+    const realAssemblies = prepared.filter(a => a.dispatch.source !== 'BIM_PLACEHOLDER')
+    const total = rollup(realAssemblies, config, prepared) // held kg also counts the BIM placeholder marks
     return {
       zones: perZone.map(({ zone, ...agg }) => ({
         zone_id: zone.id, zone_code: zone.code, zone_label: zone.label, is_placeholder: zone.is_placeholder, ...agg,
       })),
       total,
-      schedule_progress: computeScheduleProgress(realAssemblies, total.fab_pct, total.erect_pct),
+      schedule_progress: computeScheduleProgress(realAssemblies, config, total.phases),
     }
   }
 
@@ -490,10 +445,10 @@ export class ProjectProgressService {
 
     const assemblies = await this.prisma.bom_assembly.findMany({
       where: { status: 'ACTIVE', dispatch: { project_id: project.id } },
-      select: { id: true, assembly_mark: true, weight_kg: true, qty: true, progress: true, stage_progress: STAGE_PROGRESS_SELECT },
+      select: { id: true, assembly_mark: true, weight_kg: true, qty: true, stage_progress: STAGE_ROWS_SELECT, phase_dates: PHASE_DATES_SELECT },
     })
-    const stages = await loadProjectStages(this.prisma, project.id)
-    const rows = assemblies.map(a => mapAssemblyRow(a, stages))
+    const config = await loadProjectConfig(this.prisma, project.id)
+    const rows = assemblies.map(a => mapAssemblyRow(a, config))
 
     if (!model) {
       return { model_id: null, model_version: null, groups: [], unmatched: rows.map(r => toPositionMark(r)) }
@@ -588,48 +543,49 @@ export class ProjectProgressService {
   }
 }
 
-const STAGE_PROGRESS_SELECT = { select: { stage_id: true, pct: true } } as const
+type RowProgress = { stage_progress: StageRowIn[]; phase_dates: PhaseDateRowIn[] }
+// A row with its view (stage values + phase dates) and its per-phase states.
+type WithProgress = { view: ProgressView | null; states: MarkStates }
+type Meta = { qty: unknown; weight_kg: unknown }
 
-type StageRow = { stage_id: number; pct: number }
-type WithProgress = { progress: ProgressFields | null; stage_progress?: StageRow[] }
-const viewOf = (a: WithProgress) => toView(a.progress as unknown as Record<string, unknown> | null, a.stage_progress ?? [])
-
-// The progress part of a row/response: every active stage as `stage:<id>`
-// (missing = 0), the fixed fields, and the derived pcts/status/phases.
-function progressOut(p: ProgressView | null, qtyRaw: unknown, stages: StageDef[]) {
-  const q = effectiveQty(qtyRaw)
-  const fab = computeFabPct(p, stages)
-  const loaded = Number(p?.loaded_pcs ?? 0)
-  const erected = Number(p?.erected_pcs ?? 0)
-  const { status, shade } = computeStatus(p, qtyRaw, fab)
-  return {
-    ...Object.fromEntries(stages.filter(s => s.active).map(s => [stageKey(s.id), Number(p?.[stageKey(s.id)] ?? 0)])),
-    fab_plan_finish_date: p?.fab_plan_finish_date ?? null,
-    fab_actual_finish_date: p?.fab_actual_finish_date ?? null,
-    plan_load_date: p?.plan_load_date ?? null,
-    actual_load_date: p?.actual_load_date ?? null,
-    loaded_pcs: loaded,
-    erected_pcs: erected,
-    erection_plan_finish_date: p?.erection_plan_finish_date ?? null,
-    erection_actual_finish_date: p?.erection_actual_finish_date ?? null,
-    payment_status: (p?.payment_status as string | undefined) ?? 'Not Disbursed',
-    fab_pct: fab,
-    load_pct: Math.round((loaded / q) * 100),
-    erect_pct: Math.round((erected / q) * 100),
-    payment_pct: p?.payment_status === 'Paid' ? 100 : 0,
-    status,
-    shade,
-    phases: computePhases(p, qtyRaw, fab),
-  }
+function prepare<A extends Meta & RowProgress>(a: A, config: PhaseDef[]): A & WithProgress {
+  const view = buildView(a.stage_progress, a.phase_dates)
+  return { ...a, view, states: computePhaseStates(config, view, { qty: a.qty, weightKg: a.weight_kg }) }
 }
 
-function mapAssemblyRow(a: { id: number; assembly_mark: string; weight_kg: unknown; qty: unknown } & WithProgress, stages: StageDef[]) {
+// A stage's value when the mark has none yet: status → its first value, others 0.
+const defaultValue = (s: { input_type: string; status_values: string[] }) => (s.input_type === 'status' ? s.status_values[0] ?? null : 0)
+
+// The progress part of a row/response: every active stage as `stage:<id>`
+// (missing = default), the phase dates, and the states computed from them
+// (each phase's %, passed / shade per phase, the mark's status).
+function progressOut(view: ProgressView | null, qtyRaw: unknown, weightRaw: unknown, config: PhaseDef[]) {
+  const meta = { qty: qtyRaw, weightKg: weightRaw }
+  const activeP = config.filter(p => p.active)
+  const states = computePhaseStates(config, view, meta)
+  // Stored kg above the mark's weight (the weight arrived or changed after entry): kept as typed, listed here for the form.
+  const kgOver: Record<number, number> = {}
+  if (meta.weightKg != null && Number(meta.weightKg) > 0) {
+    for (const p of activeP) for (const s of activeStages(p)) {
+      const kg = Number(view?.[stageKey(s.id)] ?? 0)
+      if (s.input_type === 'kg' && kg > Number(meta.weightKg)) kgOver[s.id] = Math.round((kg - Number(meta.weightKg)) * 1000) / 1000
+    }
+  }
+  const values: Record<string, unknown> = {}
+  for (const p of activeP) {
+    for (const s of activeStages(p)) values[stageKey(s.id)] = view?.[stageKey(s.id)] ?? defaultValue(s)
+    if (p.has_dates) for (const w of ['plan', 'actual'] as const) values[phaseKey(p.id, w)] = view?.[phaseKey(p.id, w)] ?? null
+  }
+  return { ...values, ...states, kg_over: kgOver }
+}
+
+function mapAssemblyRow(a: { id: number; assembly_mark: string } & Meta & RowProgress, config: PhaseDef[]) {
   return {
     assembly_id: a.id,
     mark: a.assembly_mark,
     weight_kg: a.weight_kg != null ? Number(a.weight_kg) : null,
     qty: a.qty != null ? Number(a.qty) : null,
-    ...progressOut(viewOf(a), a.qty, stages),
+    ...progressOut(buildView(a.stage_progress, a.phase_dates), a.qty, a.weight_kg, config),
   }
 }
 
@@ -640,41 +596,61 @@ function mergeView(current: ProgressView | null, fields: Record<string, unknown>
   return out
 }
 
-// `stage:<id>` keys of a DTO → clamped percents. Only the project's ACTIVE
-// stages are accepted; a project with none can't take fab progress yet.
-function stageFieldsOf(dtoIn: object, stages: StageDef[]): Record<string, number> {
+// A DTO's `stage:<id>` / `phase:<id>:plan|actual` keys → validated, clamped values.
+// Only ACTIVE stages (of active phases) and the dates of phases that have them are
+// accepted; a project with no phases can't take progress yet. `lenient` (bulk): a
+// kg value on a mark with no weight is skipped (`noWeight`) instead of refused.
+function configFieldsOf(dtoIn: object, config: PhaseDef[], meta: { qty: unknown; weightKg: unknown }): { fields: Record<string, unknown> } {
   const dto = dtoIn as Record<string, unknown>
-  const keys = Object.keys(dto).filter(k => dto[k] !== undefined && isStageField(k))
-  if (!keys.length) return {}
-  const active = new Set(stages.filter(s => s.active).map(s => s.id))
-  if (!active.size) throw new BadRequestException(NO_STAGES_MESSAGE)
-  const out: Record<string, number> = {}
+  const keys = Object.keys(dto).filter(k => dto[k] !== undefined && (isStageField(k) || isPhaseField(k)))
+  const fields: Record<string, unknown> = {}
+  if (!keys.length) return { fields }
+  const activeP = config.filter(p => p.active)
+  if (!activeP.some(p => activeStages(p).length)) throw new BadRequestException(NO_STAGES_MESSAGE)
+  const q = effectiveQty(meta.qty)
+  const w = meta.weightKg != null ? Number(meta.weightKg) : 0
   for (const k of keys) {
-    if (!active.has(stageIdOf(k) as number)) throw new BadRequestException('Unknown fabrication stage')
-    out[k] = clampPct(Number(dto[k]))
+    const v = dto[k]
+    const stageId = stageIdOf(k)
+    if (stageId != null) {
+      const stage = activeP.flatMap(p => activeStages(p)).find(s => s.id === stageId)
+      if (!stage) throw new BadRequestException('Unknown stage')
+      if (stage.input_type === 'status') {
+        if (typeof v !== 'string' || !stage.status_values.includes(v)) throw new BadRequestException(`${stage.name}: pick one of the listed values`)
+        fields[k] = v
+        continue
+      }
+      const n = Number(v)
+      if (v === null || v === '' || !Number.isFinite(n)) throw new BadRequestException(`${stage.name}: enter a number`)
+      if (stage.input_type === 'pct') fields[k] = clampPct(n)
+      else if (stage.input_type === 'pcs') fields[k] = clampPcs(n, q)
+      // A mark with no weight yet takes the raw kg (its % waits for the BOM weight);
+      // with a weight the value is capped at it.
+      else {
+        if (n > MAX_KG) throw new BadRequestException(`${stage.name}: ${KG_TOO_BIG_MESSAGE}`)
+        fields[k] = w > 0 ? clampKg(n, w) : Math.round(Math.max(0, n) * 1000) / 1000
+      }
+      continue
+    }
+    const ph = phaseFieldOf(k)!
+    const phase = activeP.find(p => p.id === ph.phaseId)
+    if (!phase || !phase.has_dates) throw new BadRequestException('Unknown phase date')
+    if (v === null) { fields[k] = null; continue }
+    const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(v))
+    const d = m ? new Date(Date.UTC(+m[1], +m[2] - 1, +m[3])) : null
+    if (!m || !d || d.getUTCMonth() !== +m[2] - 1) throw new BadRequestException(`${phase.name}: not a valid date`)
+    fields[k] = d
   }
-  return out
+  return { fields }
 }
 
-// A tab opened before per-project stages shipped still sends `cut`, `weld1`…;
-// refuse loudly instead of answering 200 with nothing saved.
-function assertNoLegacyStageKeys(dto: object): void {
-  if (FAB_STAGES.some(k => (dto as Record<string, unknown>)[k] !== undefined)) {
-    throw new BadRequestException('This page is out of date — please reload it and enter the fabrication progress again.')
-  }
-}
-
-// Dates arrive as 'YYYY-MM-DD' with explicit null clearing; omitted = unchanged.
-function fixedFieldsOf(dto: UpdateAssemblyProgressFixedDto): Record<string, unknown> {
-  const toDate = (v: string | null | undefined) => (v === undefined ? undefined : v ? new Date(v) : null)
-  return {
-    fab_plan_finish_date: toDate(dto.fab_plan_finish_date),
-    fab_actual_finish_date: toDate(dto.fab_actual_finish_date),
-    plan_load_date: toDate(dto.plan_load_date),
-    actual_load_date: toDate(dto.actual_load_date),
-    erection_plan_finish_date: toDate(dto.erection_plan_finish_date),
-    erection_actual_finish_date: toDate(dto.erection_actual_finish_date),
-    payment_status: dto.payment_status,
+// A tab opened before progress stages shipped still sends `cut`, `loaded_pcs`,
+// `payment_status`, `plan_load_date`…; refuse loudly instead of answering 200
+// with nothing saved.
+function assertNoLegacyKeys(dto: object): void {
+  const d = dto as Record<string, unknown>
+  if ([...FAB_STAGES, ...LEGACY_FIXED_KEYS].some(k => d[k] !== undefined)) {
+    throw new BadRequestException('This page is out of date — please reload it and enter the progress again.')
   }
 }
 
@@ -685,12 +661,10 @@ function toPositionMark(row: ReturnType<typeof mapAssemblyRow>, count?: number) 
     assembly_id: row.assembly_id,
     mark: row.mark,
     count: count ?? effectiveQty(row.qty),
-    fab_pct: row.fab_pct,
-    load_pct: row.load_pct,
-    erect_pct: row.erect_pct,
-    payment_pct: row.payment_pct,
-    status: row.status,
-    shade: row.shade,
+    phase_pct: row.phase_pct as Record<number, number | null> | null,
+    status: row.status as ProgressStatus | null,
+    status_phase_id: row.status_phase_id,
+    shade: row.shade as ProgressShade | null,
   }
 }
 
@@ -704,17 +678,15 @@ function toUnmatchedBimMark(mark: string, count: number) {
     assembly_id: null as number | null,
     mark,
     count,
-    fab_pct: null as number | null,
-    load_pct: null as number | null,
-    erect_pct: null as number | null,
-    payment_pct: null as number | null,
+    phase_pct: null as Record<number, number | null> | null,
     status: null as ProgressStatus | null,
+    status_phase_id: null as number | null,
     shade: null as ProgressShade | null,
   }
 }
 
 export interface PlanDateBucket {
-  date: string // YYYY-MM-DD — the shared fab_plan_finish_date/erection_plan_finish_date value for this row
+  date: string // YYYY-MM-DD — the shared plan-finish date value for this row
   total: number
   not_started: number
   on_time: number
@@ -729,27 +701,24 @@ export interface PlanDateBucket {
 // sidesteps both problems: sums cleanly regardless of how many zones/dates
 // are involved, and every distinct date gets its own honest bucket.
 //
-// Per assembly (only counted if its plan date is set at all):
-//   not_started — no progress on this phase yet (fab_pct 0, or erected_pcs 0)
+// Per assembly (only counted if its plan date for this phase is set at all):
+//   not_started — no progress on this phase yet (its % is 0 or waits for a weight)
 //   on_time     — started, and (done with actual date on/before plan) OR
 //                 (not done and today is still on/before plan)
 //   delay       — started, and (done but actual date after plan) OR
 //                 (not done and today is already past plan)
-// A started-but-undated completion (fab_pct 100 with no fab_actual_finish_date
-// entered) falls back to comparing today against plan, same as "not done" —
-// the best available signal when nobody recorded exactly when it finished.
-function computePlanBreakdown(
-  rows: WithProgress[],
-  kind: 'fab' | 'erection',
-  stages: StageDef[],
-): PlanDateBucket[] {
+// A started-but-undated completion (100% with no actual date entered) falls
+// back to comparing today against plan, same as "not done" — the best
+// available signal when nobody recorded exactly when it finished.
+function computePlanBreakdown(rows: WithProgress[], phaseId: number): PlanDateBucket[] {
   const today = new Date()
   const byDate = new Map<string, { total: number; not_started: number; on_time: number; delay: number }>()
   for (const r of rows) {
-    const planDate = kind === 'fab' ? r.progress?.fab_plan_finish_date : r.progress?.erection_plan_finish_date
-    if (!planDate) continue
-    const actualDate = kind === 'fab' ? r.progress?.fab_actual_finish_date : r.progress?.erection_actual_finish_date
-    const started = kind === 'fab' ? computeFabPct(viewOf(r), stages) > 0 : (r.progress?.erected_pcs ?? 0) > 0
+    const planDate = r.view?.[phaseKey(phaseId, 'plan')]
+    if (!(planDate instanceof Date)) continue
+    const actualRaw = r.view?.[phaseKey(phaseId, 'actual')]
+    const actualDate = actualRaw instanceof Date ? actualRaw : null
+    const started = (r.states.phase_pct[phaseId] ?? 0) > 0
 
     const key = planDate.toISOString().slice(0, 10)
     const bucket = byDate.get(key) ?? { total: 0, not_started: 0, on_time: 0, delay: 0 }
@@ -764,54 +733,97 @@ function computePlanBreakdown(
     .map(([date, b]) => ({ date, ...b }))
 }
 
-// Three separate rollup numbers, deliberately no combined total (spec):
-// fab weighted by weight_kg (matches the Excel's own overall column),
-// load/erection by pieces (Σ/Σ, not averaged per-row).
-function rollup(rows: ({ weight_kg: unknown; qty: unknown } & WithProgress)[], stages: StageDef[]) {
+export interface PhaseRollup {
+  phase_id: number
+  pct: number
+  // kg stored on marks with no weight yet (waiting for the BOM weight), summed over this rollup's marks
+  // incl. BIM placeholder marks. Only kg-type phases, only when > 0; by_stage lets the UI name the kg stage.
+  held_kg?: number
+  held_by_stage?: { stage_id: number; kg: number }[]
+  basis: 'pcs' | 'weight'
+  plan_breakdown?: PlanDateBucket[] // only phases with dates
+}
+
+// Rollup per live phase: Σ(basis × mark %) / Σ basis, basis = pieces when every
+// active stage of the phase is pcs (whole-number %, Σ pcs / Σ qty like the old
+// Load / Erect %), otherwise weight_kg (2dp; null weight = 0, so a kg stage on
+// a mark with no weight adds nothing). `combined_pct` = equal average of the
+// phases with plan / actual dates on (null when none).
+type RollupRow = { weight_kg: unknown; qty: unknown } & WithProgress
+function rollup(rows: RollupRow[], config: PhaseDef[], heldRows: RollupRow[] = rows) {
   let totalWeight = 0
-  let weightedFab = 0
-  let weightedPayment = 0
   let totalQty = 0
-  let loadedPcs = 0
-  let erectedPcs = 0
+  const livePhases = config.filter(p => p.active && activeStages(p).length)
+  const num = new Map<number, number>(livePhases.map(p => [p.id, 0]))
+  const den = new Map<number, number>(livePhases.map(p => [p.id, 0]))
   const buckets = { notstart: 0, in_progress: 0, done: 0 }
   for (const r of rows) {
     const w = r.weight_kg != null ? Number(r.weight_kg) : 0
     totalWeight += w
-    const fab = computeFabPct(viewOf(r), stages)
-    weightedFab += w * fab
-    weightedPayment += w * (r.progress?.payment_status === 'Paid' ? 100 : 0)
     const q = effectiveQty(r.qty)
     totalQty += q
-    loadedPcs += Math.min(q, r.progress?.loaded_pcs ?? 0)
-    erectedPcs += Math.min(q, r.progress?.erected_pcs ?? 0)
-    const { status } = computeStatus(r.progress, r.qty, fab)
-    if (status === 'done') buckets.done++
-    else if (status === 'notstart') buckets.notstart++
+    const meta = { qty: r.qty, weightKg: r.weight_kg }
+    for (const p of livePhases) {
+      const byPcs = phaseBasisIsPcs(p)
+      const basis = byPcs ? q : w
+      // pcs: the exact share (no 2dp rounding of the mark's own %), so Σ pcs / Σ qty stays exact
+      const pct = byPcs ? phaseFraction(p.stages, r.view, meta) * 100 : r.states.phase_pct[p.id] ?? 0
+      num.set(p.id, num.get(p.id)! + basis * pct)
+      den.set(p.id, den.get(p.id)! + basis)
+    }
+    if (r.states.status === 'done') buckets.done++
+    else if (r.states.status === 'notstart') buckets.notstart++
     else buckets.in_progress++
   }
+  // Marks whose stored kg on some kg stage is above their weight (the weight arrived / changed after entry).
+  let kgOverCount = 0
+  const held = new Map<number, Map<number, number>>() // phase id -> stage id -> kg
+  for (const r of rows) {
+    const w = r.weight_kg != null ? Number(r.weight_kg) : 0
+    if (w > 0 && livePhases.some(p => activeStages(p).some(s => s.input_type === 'kg' && Number(r.view?.[stageKey(s.id)] ?? 0) > w))) kgOverCount++
+  }
+  for (const r of heldRows) {
+    if ((r.weight_kg != null ? Number(r.weight_kg) : 0) > 0) continue
+    for (const p of livePhases) for (const s of activeStages(p)) {
+      if (s.input_type !== 'kg') continue
+      const kg = Number(r.view?.[stageKey(s.id)] ?? 0)
+      if (kg > 0) { const m = held.get(p.id) ?? new Map<number, number>(); m.set(s.id, (m.get(s.id) ?? 0) + kg); held.set(p.id, m) }
+    }
+  }
+  const phases: PhaseRollup[] = livePhases.map(p => {
+    const byPcs = phaseBasisIsPcs(p)
+    const hm = held.get(p.id)
+    const byStage = hm ? [...hm.entries()].map(([stage_id, kg]) => ({ stage_id, kg: Math.round(kg * 1000) / 1000 })) : []
+    const raw = den.get(p.id)! > 0 ? num.get(p.id)! / den.get(p.id)! : 0
+    return {
+      phase_id: p.id,
+      pct: byPcs ? Math.round(raw) : Math.round(raw * 100) / 100,
+      basis: byPcs ? 'pcs' as const : 'weight' as const,
+      ...(byStage.length ? { held_kg: Math.round(byStage.reduce((a, b) => a + b.kg, 0) * 1000) / 1000, held_by_stage: byStage } : {}),
+      // Scoped to whatever `rows` this call received — a per-zone call gets a
+      // zone-scoped breakdown, the project-wide call (getOverview's `total`)
+      // gets a project-wide one, automatically, same as every field here.
+      ...(p.has_dates ? { plan_breakdown: computePlanBreakdown(rows, p.id) } : {}),
+    }
+  })
   return {
     assembly_count: rows.length,
     total_weight_kg: totalWeight,
-    fab_pct: totalWeight > 0 ? Math.round((weightedFab / totalWeight) * 100) / 100 : 0,
-    payment_pct: totalWeight > 0 ? Math.round((weightedPayment / totalWeight) * 100) / 100 : 0,
     total_qty: totalQty,
-    loaded_pcs: loadedPcs,
-    erected_pcs: erectedPcs,
-    load_pct: totalQty > 0 ? Math.round((loadedPcs / totalQty) * 100) : 0,
-    erect_pct: totalQty > 0 ? Math.round((erectedPcs / totalQty) * 100) : 0,
+    kg_over_count: kgOverCount,
+    phases,
+    combined_pct: combinedOf(livePhases.filter(p => p.has_dates).map(p => phases.find(x => x.phase_id === p.id)!.pct)),
     buckets,
-    // Scoped to whatever `rows` this call received — a per-zone call gets a
-    // zone-scoped breakdown, the project-wide call (getOverview's `total`)
-    // gets a project-wide one, automatically, same as every field above.
-    fab_plan_breakdown: computePlanBreakdown(rows, 'fab', stages),
-    erection_plan_breakdown: computePlanBreakdown(rows, 'erection', stages),
   }
 }
+
+const combinedOf = (pcts: number[]): number | null =>
+  pcts.length ? Math.round((pcts.reduce((a, b) => a + b, 0) / pcts.length) * 100) / 100 : null
 
 const SCHEDULE_MS_PER_DAY = 86400000
 
 export interface PhaseSchedule {
+  phase_id: number
   window_start: string | null // YYYY-MM-DD
   window_end: string | null
   // Raw day counts behind plan_pct, mirroring the client's own Excel layout
@@ -828,25 +840,23 @@ export interface PhaseSchedule {
 }
 
 export interface ScheduleProgress {
-  fab: PhaseSchedule
-  erection: PhaseSchedule
-  // Flat 50/50 split of the two phases' own plan_pct/actual_pct, not
-  // weight_kg-proportional — mirrors the client's own "Progress Overall"
-  // sheet formula: %Fab+Erection = (Fab% × 0.5) + (Erection% × 0.5). Plan
-  // is null unless BOTH phases have a valid window.
+  // One entry per active phase with dates, in phase order.
+  phases: PhaseSchedule[]
+  // Equal average of every active phase with plan / actual dates on
+  // — mirrors the client's own "Progress Overall" sheet ((Fab% × 0.5) + (Erection% × 0.5)
+  // for Standard). Plan is null unless EVERY one of those phases has a valid window.
   combined_plan_pct: number | null
   combined_actual_pct: number
 }
 
 // One phase's schedule window, approximated from the SPREAD of its own
 // per-assembly plan-finish dates (min → max) rather than a true start date
-// — neither fab_plan_finish_date nor erection_plan_finish_date has a
-// matching "start" field on bom_assembly_progress, and backfilling one
+// — a phase has no matching "start" field per assembly, and backfilling one
 // retroactively for every existing assembly isn't realistic. This mirrors
 // the already-accepted approximation for computePlanBreakdown's own dates:
 // good enough for a schedule-health glance, not a substitute for a real
 // start-date field if the team decides they need one later.
-function computePhaseSchedule(planDates: (Date | null)[], actualPct: number): PhaseSchedule {
+function computePhaseSchedule(phaseId: number, planDates: (Date | null)[], actualPct: number): PhaseSchedule {
   const valid = planDates.filter((d): d is Date => d != null)
   const windowStart = valid.length ? new Date(Math.min(...valid.map(d => d.getTime()))) : null
   const windowEnd = valid.length ? new Date(Math.max(...valid.map(d => d.getTime()))) : null
@@ -864,6 +874,7 @@ function computePhaseSchedule(planDates: (Date | null)[], actualPct: number): Ph
   }
 
   return {
+    phase_id: phaseId,
     window_start: windowStart ? windowStart.toISOString().slice(0, 10) : null,
     window_end: windowEnd ? windowEnd.toISOString().slice(0, 10) : null,
     total_days: totalDays,
@@ -874,26 +885,25 @@ function computePhaseSchedule(planDates: (Date | null)[], actualPct: number): Ph
 }
 
 // Project-wide schedule position vs actual, feeding the Overview tab's
-// Plan-vs-Actual card. Fab and erection each get their OWN window (see
-// computePhaseSchedule) — they are not the same span in reality (erection
+// Plan-vs-Actual card. Each dated phase gets its OWN window (see
+// computePhaseSchedule) — phases are not the same span in reality (erection
 // starts once enough of fabrication is done), so sharing one window would
-// misrepresent both. project_zone.target_start/end is a DIFFERENT, already
+// misrepresent them all. project_zone.target_start/end is a DIFFERENT, already
 // whole-zone concept used only by the per-zone delay-detection badge
 // (computeDelayInfo) — deliberately not reused here.
 function computeScheduleProgress(
-  rows: { progress: ProgressFields | null }[],
-  fabActualPct: number,
-  erectionActualPct: number,
+  rows: WithProgress[],
+  config: PhaseDef[],
+  rolled: PhaseRollup[],
 ): ScheduleProgress {
-  const fab = computePhaseSchedule(rows.map(r => r.progress?.fab_plan_finish_date ?? null), fabActualPct)
-  const erection = computePhaseSchedule(rows.map(r => r.progress?.erection_plan_finish_date ?? null), erectionActualPct)
-  const combinedPlanPct = fab.plan_pct !== null && erection.plan_pct !== null
-    ? Math.round((fab.plan_pct * 0.5 + erection.plan_pct * 0.5) * 100) / 100
-    : null
-
-  return {
-    fab, erection,
-    combined_plan_pct: combinedPlanPct,
-    combined_actual_pct: Math.round((fabActualPct * 0.5 + erectionActualPct * 0.5) * 100) / 100,
-  }
+  const dated = config.filter(p => p.active && activeStages(p).length && p.has_dates)
+  const phases = dated.map(p => computePhaseSchedule(
+    p.id,
+    rows.map(r => { const d = r.view?.[phaseKey(p.id, 'plan')]; return d instanceof Date ? d : null }),
+    rolled.find(x => x.phase_id === p.id)?.pct ?? 0,
+  ))
+  const counted = phases // every phase with dates
+  const plans = counted.map(ps => ps.plan_pct)
+  const combinedPlan = counted.length && plans.every((v): v is number => v !== null) ? combinedOf(plans) : null
+  return { phases, combined_plan_pct: combinedPlan, combined_actual_pct: combinedOf(counted.map(ps => ps.actual_pct)) ?? 0 }
 }

@@ -5,7 +5,7 @@ import { BomDiffService, slotAwareWhere } from './bom-diff.service'
 import { MoBomSyncService } from '../manufacturing-orders/mo-bom-sync.service'
 import { afterBomChange } from './after-bom-change'
 import { ProgressChangeLogService } from '../projects/progress-change-log.service'
-import { isStageField, loadProjectStages, readViews, translateLegacyKeys, writeView } from '../projects/progress-store'
+import { isConfigField, loadProjectConfig, loadProjectStages, readViews, translateLegacyKeys, writeView } from '../projects/progress-store'
 import { splitDisappeared, suggestAssemblies, suggestParts, type AsmRow, type PartRow } from '../mark-rename/rename-candidates'
 import { dataSetOf, paintSetEqual, PROGRESS_DEFAULTS, restoreProgress, revCarryOf, snapshotProgress, undoBlockReason, type Carried, type PaintSnap, type RenameDataSet, type Snapshot } from '../mark-rename/rename-carry'
 import type { RenameKind } from '../mark-rename/mark-alias'
@@ -279,12 +279,14 @@ export class MarkRenameService {
       const cur = (await readViews(tx, [newId])).get(newId) ?? null
       if (c.progress.created) {
         changes.push(...this.progressDiff.computeDiff(cur, { ...PROGRESS_DEFAULTS, ...zeroStagesOf(cur) }))
-        await tx.bom_assembly_progress.deleteMany({ where: { assembly_id: newId } })
+        await tx.bom_assembly_phase_date.deleteMany({ where: { assembly_id: newId } })
         await tx.bom_assembly_stage_progress.deleteMany({ where: { assembly_id: newId } })
       } else if (c.progress.before) {
         // A snapshot taken before 2026-12-08 names stages by their old column.
         const stages = await loadProjectStages(tx, projectId)
-        const before = { ...zeroStagesOf(cur), ...translateLegacyKeys(restoreProgress(c.progress.before), stages) }
+        const config = await loadProjectConfig(tx, projectId)
+        const weight = (await tx.bom_assembly.findUnique({ where: { id: newId }, select: { weight_kg: true } }))?.weight_kg
+        const before = { ...zeroStagesOf(cur), ...translateLegacyKeys(restoreProgress(c.progress.before), stages, { config, weightKg: weight }) }
         changes.push(...this.progressDiff.computeDiff(cur, before))
         await writeView(tx, newId, before, uid)
       }
@@ -333,6 +335,7 @@ export class MarkRenameService {
 
 // Every stage value a view holds, set to 0 — so a carry/undo leaves no
 // stage of the target behind that the source set doesn't have.
-function zeroStagesOf(view: Record<string, unknown> | null): Record<string, number> {
-  return Object.fromEntries(Object.keys(view ?? {}).filter(isStageField).map(k => [k, 0]))
+function zeroStagesOf(view: Record<string, unknown> | null): Record<string, number | null> {
+  // A number goes back to 0; a status value or a date to none.
+  return Object.fromEntries(Object.entries(view ?? {}).filter(([k]) => isConfigField(k)).map(([k, v]) => [k, typeof v === 'number' ? 0 : null]))
 }

@@ -11,7 +11,7 @@ import { ProjectProgressService, UpdateAssemblyProgressDto, BulkUpdateAssemblyPr
 import { ProgressExportService } from './progress-export.service'
 import { ProgressHistoryService } from './progress-history.service'
 import { ProgressImportService } from './progress-import.service'
-import { FabStagesService, type ApplyPresetDto } from './fab-stages.service'
+import { ProgressStagesService, type ApplyPresetDto } from './progress-stages.service'
 import { CreateProjectDto } from './dto/create-project.dto'
 import { UpdateProjectDto } from './dto/update-project.dto'
 import { QueryProjectDto } from './dto/query-project.dto'
@@ -33,7 +33,7 @@ export class ProjectsController {
     private readonly exportSvc: ProgressExportService,
     private readonly historySvc: ProgressHistoryService,
     private readonly importSvc: ProgressImportService,
-    private readonly fabStagesSvc: FabStagesService,
+    private readonly stagesSvc: ProgressStagesService,
   ) {}
 
   @Post()
@@ -55,35 +55,35 @@ export class ProjectsController {
   // Registered before the ':project_code' catch-alls out of caution;
   // segment counts differ so there is no actual conflict either way.
 
-  // Per-project fabrication stages (2026-12-08) — read by everyone who can
-  // see progress; changed only by admin / BCD applying a preset (option ข).
-  @Get(':project_code/fab-stages')
+  // Per-project progress stages (2026-12-14) — read by everyone who can see
+  // progress; changed only by admin / BCD applying a preset.
+  @Get(':project_code/progress-stages')
   @CustomerAccessible()
   @RequiresPermission('project-tracking', 'view')
-  @ApiOperation({ summary: "The project's fabrication stages (removed ones included) and whether the caller may edit them" })
-  async getFabStages(@Param('project_code') code: string, @CurrentUser() user: JwtPayload) {
-    return this.fabStagesSvc.list(code, await this.progressSvc.departmentOf(user.sub))
+  @ApiOperation({ summary: "The project's phases and stages (removed ones included), whether the caller may edit each phase / the config" })
+  async getProgressStages(@Param('project_code') code: string, @CurrentUser() user: JwtPayload) {
+    return this.stagesSvc.list(code, await this.progressSvc.departmentOf(user.sub))
   }
 
-  @Get(':project_code/fab-stages/history')
+  @Get(':project_code/progress-stages/history')
   @RequiresPermission('project-tracking', 'view')
-  @ApiOperation({ summary: 'Changes to the project stage list (apply preset, add, remove, …), newest first' })
-  getFabStageHistory(@Param('project_code') code: string) {
-    return this.fabStagesSvc.history(code)
+  @ApiOperation({ summary: 'Changes to the project phases / stages (apply preset, add, remove, …), newest first' })
+  getProgressStageHistory(@Param('project_code') code: string) {
+    return this.stagesSvc.history(code)
   }
 
-  @Post(':project_code/fab-stages/preview')
+  @Post(':project_code/progress-stages/preview')
   @RequiresPermission('project-tracking', 'view')
-  @ApiOperation({ summary: 'Marks at 100% today that applying a preset would drop below 100 — no writes' })
-  previewFabStages(@Param('project_code') code: string, @Body() dto: ApplyPresetDto) {
-    return this.fabStagesSvc.previewPreset(code, dto)
+  @ApiOperation({ summary: 'Marks at 100% today that applying a preset would drop below 100, per phase — no writes' })
+  previewProgressStages(@Param('project_code') code: string, @Body() dto: ApplyPresetDto) {
+    return this.stagesSvc.previewPreset(code, dto)
   }
 
-  @Put(':project_code/fab-stages')
+  @Post(':project_code/progress-stages/apply-preset')
   @RequiresPermission('project-tracking', 'update')
-  @ApiOperation({ summary: "Use a preset for this project: its stages replace the project's (same-name stages keep their data)" })
-  async applyFabPreset(@Param('project_code') code: string, @Body() dto: ApplyPresetDto, @CurrentUser() user: JwtPayload) {
-    return this.fabStagesSvc.applyPreset(code, dto, user.sub, await this.progressSvc.departmentOf(user.sub))
+  @ApiOperation({ summary: "Use a preset for this project: its phases and stages replace the project's (same-name ones keep their data)" })
+  async applyProgressPreset(@Param('project_code') code: string, @Body() dto: ApplyPresetDto, @CurrentUser() user: JwtPayload) {
+    return this.stagesSvc.applyPreset(code, dto, user.sub, await this.progressSvc.departmentOf(user.sub))
   }
 
   @Get(':project_code/progress/overview')
@@ -149,8 +149,18 @@ export class ProjectsController {
   @Get(':project_code/progress/history')
   @RequiresPermission('project-tracking', 'view')
   @ApiOperation({ summary: 'List every progress change batch (manual edit, bulk edit, import, rollback) for this project, newest first' })
-  getProgressHistory(@Param('project_code') code: string) {
-    return this.historySvc.listBatches(code)
+  getProgressHistory(
+    @Param('project_code') code: string,
+    @Query('phase_ids') phaseIds?: string, @Query('user_id') userId?: string, @Query('from') from?: string, @Query('to') to?: string,
+  ) {
+    return this.historySvc.listBatches(code, { phase_ids: phaseIds, user_id: userId, from, to })
+  }
+
+  @Get(':project_code/progress/history-users')
+  @RequiresPermission('project-tracking', 'view')
+  @ApiOperation({ summary: 'Users that appear in this project\'s progress history (History page user filter)' })
+  getProgressHistoryUsers(@Param('project_code') code: string) {
+    return this.historySvc.listUsers(code)
   }
 
   @Get(':project_code/progress/history/:batch_id')
@@ -158,6 +168,16 @@ export class ProjectsController {
   @ApiOperation({ summary: 'Field-level detail of one change batch' })
   getProgressHistoryBatch(@Param('project_code') code: string, @Param('batch_id', ParseIntPipe) batchId: number) {
     return this.historySvc.getBatchDetail(code, batchId)
+  }
+
+  @Get(':project_code/progress/assemblies/:assembly_id/history')
+  @RequiresPermission('project-tracking', 'view')
+  @ApiOperation({ summary: 'One mark\'s progress change history (field-level old → new per batch), newest first' })
+  getAssemblyProgressHistory(
+    @Param('project_code') code: string, @Param('assembly_id', ParseIntPipe) assemblyId: number,
+    @Query('phase_ids') phaseIds?: string, @Query('user_id') userId?: string, @Query('from') from?: string, @Query('to') to?: string,
+  ) {
+    return this.historySvc.getAssemblyHistory(code, assemblyId, { phase_ids: phaseIds, user_id: userId, from, to })
   }
 
   @Post(':project_code/progress/history/:batch_id/rollback')

@@ -1,31 +1,28 @@
 import { describe, it, expect } from 'vitest'
-import { editableGroups, lockedNotes } from './progressDepartments'
+import { canEditAnyPhase, editableByText, lockedNote } from './progressDepartments'
 
-describe('editableGroups', () => {
-  it.each([
-    ['BDP', ['fabrication', 'fab_dates']],
-    ['bsc', ['transport', 'transport_dates']],
-    [' BCD ', ['fabrication', 'fab_dates', 'payment', 'transport', 'transport_dates', 'erection', 'erection_dates']],
-    ['BTC', ['erection', 'erection_dates']],
-    ['admin', ['fabrication', 'fab_dates', 'payment', 'transport', 'transport_dates', 'erection', 'erection_dates']],
-    ['Admin', []],
-    ['BTE', []],
-    [undefined, []],
-  ])('%p → %p', (role, expected) => {
-    expect([...editableGroups(role)]).toEqual(expected)
+describe('editableByText', () => {
+  it('lists BCD first, then the phase departments', () => {
+    expect(editableByText({ departments: ['BDP'] })).toBe('BCD, BDP')
+    expect(editableByText({ departments: [] })).toBe('BCD')
+    expect(editableByText({ departments: ['BSC', 'BTC'] })).toBe('BCD, BSC, BTC')
   })
 })
 
-describe('lockedNotes', () => {
-  it('BCD (Project Control) sees no note on any section', () => {
-    expect(lockedNotes(editableGroups('BCD'), 'fabrication', 'fab_dates')).toEqual([])
-    expect(lockedNotes(editableGroups('BCD'), 'erection', 'erection_dates')).toEqual([])
+describe('lockedNote', () => {
+  it('no note when the user can edit the phase', () => {
+    expect(lockedNote({ departments: ['BDP'], can_edit: true })).toBeNull()
   })
-  it('BTE on Erection: both the work and the dates are locked', () => {
-    expect(lockedNotes(editableGroups('BTE'), 'erection', 'erection_dates'))
-      .toEqual(['Editable by BTC / BCD only', 'Dates: editable by BTC / BCD only'])
+  it('a locked phase names who can edit it, BCD first', () => {
+    expect(lockedNote({ departments: ['BTC'], can_edit: false })).toBe('Editable by BCD / BTC only')
+    expect(lockedNote({ departments: [], can_edit: false })).toBe('Editable by BCD only')
   })
-  it('owner sees no note on its own section', () => {
-    expect(lockedNotes(editableGroups('BSC'), 'transport', 'transport_dates')).toEqual([])
+})
+
+describe('canEditAnyPhase', () => {
+  it('true when at least one phase is editable', () => {
+    expect(canEditAnyPhase([{ can_edit: false }, { can_edit: true }])).toBe(true)
+    expect(canEditAnyPhase([{ can_edit: false }])).toBe(false)
+    expect(canEditAnyPhase([])).toBe(false)
   })
 })

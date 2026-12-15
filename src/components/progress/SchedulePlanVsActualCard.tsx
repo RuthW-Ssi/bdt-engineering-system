@@ -1,4 +1,4 @@
-import type { PhaseSchedule, ScheduleProgress } from '../../api/projectProgress'
+import type { PhaseSchedule, ProgressPhaseDef, ScheduleProgress } from '../../api/projectProgress'
 
 const mono: React.CSSProperties = { fontFamily: 'IBM Plex Mono, ui-monospace, monospace' }
 
@@ -69,27 +69,31 @@ function PhaseBlock({ label, phase }: { label: string; phase: PhaseSchedule }) {
   )
 }
 
-// Plan-vs-actual for Fab and Erection, each against its OWN schedule window
-// (a real project's erection window starts later than fab, not the same
-// span — see computeScheduleProgress's backend comment), plus a Combined
-// row blending both 50/50 (matching the client's own Excel formula).
+// Plan-vs-actual for every phase with dates, each against its OWN schedule
+// window (a real project's erection window starts later than fab, not the same
+// span — see computeScheduleProgress's backend comment), plus a Combined row:
+// the equal average of every phase with dates on (Fabrication + Transportation +
+// Erection for Standard).
 //
 // Bare content only — no card chrome, no own header. Lives as the 3rd tab
-// ("schedule") inside the same Fab/Erection Plan card both desktop
+// ("schedule") inside the same plan card both desktop
 // (ProjectProgress.tsx) and mobile (MobileProgressStatCards.tsx) already
 // have, rather than its own separate card, so the card's existing dot +
 // label + tab-switcher header is reused instead of duplicated. Plain inline
 // styles (not Tailwind) so it renders identically in both contexts.
-export function ScheduleTabBody({ schedule }: { schedule: ScheduleProgress }) {
+export function ScheduleTabBody({ schedule, phases }: { schedule: ScheduleProgress; phases: ProgressPhaseDef[] }) {
+  const counted = schedule.phases.map(ps => phases.find(p => p.id === ps.phase_id)?.name ?? 'Phase')
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-      <PhaseBlock label="Fabrication" phase={schedule.fab} />
-      <div style={{ borderTop: '1px solid #F0F0F0' }} />
-      <PhaseBlock label="Erection" phase={schedule.erection} />
-      <div style={{ borderTop: '1px solid #F0F0F0' }} />
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 6, overflowY: 'auto', minHeight: 0 }}>
+      {schedule.phases.map(ps => (
+        <div key={ps.phase_id} style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+          <PhaseBlock label={phases.find(p => p.id === ps.phase_id)?.name ?? 'Phase'} phase={ps} />
+          <div style={{ borderTop: '1px solid var(--color-chrome-100)' }} />
+        </div>
+      ))}
       <div>
         <div style={{ fontSize: 10.5, fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.03em', color: '#ABABAB', marginBottom: 3 }}>
-          Combined
+          Combined{counted.length ? <span style={{ fontWeight: 400, textTransform: 'none', letterSpacing: 0 }}> — {counted.join(' + ')}</span> : null}
         </div>
         <div style={{ display: 'flex', gap: 12, fontSize: 12.5 }}>
           {schedule.combined_plan_pct !== null && (
