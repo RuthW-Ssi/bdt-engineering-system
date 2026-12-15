@@ -1,14 +1,10 @@
 import { apiClient } from './client'
 
-// Phase-based statuses (Sprint 26) — furthest phase started. Shade encodes
+// A row's overall status: not started, in a phase (the furthest one with
+// progress, status_phase_id) or done (every active phase at 100%). Shade encodes
 // in-progress (light) vs phase-complete-and-waiting (dark) for the 3D view.
-export type ProgressStatus = 'notstart' | 'fabrication' | 'load' | 'erection' | 'done'
+export type ProgressStatus = 'notstart' | 'progress' | 'done'
 type ProgressShade = 'light' | 'dark'
-
-// The 4 independent, clickable filter pills — NOT a ladder like
-// ProgressStatus above. `load`'s internal key is unchanged; only its
-// display label became "Transportation" (see statusMeta.ts).
-export type PhaseKey = 'fabrication' | 'payment' | 'load' | 'erection'
 interface PhaseState { passed: boolean; shade: ProgressShade }
 
 // Fixed 3-value status matching the site team's own tracking sheet wording
@@ -21,59 +17,81 @@ export type PaymentStatus = (typeof PAYMENT_STATUSES)[number]
 // project's stage order; names/weights come from getFabStages.
 export type StageKey = `stage:${number}`
 export const isStageKey = (k: string): k is StageKey => /^stage:[1-9]\d*$/.test(k)
-type StageFields = { [stage: StageKey]: number }
+export type PhaseDateKey = `phase:${number}:plan` | `phase:${number}:actual`
+export const isPhaseDateKey = (k: string): k is PhaseDateKey => /^phase:[1-9]\d*:(plan|actual)$/.test(k)
+// A stage value: percent / pcs / kg as a number, a status stage as its value text.
+type StageFields = { [stage: StageKey]: number | string }
+type PhaseDateFields = { [key: PhaseDateKey]: string | null }
 
-export interface FabStageDef { id: number; name: string; weight: number; seq: number; active: boolean; legacy_key: string | null }
-export interface FabStagesResponse {
-  stages: FabStageDef[]
-  can_edit: boolean
-  // The preset the stages came from; changed_since_applied = the preset was edited after it was applied.
+export type InputType = 'pct' | 'pcs' | 'kg' | 'status'
+export interface ProgressStageDef {
+  id: number; name: string; input_type: InputType; weight: number; seq: number; active: boolean
+  status_values: string[]; status_done: string | null; legacy_key: string | null
+}
+export interface ProgressPhaseDef {
+  id: number; name: string; seq: number; active: boolean; has_dates: boolean
+  departments: string[]; legacy_key: string | null
+  color: string // #RRGGBB — the phase's colour in 3D, chips and pills
+  can_edit: boolean // the caller may edit this phase's values and dates (admin, BCD or a listed department)
+  stages: ProgressStageDef[]
+}
+export interface ProgressStagesResponse {
+  // The preset the config came from; changed_since_applied = the preset was edited after it was applied.
   preset: { id: number; name: string; changed_since_applied: boolean } | null
+  phases: ProgressPhaseDef[]
+  can_edit_config: boolean
 }
-export interface FabStageChange { id: number; action: string; stage: string | null; old: string | null; new: string | null; by: string; at: string }
-export interface FabStageInput { id?: number; name: string; weight: number }
-export interface FabStagesPreview { dropping: { mark: string; zone: string; from: number; to: number }[] }
+export interface FabStageChange { id: number; action: string; phase: string | null; stage: string | null; old: string | null; new: string | null; by: string; at: string }
+export interface ProgressDrop { phase: string; mark: string; zone: string; from: number; to: number }
+export interface ProgressStagesPreview { dropping: ProgressDrop[] }
 
-export async function getFabStages(projectCode: string): Promise<FabStagesResponse> {
-  return (await apiClient.get(`/projects/${projectCode}/fab-stages`)).data
+export async function getProgressStages(projectCode: string): Promise<ProgressStagesResponse> {
+  return (await apiClient.get(`/projects/${projectCode}/progress-stages`)).data
 }
-// A project's stages change only by applying a preset (2026-12-08, option ข).
-export async function previewFabPreset(projectCode: string, presetId: number): Promise<FabStagesPreview> {
-  return (await apiClient.post(`/projects/${projectCode}/fab-stages/preview`, { preset_id: presetId })).data
+// A project's phases and stages change only by applying a preset.
+export async function previewProgressPreset(projectCode: string, presetId: number): Promise<ProgressStagesPreview> {
+  return (await apiClient.post(`/projects/${projectCode}/progress-stages/preview`, { preset_id: presetId })).data
 }
-export async function applyFabPreset(projectCode: string, presetId: number): Promise<FabStageDef[]> {
-  return (await apiClient.put(`/projects/${projectCode}/fab-stages`, { preset_id: presetId })).data
+export async function applyProgressPreset(projectCode: string, presetId: number): Promise<ProgressStagesResponse> {
+  return (await apiClient.post(`/projects/${projectCode}/progress-stages/apply-preset`, { preset_id: presetId })).data
 }
 export async function getFabStageHistory(projectCode: string): Promise<FabStageChange[]> {
-  return (await apiClient.get(`/projects/${projectCode}/fab-stages/history`)).data
+  return (await apiClient.get(`/projects/${projectCode}/progress-stages/history`)).data
 }
 
+export interface PresetStage { name: string; input_type: InputType; weight: number; seq: number; status_values: string[]; status_done: string | null }
+export interface PresetPhase { name: string; seq: number; has_dates: boolean; departments: string[]; legacy_key: string | null; color: string; stages: PresetStage[] }
 // `projects` = codes of the projects using this preset; saving the preset updates them all.
-export interface FabPreset { id: number; name: string; items: { name: string; weight: number; seq: number }[]; used_by: number; projects: string[] }
-export interface FabPresetUpdatePreview {
-  projects: { code: string; dropping: { mark: string; zone: string; from: number; to: number }[]; added: string[]; hidden: string[]; renamed: { from: string; to: string }[] }[]
+export interface ProgressPreset { id: number; name: string; phases: PresetPhase[]; used_by: number; projects: string[] }
+export interface PresetUpdatePreview {
+  projects: {
+    code: string; dropping: ProgressDrop[]
+    phases_added: string[]; phases_removed: string[]; stages_added: string[]; stages_hidden: string[]
+  }[]
 }
-export interface FabPresetsResponse { presets: FabPreset[]; can_edit: boolean }
-// `from` = the stage's name before this edit (a rename keeps each project's progress).
-export interface FabPresetInput { name: string; items: { name: string; weight: number; from?: string }[] }
+export interface ProgressPresetsResponse { presets: ProgressPreset[]; can_edit: boolean }
+// `from` = the phase / stage name before this edit (a rename keeps each project's values).
+export interface PresetInputStage { name: string; input_type: InputType; weight: number; status_values: string[]; status_done: string | null; from?: string }
+export interface PresetInputPhase { name: string; has_dates: boolean; departments: string[]; legacy_key: string | null; color: string; from?: string; stages: PresetInputStage[] }
+export interface ProgressPresetInput { name: string; phases: PresetInputPhase[] }
 
-export async function getFabPresets(): Promise<FabPresetsResponse> {
-  return (await apiClient.get('/fab-stage-presets')).data
+export async function getProgressPresets(): Promise<ProgressPresetsResponse> {
+  return (await apiClient.get('/progress-presets')).data
 }
-export async function createFabPreset(body: FabPresetInput): Promise<FabPreset> {
-  return (await apiClient.post('/fab-stage-presets', body)).data
+export async function createProgressPreset(body: ProgressPresetInput): Promise<ProgressPreset> {
+  return (await apiClient.post('/progress-presets', body)).data
 }
-export async function previewFabPresetUpdate(id: number, body: FabPresetInput): Promise<FabPresetUpdatePreview> {
-  return (await apiClient.post(`/fab-stage-presets/${id}/preview`, body)).data
+export async function previewProgressPresetUpdate(id: number, body: ProgressPresetInput): Promise<PresetUpdatePreview> {
+  return (await apiClient.post(`/progress-presets/${id}/preview`, body)).data
 }
-export async function updateFabPreset(id: number, body: FabPresetInput): Promise<FabPreset> {
-  return (await apiClient.put(`/fab-stage-presets/${id}`, body)).data
+export async function updateProgressPreset(id: number, body: ProgressPresetInput): Promise<ProgressPreset> {
+  return (await apiClient.put(`/progress-presets/${id}`, body)).data
 }
-export async function deleteFabPreset(id: number): Promise<{ deleted: true }> {
-  return (await apiClient.delete(`/fab-stage-presets/${id}`)).data
+export async function deleteProgressPreset(id: number): Promise<{ deleted: true }> {
+  return (await apiClient.delete(`/progress-presets/${id}`)).data
 }
 
-export interface ProgressZoneRow extends StageFields {
+export interface ProgressZoneRow extends StageFields, PhaseDateFields {
   assembly_id: number
   mark: string
   // Only present on project-wide rows (getProgressProjectRows) — a
@@ -93,26 +111,16 @@ export interface ProgressZoneRow extends StageFields {
   stale: boolean
   weight_kg: number | null
   qty: number | null
-  fab_plan_finish_date: string | null
-  fab_actual_finish_date: string | null
-  plan_load_date: string | null
-  actual_load_date: string | null
-  loaded_pcs: number
-  erected_pcs: number
-  erection_plan_finish_date: string | null
-  erection_actual_finish_date: string | null
-  payment_status: PaymentStatus
-  // Four separate numbers, deliberately no combined total (spec) —
-  // fab/payment weighted by weight_kg, load/erect by pieces of qty.
-  fab_pct: number
-  load_pct: number
-  erect_pct: number
-  payment_pct: number
+  // Each active phase's % for this mark (2dp); a phase with no active stages is absent.
+  // null = the phase has a kg stage and this mark has no weight yet (its % waits for the BOM weight).
+  phase_pct: Record<number, number | null>
+  // Stored kg above the mark's weight, per stage id: how many kg over (kept as typed, for BCD to fix).
+  kg_over: Record<number, number>
+  // Independent per-phase pass/shade (phase id) — feeds the filter pills; a phase is passed once its % is above 0.
+  phases: Record<number, PhaseState>
   status: ProgressStatus
+  status_phase_id: number | null
   shade: ProgressShade
-  // Independent per-phase pass/shade — feeds the 4 filter pills. Distinct
-  // from status/shade above (the sequential baseline ladder).
-  phases: Record<PhaseKey, PhaseState>
 }
 
 interface ProgressBuckets {
@@ -133,21 +141,27 @@ export interface PlanDateBucket {
   delay: number
 }
 
+export interface ProgressPhaseRollup {
+  phase_id: number
+  pct: number
+  basis: 'pcs' | 'weight'
+  // kg stored on marks still waiting for a BOM weight (incl. BIM placeholder marks); kg phases only, only when > 0.
+  held_kg?: number
+  held_by_stage?: { stage_id: number; kg: number }[]
+  // Only phases with dates. Scoped to whatever this rollup covers — a zone entry's
+  // breakdown only counts that zone's assemblies, the project `total` covers all of them.
+  plan_breakdown?: PlanDateBucket[]
+}
+
 export interface ProgressRollupTotals {
   assembly_count: number
   total_weight_kg: number
-  fab_pct: number
-  payment_pct: number
   total_qty: number
-  loaded_pcs: number
-  erected_pcs: number
-  load_pct: number
-  erect_pct: number
+  kg_over_count?: number // marks whose stored kg is above their weight (absent for customers)
+  phases: ProgressPhaseRollup[]
+  // Equal average of the phases with plan / actual dates on; null when none has.
+  combined_pct: number | null
   buckets: ProgressBuckets
-  // Scoped to whatever this rollup covers — a zone entry's breakdown only
-  // counts that zone's assemblies, the project `total` covers all of them.
-  fab_plan_breakdown: PlanDateBucket[]
-  erection_plan_breakdown: PlanDateBucket[]
 }
 
 export interface ProgressZoneRollup extends ProgressRollupTotals {
@@ -164,6 +178,7 @@ export interface ProgressZoneRollup extends ProgressRollupTotals {
 // the same real span; window_start/end null means no assembly has that
 // phase's plan date set at all.
 export interface PhaseSchedule {
+  phase_id: number
   window_start: string | null // YYYY-MM-DD
   window_end: string | null
   total_days: number | null
@@ -173,8 +188,7 @@ export interface PhaseSchedule {
 }
 
 export interface ScheduleProgress {
-  fab: PhaseSchedule
-  erection: PhaseSchedule
+  phases: PhaseSchedule[] // one per active phase with dates, in phase order
   combined_plan_pct: number | null
   combined_actual_pct: number
 }
@@ -203,11 +217,9 @@ interface ProgressPositionMark {
   assembly_id: number | null
   mark: string
   count: number // BIM instance count at this position (or full qty, for `unmatched`)
-  fab_pct: number | null
-  load_pct: number | null
-  erect_pct: number | null
-  payment_pct: number | null
+  phase_pct: Record<number, number | null> | null
   status: ProgressStatus | null
+  status_phase_id: number | null
   shade: ProgressShade | null
 }
 
@@ -233,16 +245,7 @@ export interface BimMatchResult {
 
 // Partial update — omitted fields stay unchanged, explicit null clears a
 // date. Percents clamp server-side to 0..100, pcs to the assembly's qty.
-export interface UpdateAssemblyProgressPayload extends Partial<StageFields> {
-  fab_plan_finish_date?: string | null
-  fab_actual_finish_date?: string | null
-  plan_load_date?: string | null
-  actual_load_date?: string | null
-  loaded_pcs?: number
-  erected_pcs?: number
-  erection_plan_finish_date?: string | null
-  erection_actual_finish_date?: string | null
-  payment_status?: PaymentStatus
+export interface UpdateAssemblyProgressPayload extends Partial<StageFields>, Partial<PhaseDateFields> {
 }
 
 // Bulk applies ONE payload to rows whose qty differ — loaded_pcs/erected_pcs
@@ -322,7 +325,7 @@ export async function bulkUpdateAssemblyProgress(
 // is intentionally `string` here (not the backend's stricter AuditableField
 // union): this is a display-only shape, no reason to duplicate that union
 // across the API boundary.
-export interface ProgressImportChange { zone: string; mark: string; field: string; old: unknown; new: unknown }
+export interface ProgressImportChange { zone: string; mark: string; field: string; old: unknown; new: unknown; label?: string | null; unit?: string | null }
 
 // Blob download — apiClient's Bearer-token interceptor is the only auth
 // path in this app, so a plain <a href> to the endpoint wouldn't carry it;
@@ -356,12 +359,38 @@ export interface ProgressHistoryBatchDetail extends ProgressHistoryBatch {
 export interface ProgressRollbackConflict { mark: string; field: string; changedBy: string; changedAt: string }
 export interface ProgressRollbackResult { conflicts: ProgressRollbackConflict[]; newBatchId: number | null }
 
-export async function getProgressHistory(projectCode: string): Promise<ProgressHistoryBatch[]> {
-  return (await apiClient.get(`/projects/${projectCode}/progress/history`)).data
+// Optional history filters (also kept in the History page URL).
+export interface ProgressHistoryFilters { phase_ids?: number[]; user_id?: number | null; from?: string; to?: string }
+const historyParams = (f?: ProgressHistoryFilters) => ({
+  phase_ids: f?.phase_ids?.length ? f.phase_ids.join(',') : undefined,
+  user_id: f?.user_id ?? undefined, from: f?.from || undefined, to: f?.to || undefined,
+})
+
+export async function getProgressHistory(projectCode: string, filters?: ProgressHistoryFilters): Promise<ProgressHistoryBatch[]> {
+  return (await apiClient.get(`/projects/${projectCode}/progress/history`, { params: historyParams(filters) })).data
+}
+
+export async function getProgressHistoryUsers(projectCode: string): Promise<{ id: number; name: string }[]> {
+  return (await apiClient.get(`/projects/${projectCode}/progress/history-users`)).data
 }
 
 export async function getProgressHistoryBatch(projectCode: string, batchId: number): Promise<ProgressHistoryBatchDetail> {
   return (await apiClient.get(`/projects/${projectCode}/progress/history/${batchId}`)).data
+}
+
+// One mark's own history (Progress page, per-mark history button).
+export interface AssemblyHistoryBatch {
+  batchId: number
+  source: ProgressHistoryBatch['source']
+  fileName: string | null
+  rolledBackBatchId: number | null
+  createdBy: string
+  createdAt: string
+  changes: { field: string; label: string | null; unit: string | null; old: string | null; new: string | null }[]
+}
+
+export async function getAssemblyProgressHistory(projectCode: string, assemblyId: number, filters?: ProgressHistoryFilters): Promise<AssemblyHistoryBatch[]> {
+  return (await apiClient.get(`/projects/${projectCode}/progress/assemblies/${assemblyId}/history`, { params: historyParams(filters) })).data
 }
 
 export async function rollbackProgressBatch(projectCode: string, batchId: number, force: boolean): Promise<ProgressRollbackResult> {

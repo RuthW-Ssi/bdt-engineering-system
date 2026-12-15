@@ -1,38 +1,17 @@
-// Which department may edit which progress field group. Display only — the
-// backend enforces the same map (backend/src/modules/projects/
-// progress-department.ts); keep the two in sync. Department = user.role;
-// "admin" edits everything, any other department is view-only.
-//   2026-09-29: per-section owners, remapped the same day (Payment = BCD,
-//   Transport = BSC, Erection = BTC).
-//   2026-09-30: each section's Plan/Actual dates became their own group,
-//   editable by the section owner AND BCD.
-//   2026-12-03: BCD (Project Control) edits every group.
-export type ProgressGroupKey =
-  | 'fabrication' | 'fab_dates' | 'payment' | 'transport' | 'transport_dates' | 'erection' | 'erection_dates'
+import type { ProgressPhaseDef } from '../api/projectProgress'
 
-export const GROUP_DEPARTMENTS: Record<ProgressGroupKey, string[]> = {
-  fabrication: ['BDP', 'BCD'],
-  fab_dates: ['BDP', 'BCD'],
-  payment: ['BCD'],
-  transport: ['BSC', 'BCD'],
-  transport_dates: ['BSC', 'BCD'],
-  erection: ['BTC', 'BCD'],
-  erection_dates: ['BTC', 'BCD'],
+// Which department may edit a phase comes from the API (`can_edit` on each
+// phase, backend canEditPhase: admin, BCD, or a department the phase lists).
+// This file only words it for the screen (2026-12-14, was GROUP_DEPARTMENTS).
+
+// "BCD, BDP" — BCD always edits, so it is always listed first.
+export const editableByText = (phase: Pick<ProgressPhaseDef, 'departments'>) => ['BCD', ...phase.departments].join(', ')
+
+// Note shown next to a phase header when the user can't edit that phase
+// (rendered with a trailing red "*"), null when they can.
+export function lockedNote(phase: Pick<ProgressPhaseDef, 'departments' | 'can_edit'>): string | null {
+  return phase.can_edit ? null : `Editable by ${['BCD', ...phase.departments].join(' / ')} only`
 }
 
-export function editableGroups(role: string | null | undefined): Set<ProgressGroupKey> {
-  const keys = Object.keys(GROUP_DEPARTMENTS) as ProgressGroupKey[]
-  if (role === 'admin') return new Set(keys) // exact, same as the backend/guard
-  const r = (role ?? '').trim().toUpperCase()
-  return new Set(keys.filter(k => GROUP_DEPARTMENTS[k].includes(r)))
-}
-
-// Notes shown next to a section header, one per group the user can't edit
-// (each rendered with a trailing red "*"). `main` is the section's own work;
-// `dates` its Plan/Actual dates group, if it has one.
-export function lockedNotes(can: Set<ProgressGroupKey>, main: ProgressGroupKey, dates?: ProgressGroupKey): string[] {
-  const notes: string[] = []
-  if (!can.has(main)) notes.push(`Editable by ${GROUP_DEPARTMENTS[main].join(' / ')} only`)
-  if (dates && !can.has(dates)) notes.push(`Dates: editable by ${GROUP_DEPARTMENTS[dates].join(' / ')} only`)
-  return notes
-}
+// Save / Apply is worth showing when at least one phase is editable.
+export const canEditAnyPhase = (phases: Pick<ProgressPhaseDef, 'can_edit'>[]) => phases.some(p => p.can_edit)

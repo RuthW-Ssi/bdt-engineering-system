@@ -1,22 +1,22 @@
 import { dataSetOf, paintSetEqual, restoreProgress, revCarryOf, snapshotProgress, undoBlockReason } from './rename-carry'
 
 describe('rename-carry', () => {
-  it('snapshot → restore round-trips dates and numbers exactly', () => {
-    const row = { 'stage:1': 50, 'stage:2': 0,
-      fab_plan_finish_date: new Date('2026-10-30T00:00:00.000Z'), fab_actual_finish_date: null, plan_load_date: null, actual_load_date: null,
-      loaded_pcs: 2, erected_pcs: 0, erection_plan_finish_date: null, erection_actual_finish_date: null, payment_status: 'Not Disbursed', write_uid: 9 }
+  it('snapshot → restore round-trips dates, numbers and status text exactly', () => {
+    const row = { 'stage:1': 50, 'stage:2': 0, 'stage:3': 12.5, 'stage:4': 'Done',
+      'phase:1:plan': new Date('2026-10-30T00:00:00.000Z'), 'phase:1:actual': null, write_uid: 9 }
     const snap = snapshotProgress(row)
-    expect(snap.fab_plan_finish_date).toBe('2026-10-30T00:00:00.000Z')
+    expect(snap['phase:1:plan']).toBe('2026-10-30T00:00:00.000Z')
     expect(snap).not.toHaveProperty('write_uid')
     const back = restoreProgress(JSON.parse(JSON.stringify(snap)))
-    expect(back.fab_plan_finish_date).toEqual(new Date('2026-10-30T00:00:00.000Z'))
-    expect([back['stage:1'], back['stage:2'], back.loaded_pcs, back.payment_status]).toEqual([50, 0, 2, 'Not Disbursed'])
+    expect(back['phase:1:plan']).toEqual(new Date('2026-10-30T00:00:00.000Z'))
+    expect(back['phase:1:actual']).toBeNull()
+    expect([back['stage:1'], back['stage:2'], back['stage:3'], back['stage:4']]).toEqual([50, 0, 12.5, 'Done'])
   })
 
   it('dataSetOf lists only what differs from "not started", null when nothing', () => {
     expect(dataSetOf(null, [])).toBeNull()
-    expect(dataSetOf({ 'stage:1': 0, payment_status: 'Not Disbursed', loaded_pcs: 0 }, [])).toBeNull()
-    expect(dataSetOf({ 'stage:1': 50, payment_status: 'Not Disbursed' }, [{ paint_type: 'primer', layers: 2, material: { name: 'Zinc' } }])).toEqual({
+    expect(dataSetOf({ 'stage:1': 0, 'stage:2': 0, 'phase:1:plan': null }, [])).toBeNull()
+    expect(dataSetOf({ 'stage:1': 50, 'stage:2': 0 }, [{ paint_type: 'primer', layers: 2, material: { name: 'Zinc' } }])).toEqual({
       progress: [{ field: 'stage:1', value: 50 }],
       paint: [{ paint_type: 'primer', material: 'Zinc', layers: 2 }],
     })

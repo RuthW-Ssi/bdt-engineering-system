@@ -29,7 +29,7 @@ function blockingSections(res: ProgressImportResult): { title: string; lines: st
   }
   return [
     { title: 'Sheets that match no zone (renamed, or the zone was removed) — rename back to the exported name', lines: r.unknownSheets },
-    { title: 'Values out of range', lines: r.outOfRangeCells.map(c => `${c.zone} / ${c.mark} · ${fieldLabel(c.field)} = ${show(c.rawValue)} (${c.reason})`) },
+    { title: 'Values out of range, or not one of the allowed status values', lines: r.outOfRangeCells.map(c => `${c.zone} / ${c.mark} · ${fieldLabel(c.field)} = ${show(c.rawValue)} (${c.reason})`) },
     { title: 'Marks not found in this zone', lines: r.unmatchedMarks.map(m => `${m.zone} / ${m.mark}`) },
     { title: 'Marks on more than one row', lines: r.duplicateMarks.map(d => `${d.zone} / ${d.mark} · rows ${d.rows.join(', ')}`) },
     { title: 'Read-only cells that differ from the system (row shifted or copied from another row?)', lines: r.mismatchedCells.map(c => `${c.zone} / ${c.mark} · ${c.column}: file ${show(c.fileValue)}, system ${show(c.systemValue)}`) },

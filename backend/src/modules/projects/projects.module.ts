@@ -5,19 +5,19 @@ import { ProgressChangeLogService } from './progress-change-log.service'
 import { ProgressExportService } from './progress-export.service'
 import { ProgressImportService } from './progress-import.service'
 import { ProgressHistoryService } from './progress-history.service'
-import { FabStagesService } from './fab-stages.service'
-import { FabPresetsService } from './fab-presets.service'
-import { FabPresetsController } from './fab-presets.controller'
+import { ProgressStagesService } from './progress-stages.service'
+import { ProgressPresetsService } from './progress-presets.service'
+import { ProgressPresetsController } from './progress-presets.controller'
 import { ProgressPlaceholderService } from './project-progress-placeholder.service'
 import { ProjectsController } from './projects.controller'
 import { MailModule } from '../mail/mail.module'
 
 @Module({
   imports: [MailModule],
-  controllers: [ProjectsController, FabPresetsController],
+  controllers: [ProjectsController, ProgressPresetsController],
   providers: [
     ProjectsService, ProjectProgressService, ProgressChangeLogService,
-    ProgressExportService, ProgressImportService, ProgressHistoryService, ProgressPlaceholderService, FabStagesService, FabPresetsService,
+    ProgressExportService, ProgressImportService, ProgressHistoryService, ProgressPlaceholderService, ProgressStagesService, ProgressPresetsService,
   ],
   exports: [ProjectsService, ProgressPlaceholderService],
 })

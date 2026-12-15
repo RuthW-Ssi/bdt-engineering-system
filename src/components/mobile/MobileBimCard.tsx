@@ -3,11 +3,12 @@ import { Loader2, Cuboid as CuboidIcon, FileText, Maximize2, Minimize2, SlidersH
 import { BimViewport } from '../bim/BimViewport'
 import type { BimSelection } from '../bim/BimViewport'
 import { useBimViewerToken } from '../../hooks/useBim'
-import { PHASE_ORDER, PHASE_META, PHASE_PCT_KEY, defaultPhaseColor } from '../progress/statusMeta'
+import { defaultPhaseColor, livePhaseList, phaseColorOf, rolledPct } from '../progress/statusMeta'
+import { useProgressStages } from '../../hooks/useProjectProgress'
 import { MobileProgressSheet } from './MobileProgressSheet'
 import { MobileDrawingSheet } from './MobileDrawingSheet'
 import { useIsCustomer } from '../../hooks/useIsCustomer'
-import type { BimMatchResult, ProgressZoneRow, ProgressRollupTotals, PhaseKey } from '../../api/projectProgress'
+import type { BimMatchResult, ProgressZoneRow, ProgressRollupTotals } from '../../api/projectProgress'
 
 // View-only mirror of desktop ProjectProgress.tsx's base (non-isolate) 3D
 // coloring — every matched assembly gets defaultPhaseColor's baseline color,
@@ -49,7 +50,9 @@ export function MobileBimCard({ projectCode, bimMatch, rows, zoneLabel, showPhas
   const [selected, setSelected] = useState<{ row: ProgressZoneRow; zone?: string } | null>(null)
   const [sheetOpen, setSheetOpen] = useState(false)
   const [drawingSheetOpen, setDrawingSheetOpen] = useState(false)
-  const [activePhase, setActivePhase] = useState<PhaseKey | null>(null)
+  const phases = useProgressStages(projectCode).data?.phases
+  const livePhases = useMemo(() => livePhaseList(phases ?? []), [phases])
+  const [activePhase, setActivePhase] = useState<number | null>(null)
 
   const matchByAssembly = useMemo(
     () => new Map((bimMatch?.matches ?? []).map(m => [m.assembly_id, m])),
@@ -68,11 +71,11 @@ export function MobileBimCard({ projectCode, bimMatch, rows, zoneLabel, showPhas
     for (const r of rows ?? []) {
       const match = matchByAssembly.get(r.assembly_id)
       if (!match) continue
-      const color = defaultPhaseColor(r)
+      const color = defaultPhaseColor(r, livePhases)
       for (const g of match.global_ids) map.set(g, color)
     }
     return map
-  }, [rows, matchByAssembly])
+  }, [rows, matchByAssembly, livePhases])
 
   // Same recolor-only isolate as desktop's highlightColorMap — nothing
   // hidden, the whole model stays visible. A phase-passed element keeps/gets
@@ -84,18 +87,19 @@ export function MobileBimCard({ projectCode, bimMatch, rows, zoneLabel, showPhas
     for (const r of rows ?? []) {
       const match = matchByAssembly.get(r.assembly_id)
       if (!match) continue
-      const phase = r.phases[activePhase]
-      const color = phase.passed ? PHASE_META[activePhase][phase.shade] : DIMMED_GRAY
+      const state = r.phases?.[activePhase]
+      const ph = livePhases.find(p => p.id === activePhase)
+      const color = state?.passed && ph ? phaseColorOf(ph, state.shade) : DIMMED_GRAY
       for (const g of match.global_ids) map.set(g, color)
     }
     return map
-  }, [rows, matchByAssembly, activePhase, statusColorMap])
+  }, [rows, matchByAssembly, activePhase, statusColorMap, livePhases])
 
   const phaseCounts = useMemo(() => {
-    const counts = Object.fromEntries(PHASE_ORDER.map(p => [p, 0])) as Record<PhaseKey, number>
-    for (const r of rows ?? []) for (const p of PHASE_ORDER) if (r.phases[p].passed) counts[p]++
+    const counts: Record<number, number> = Object.fromEntries(livePhases.map(p => [p.id, 0]))
+    for (const r of rows ?? []) for (const p of livePhases) if (r.phases?.[p.id]?.passed) counts[p.id]++
     return counts
-  }, [rows])
+  }, [rows, livePhases])
 
   const handleSelect = (selection: BimSelection | null) => {
     if (!selection) { setSelected(null); return }
@@ -196,7 +200,7 @@ export function MobileBimCard({ projectCode, bimMatch, rows, zoneLabel, showPhas
             className="flex-shrink-0 mt-3 bg-white border border-chrome-100 rounded-xl px-2.5 py-2"
             style={expanded ? { marginLeft: 12, marginRight: 12, marginBottom: 'calc(env(safe-area-inset-bottom) + 12px)' } : undefined}
           >
-            {/* overflow-x-auto, not flex-wrap — 4 pills (the longest label,
+            {/* overflow-x-auto, not flex-wrap — the phase pills (the longest label,
                 "Material Payment", alone) don't reliably fit one row's
                 width on every phone even at this compact size, and
                 wrapping to 2 rows ate too much of the already-small 3D
@@ -204,15 +208,14 @@ export function MobileBimCard({ projectCode, bimMatch, rows, zoneLabel, showPhas
                 single scrollable row guarantees one row on any width
                 instead of trying to out-guess every device's viewport. */}
             <div className="flex items-center gap-1 overflow-x-auto no-scrollbar">
-            {PHASE_ORDER.map(p => {
-              const meta = PHASE_META[p]
-              const active = activePhase === p
-              const pct = overviewTotals ? overviewTotals[PHASE_PCT_KEY[p]] : 0
-              const badgeColor = meta[pct >= 100 ? 'dark' : 'light']
+            {livePhases.map(p => {
+              const active = activePhase === p.id
+              const pct = rolledPct(overviewTotals, p.id)
+              const badgeColor = phaseColorOf(p, pct >= 100 ? 'dark' : 'light')
               return (
                 <button
-                  key={p}
-                  onClick={() => setActivePhase(prev => (prev === p ? null : p))}
+                  key={p.id}
+                  onClick={() => setActivePhase(prev => (prev === p.id ? null : p.id))}
                   aria-pressed={active}
                   className="inline-flex items-center gap-1.5 flex-shrink-0 rounded-full px-2 py-1 text-[10.5px] font-semibold whitespace-nowrap"
                   style={{
@@ -222,8 +225,8 @@ export function MobileBimCard({ projectCode, bimMatch, rows, zoneLabel, showPhas
                   }}
                 >
                   <span className="w-1.5 h-1.5 rounded-full flex-shrink-0" style={{ background: active ? 'white' : badgeColor }} />
-                  {meta.label}
-                  <span className="font-mono text-[9.5px] opacity-75">{phaseCounts[p]}</span>
+                  {p.name}
+                  <span className="font-mono text-[9.5px] opacity-75">{phaseCounts[p.id] ?? 0}</span>
                 </button>
               )
             })}

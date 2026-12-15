@@ -1,5 +1,4 @@
-import { AUDITABLE_FIELDS } from '../projects/progress-change-log.service'
-import { isStageField } from '../projects/progress-store'
+import { isConfigField, isPhaseField } from '../projects/progress-store'
 
 // What pairing copies (Project Progress + paint) and what it overwrote, so undo
 // is exact (2026-10-21, spec open item 2: snapshot = yes).
@@ -12,15 +11,13 @@ export interface PaintSnap { paint_type: string; material_id: number | null; lay
 export interface Carried { keep: 'old' | 'new'; progress?: { created: boolean; before: Snapshot | null }; paint?: { created_ids: number[]; before: PaintSnap[]; after: PaintSnap[] }; rev?: { before: number; before_source: string | null; after: number } }
 export interface RenameDataSet { progress: { field: string; value: string | number }[]; paint: { paint_type: string; material: string | null; layers: number }[] }
 
-const DATE_FIELDS = new Set(['fab_plan_finish_date', 'fab_actual_finish_date', 'plan_load_date', 'actual_load_date', 'erection_plan_finish_date', 'erection_actual_finish_date'])
-/** A progress row nobody has touched (same defaults as the table). */
-export const PROGRESS_DEFAULTS: Record<string, unknown> = Object.fromEntries(
-  AUDITABLE_FIELDS.map(f => [f, f === 'payment_status' ? 'Not Disbursed' : DATE_FIELDS.has(f) ? null : 0]),
-)
-const isDefault = (f: string, v: unknown) => v == null || (f === 'payment_status' ? v === 'Not Disbursed' : !DATE_FIELDS.has(f) && Number(v) === 0)
+/** A progress view nobody has touched has no fixed defaults any more (2026-12-14): a missing key IS the default. */
+export const PROGRESS_DEFAULTS: Record<string, unknown> = {}
+// A stage at 0 / no date is untouched; a status value always counts as data.
+const isDefault = (f: string, v: unknown) => v == null || (!isPhaseField(f) && typeof v !== 'string' && Number(v) === 0)
 
-// Fixed fields + every fab stage value (`stage:<id>`) the view holds.
-const fieldsOf = (row: Record<string, unknown>) => [...Object.keys(row).filter(isStageField), ...AUDITABLE_FIELDS]
+// Every stage value (`stage:<id>`) and phase date (`phase:<id>:plan|actual`) the view holds.
+const fieldsOf = (row: Record<string, unknown>) => Object.keys(row).filter(isConfigField)
 
 export function snapshotProgress(row: Record<string, unknown>): Snapshot {
   const out: Snapshot = {}
@@ -32,7 +29,7 @@ export function snapshotProgress(row: Record<string, unknown>): Snapshot {
 }
 
 export function restoreProgress(s: Snapshot): Record<string, unknown> {
-  return Object.fromEntries(Object.entries(s).map(([f, v]) => [f, v != null && DATE_FIELDS.has(f) ? new Date(String(v)) : v]))
+  return Object.fromEntries(Object.entries(s).map(([f, v]) => [f, v != null && isPhaseField(f) ? new Date(String(v)) : v]))
 }
 
 export function dataSetOf(progress: Record<string, unknown> | null, paint: { paint_type: string; layers: number; material: { name: string } | null }[]): RenameDataSet | null {

@@ -5,28 +5,28 @@ import { PermissionGuard } from '../../common/guards/permission.guard'
 import { RequiresPermission } from '../../common/decorators/permission.decorator'
 import { CurrentUser } from '../../common/decorators/current-user.decorator'
 import { JwtPayload } from '../auth/auth.service'
-import { FabPresetsService, type PresetDto } from './fab-presets.service'
+import { ProgressPresetsService, type PresetDto } from './progress-presets.service'
 import { ProjectProgressService } from './project-progress.service'
 
-// Fabrication stage presets (2026-12-08) — read by anyone who can see progress,
+// Progress-stage presets (2026-12-14, replaces fab-stage-presets) — read by anyone who can see progress,
 // changed by admin / BCD (department read live, checked in the service).
-@ApiTags('fab-stage-presets')
+@ApiTags('progress-presets')
 @ApiBearerAuth()
 @UseGuards(JwtAuthGuard, PermissionGuard)
-@Controller('fab-stage-presets')
-export class FabPresetsController {
-  constructor(private readonly presets: FabPresetsService, private readonly progress: ProjectProgressService) {}
+@Controller('progress-presets')
+export class ProgressPresetsController {
+  constructor(private readonly presets: ProgressPresetsService, private readonly progress: ProjectProgressService) {}
 
   @Get()
   @RequiresPermission('project-tracking', 'view')
-  @ApiOperation({ summary: 'Every preset with its stages, how many projects use the same list, and whether the caller may edit' })
+  @ApiOperation({ summary: 'Every preset with its phases and stages, how many projects use the same list, and whether the caller may edit' })
   async list(@CurrentUser() user: JwtPayload) {
     return this.presets.list(await this.progress.departmentOf(user.sub))
   }
 
   @Post()
   @RequiresPermission('project-tracking', 'update')
-  @ApiOperation({ summary: 'Create a preset (name unique; stage weights total 100)' })
+  @ApiOperation({ summary: 'Create a preset (name unique; stage weights total 100 in each phase)' })
   async create(@Body() dto: PresetDto, @CurrentUser() user: JwtPayload) {
     return this.presets.create(dto, user.sub, await this.progress.departmentOf(user.sub))
   }
@@ -40,14 +40,14 @@ export class FabPresetsController {
 
   @Put(':id')
   @RequiresPermission('project-tracking', 'update')
-  @ApiOperation({ summary: 'Rename a preset and/or replace its stages — every project using it is updated in the same transaction' })
+  @ApiOperation({ summary: 'Rename a preset and/or replace its phases — every project using it is updated in the same transaction' })
   async update(@Param('id', ParseIntPipe) id: number, @Body() dto: PresetDto, @CurrentUser() user: JwtPayload) {
     return this.presets.update(id, dto, user.sub, await this.progress.departmentOf(user.sub))
   }
 
   @Delete(':id')
   @RequiresPermission('project-tracking', 'update')
-  @ApiOperation({ summary: 'Delete a preset — projects keep their own stages' })
+  @ApiOperation({ summary: 'Delete a preset — projects keep their own config' })
   async remove(@Param('id', ParseIntPipe) id: number, @CurrentUser() user: JwtPayload) {
     return this.presets.remove(id, await this.progress.departmentOf(user.sub))
   }

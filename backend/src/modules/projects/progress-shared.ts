@@ -39,25 +39,3 @@ export const clampPcs = (v: number, q: number) => Math.min(q, Math.max(0, Math.r
 // — only "Paid" counts as the Payment phase "passed".
 export const PAYMENT_STATUSES = ['Not Disbursed', 'Disbursed', 'Paid'] as const
 export type PaymentStatus = (typeof PAYMENT_STATUSES)[number]
-
-// The bom_assembly_progress upsert's `create` branch needs every column
-// defaulted (no row exists yet to fall back on, unlike `update` which can
-// just spread partial `fields`) — this exact shape was duplicated 3x
-// (updateAssemblyProgress, bulkUpdateAssemblyProgress, progress-import's
-// confirm) before being pulled out here; rollback is the 4th call site.
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-export function buildProgressCreateDefaults(fields: Record<string, any>, writeUid: number) {
-  return {
-    ...Object.fromEntries(FAB_STAGES.map(s => [s, (fields as Record<string, number | undefined>)[s] ?? 0])),
-    fab_plan_finish_date: fields.fab_plan_finish_date ?? null,
-    fab_actual_finish_date: fields.fab_actual_finish_date ?? null,
-    plan_load_date: fields.plan_load_date ?? null,
-    actual_load_date: fields.actual_load_date ?? null,
-    loaded_pcs: fields.loaded_pcs ?? 0,
-    erected_pcs: fields.erected_pcs ?? 0,
-    erection_plan_finish_date: fields.erection_plan_finish_date ?? null,
-    erection_actual_finish_date: fields.erection_actual_finish_date ?? null,
-    payment_status: fields.payment_status ?? 'Not Disbursed',
-    write_uid: writeUid,
-  }
-}
