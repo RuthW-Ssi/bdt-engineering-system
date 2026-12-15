@@ -8,7 +8,7 @@ import { card, fmt2, fmtPct, fmtTHB, td, th, varianceColor } from '../components
 // Project costing level 1 (UAP2026 PJ 1.1.12): cost per project + Excel import.
 export function CostOverview() {
   const [tab, setTab] = useState<'projects' | 'import'>('projects')
-  const { data, isLoading } = useProjectCosts()
+  const { data, isLoading, isError } = useProjectCosts()
   const navigate = useNavigate()
 
   return (
@@ -34,6 +34,10 @@ export function CostOverview() {
           <div style={{ ...card, padding: 0, overflowX: 'auto' }}>
             {isLoading ? (
               <div className="flex items-center justify-center" style={{ height: 160 }}><Loader2 className="animate-spin" size={20} /></div>
+            ) : isError ? (
+              <div style={{ padding: 32, textAlign: 'center', color: '#C8202A', fontSize: 13 }}>
+                โหลดข้อมูลต้นทุนไม่ได้ — server ที่ต่ออยู่อาจยังไม่มีระบบต้นทุน (ต้อง deploy backend ก่อน)
+              </div>
             ) : !data?.length ? (
               <div style={{ padding: 32, textAlign: 'center', color: '#8E8E8E', fontSize: 13 }}>
                 ยังไม่มีต้นทุนที่ post — ไปแท็บ “นำเข้าข้อมูล” เพื่ออัปโหลดไฟล์งบประมาณหรือต้นทุนจริง
