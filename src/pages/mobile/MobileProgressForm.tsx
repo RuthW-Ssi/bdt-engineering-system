@@ -22,7 +22,7 @@ export function MobileProgressForm() {
     // Bottom padding must clear the fixed Save bar's real height, which
     // varies with env(safe-area-inset-bottom) (the home-indicator area on
     // notched phones) — a flat px value undershot that on real devices and
-    // left Claimed/Delivered + Erection fields hidden behind the button.
+    // left the last phase's fields hidden behind the button.
     // overflow-x-hidden (not overflow-hidden — the page still needs to
     // scroll vertically) is a backstop against native <input type="date">
     // rendering wider than its box on some devices/WebViews — if a widget
@@ -39,7 +39,7 @@ export function MobileProgressForm() {
       />
       {/* Delete-this-assembly action (placeholder zone only) now lives
           inside MobileProgressFormFields itself, positioned after the
-          Erection section — see that component for the full rationale. */}
+          last phase section — see that component for the full rationale. */}
       <MobileProgressFormFields code={code!} row={row} variant="page" onSaved={() => navigate(-1)} />
     </div>
   )

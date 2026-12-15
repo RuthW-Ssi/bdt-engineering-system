@@ -12,13 +12,12 @@ import {
 import { MoAssemblyLineInputDto } from './create-mo.dto'
 
 /**
- * Edit a DRAFT MO only (service returns 409 otherwise). Every field optional —
- * a passed `assembly_lines` REPLACES the current set (re-validated against
- * remaining, P13); changing routing_template_id re-snapshots operations.
+ * Edit a DRAFT MO only (service returns 409 otherwise). Every field optional.
+ * Routing and plan only — `shop_type` / `assembly_lines` are accepted but
+ * ignored since 2026-11-26 (lines and type follow the zone's BOM).
  */
 export class UpdateMoDto {
-  // 2026-10-08: the Edit page changes only MO type, routing and plan —
-  // assemblies come in through POST /mo/:id/preshop (the Upload button).
+  // ignored (2026-11-26) — the type follows the BOM
   @IsOptional()
   @IsIn(['FULL_SHOP', 'PRE_SHOP'])
   shop_type?: 'FULL_SHOP' | 'PRE_SHOP'
@@ -39,6 +38,7 @@ export class UpdateMoDto {
   // actual_start/actual_finish removed (2026-10-01): set only via Complete
   // (PATCH /mo/:id/status) or PATCH /mo/:id/actual-dates once DONE.
 
+  // ignored (2026-11-26) — the lines follow the BOM
   @IsOptional()
   @IsArray()
   @ArrayMinSize(1)

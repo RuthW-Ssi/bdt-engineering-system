@@ -1,10 +1,10 @@
-import { Injectable, NotFoundException } from '@nestjs/common'
+import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common'
 import * as ExcelJS from 'exceljs'
 import { PrismaService } from '../../prisma/prisma.service'
 import {
-  PROGRESS_EXPORT_COLUMNS, META_SHEET_NAME, sanitizeSheetNames,
-  computeColumnGroups, HEADER_ROWS, DATA_START_ROW, GROUP_RESPONSIBLE_LABELS,
-  type ProgressComputedKind,
+  META_SHEET_NAME, EXCEL_FORMAT, sanitizeSheetNames, buildProgressColumns, type ProgressColumnSpec,
+  computeColumnGroups, HEADER_ROWS, responsibleLabel, configSignature, weightsSignature,
+  EDITABLE_FILL, isEditableColumn, computedValue, phaseFractionsOf, zoneTotalWeightKg,
 } from './progress-excel'
 
 const HEADER_FILL_ARGB = 'FFD9D9D9' // matches the legacy sheet's header shading
@@ -33,27 +33,7 @@ const STANDALONE_HEADER_SIZE = 12
 // full rather than getting visually clipped to its last line.
 const HEADER_ROW_HEIGHTS = [26.25, 26.25, 20.25, 39.75]
 
-// Payment status has no flat data fill in the legacy sheet — it's colored
-// by real Excel conditional formatting, one rule per status value, using
-// Excel's own built-in Good/Neutral/Bad palette (verified against the
-// legacy file's actual conditionalFormattings, not guessed).
-const PAYMENT_STATUS_CF_STYLES: Record<PaymentStatus, { bg: string; text: string }> = {
-  'Not Disbursed': { bg: 'FFFFC7CE', text: 'FF9C0006' },
-  Disbursed: { bg: 'FFFFEB9C', text: 'FF9C5700' },
-  Paid: { bg: 'FFC6EFCE', text: 'FF006100' },
-}
-
-function colLetter(n: number): string {
-  let s = ''
-  while (n > 0) {
-    const rem = (n - 1) % 26
-    s = String.fromCharCode(65 + rem) + s
-    n = Math.floor((n - 1) / 26)
-  }
-  return s
-}
-
-import { PAYMENT_STATUSES, STAGE_WEIGHTS, effectiveQty, type FabStage, type PaymentStatus } from './progress-shared'
+import { NO_STAGES_MESSAGE, activePhases, loadProjectConfig, STAGE_ROWS_SELECT, PHASE_DATES_SELECT, buildView, type PhaseDef, type ProgressView } from './progress-store'
 
 interface AssemblyRow {
   assembly_mark: string
@@ -64,11 +44,9 @@ interface AssemblyRow {
   length_mm: unknown
   width_mm: unknown
   height_mm: unknown
-  progress: Record<string, unknown> | null
+  view: ProgressView | null
   dispatch: { zone_id: number | null }
 }
-
-type ComputedMetrics = Record<ProgressComputedKind, number | null>
 
 @Injectable()
 export class ProgressExportService {
@@ -84,6 +62,10 @@ export class ProgressExportService {
       select: { id: true, label: true },
     })
     const sheetNames = sanitizeSheetNames(zones.map(z => z.label))
+    // The phase blocks are the project's own phases and stages.
+    const config = await loadProjectConfig(this.prisma, project.id)
+    if (!activePhases(config).length) throw new BadRequestException(NO_STAGES_MESSAGE)
+    const columns = buildProgressColumns(config)
 
     const assemblies = await this.prisma.bom_assembly.findMany({
       where: { status: 'ACTIVE', dispatch: { project_id: project.id } },
@@ -91,10 +73,13 @@ export class ProgressExportService {
       select: {
         assembly_mark: true, name: true, weight_kg: true, qty: true,
         surface_area_m2: true, length_mm: true, width_mm: true, height_mm: true,
-        progress: true,
+        stage_progress: STAGE_ROWS_SELECT,
+        phase_dates: PHASE_DATES_SELECT,
         dispatch: { select: { zone_id: true } },
       },
     })
+    // One field map per mark: the stage values and phase dates.
+    const withProgress = assemblies.map(a => ({ ...a, view: buildView(a.stage_progress, a.phase_dates) }))
 
     const workbook = new ExcelJS.Workbook()
 
@@ -103,69 +88,61 @@ export class ProgressExportService {
     // otherwise, before any zone sheet is even looked at).
     const meta = workbook.addWorksheet(META_SHEET_NAME, { state: 'veryHidden' })
     meta.addRow(['project_code', project.project_code])
-    meta.addRow(['exported_at', new Date().toISOString().slice(0, 10)])
-
-    const paymentColIndex = PROGRESS_EXPORT_COLUMNS.findIndex(c => c.field === 'payment_status') + 1 // 1-indexed
+    meta.addRow(['format', EXCEL_FORMAT])
+    // Thai time (UTC+7, no DST) — UTC dated a 06:00 export as the day before.
+    const local = new Date(Date.now() + 7 * 3600_000).toISOString() // 2026-12-04T14:30:05.123Z, read as +07:00
+    meta.addRow(['exported_at', `${local.slice(0, 19)}+07:00`])
+    // Which phases and stages the file was made with — import refuses it once they change.
+    meta.addRow(['progress_config', configSignature(config)])
+    meta.addRow(['progress_weights', weightsSignature(config)]) // a weight change alone doesn't block the import
 
     zones.forEach((zone, i) => {
       const sheet = workbook.addWorksheet(sheetNames[i])
-      PROGRESS_EXPORT_COLUMNS.forEach((_, colIdx) => { sheet.getColumn(colIdx + 1).width = 12 })
+      columns.forEach((_, colIdx) => { sheet.getColumn(colIdx + 1).width = 12 })
 
-      this.writeHeader(sheet, project.name)
+      this.writeHeader(sheet, project.name, columns)
 
-      const rows = assemblies.filter(a => a.dispatch.zone_id === zone.id) as unknown as AssemblyRow[]
-      const totalWeightKg = rows.reduce((sum, a) => sum + this.weightOf(a) * effectiveQty(a.qty), 0)
+      const rows = withProgress.filter(a => a.dispatch.zone_id === zone.id) as unknown as AssemblyRow[]
+      const totalWeightKg = zoneTotalWeightKg(rows)
 
       rows.forEach((a, idx) => {
-        const row = sheet.addRow(this.buildDataRow(idx, zone.label, a, totalWeightKg))
-        PROGRESS_EXPORT_COLUMNS.forEach((col, colIdx) => {
+        const row = sheet.addRow(this.buildDataRow(idx, zone.label, a, totalWeightKg, columns, config))
+        columns.forEach((col, colIdx) => {
           const cell = row.getCell(colIdx + 1)
           cell.border = FULL_THIN_BORDER
-          if (col.dataFillArgb) cell.fill = solidFill(col.dataFillArgb)
+          if (isEditableColumn(col)) {
+            cell.fill = solidFill(EDITABLE_FILL)
+            cell.protection = { locked: false }
+          }
+          // Status stage: an Excel pick list (inline list limit = 255 chars, no commas / quotes).
+          const list = col.kind === 'status' ? (col.statusValues ?? []).join(',') : ''
+          if (list && list.length <= 250 && !list.includes('"') && col.statusValues!.every(x => !x.includes(','))) {
+            cell.dataValidation = { type: 'list', allowBlank: true, formulae: [`"${list}"`] }
+          }
         })
       })
 
-      // Real Excel data-validation dropdown — constrains what a fresh cell
-      // offers, doesn't prevent typing over it (progress-import.service.ts
-      // treats an out-of-list value as a skipped cell, not a reject).
-      if (rows.length) {
-        for (let r = DATA_START_ROW; r <= DATA_START_ROW + rows.length - 1; r++) {
-          sheet.getCell(r, paymentColIndex).dataValidation = {
-            type: 'list',
-            allowBlank: true,
-            formulae: [`"${PAYMENT_STATUSES.join(',')}"`],
-          }
-        }
-        sheet.getColumn(paymentColIndex).width = 16
-
-        const col = colLetter(paymentColIndex)
-        const ref = `${col}${DATA_START_ROW}:${col}${DATA_START_ROW + rows.length - 1}`
-        sheet.addConditionalFormatting({
-          ref,
-          rules: PAYMENT_STATUSES.map((status, priority) => ({
-            type: 'cellIs', operator: 'equal', priority: priority + 1,
-            formulae: [`"${status}"`],
-            style: {
-              fill: { type: 'pattern', pattern: 'solid', bgColor: { argb: PAYMENT_STATUS_CF_STYLES[status].bg } },
-              font: { color: { argb: PAYMENT_STATUS_CF_STYLES[status].text } },
-            },
-          })),
-        })
-      }
     })
 
+    // Lock everything but the yellow cells. No password — this only stops
+    // accidental typing; import still checks every cell on its own.
+    for (const sheet of workbook.worksheets) {
+      if (sheet.name === META_SHEET_NAME) continue
+      await sheet.protect('', { selectLockedCells: true, selectUnlockedCells: true, formatColumns: true, formatRows: true })
+    }
+
     const buffer = await workbook.xlsx.writeBuffer()
-    const filename = `${project.project_code}_progress_${new Date().toISOString().slice(0, 10)}.xlsx`
+    // Date + HHmm, so several exports on one day stay apart (no ":" — Windows forbids it).
+    const filename = `${project.project_code}_progress_${local.slice(0, 10)}_${local.slice(11, 13)}${local.slice(14, 16)}.xlsx`
     return { buffer, filename }
   }
 
-  // Rows 1-4: title, group/standalone labels, "ผู้รับผิดชอบ" row (the
-  // legacy sheet's own names — this system tracks no such data of its
-  // own), sub-headers — mirrors the site team's own legacy tracking sheet
-  // layout, fills included.
-  private writeHeader(sheet: ExcelJS.Worksheet, projectName: string) {
-    const totalCols = PROGRESS_EXPORT_COLUMNS.length
-    const groups = computeColumnGroups()
+  // Rows 1-4: title, group/standalone labels, "Editable by" row (the
+  // departments that edit each phase, from the project config), sub-headers —
+  // mirrors the site team's own legacy tracking sheet layout, fills included.
+  private writeHeader(sheet: ExcelJS.Worksheet, projectName: string, columns: ProgressColumnSpec[]) {
+    const totalCols = columns.length
+    const groups = computeColumnGroups(columns)
     const groupAtCol = new Map<number, (typeof groups)[number]>()
     groups.forEach(g => { for (let c = g.startCol; c <= g.endCol; c++) groupAtCol.set(c, g) })
 
@@ -196,12 +173,12 @@ export class ProgressExportService {
 
       sheet.mergeCells(3, group.startCol, 3, group.endCol)
       const respCell = sheet.getCell(3, group.startCol)
-      respCell.value = GROUP_RESPONSIBLE_LABELS[group.group]
+      respCell.value = responsibleLabel(group.group)
       respCell.font = { bold: true, size: RESP_SIZE, name: HEADER_FONT_NAME }
       respCell.alignment = { horizontal: 'center' }
     }
 
-    PROGRESS_EXPORT_COLUMNS.forEach((col, i) => {
+    columns.forEach((col, i) => {
       const colNum = i + 1
       const group = groupAtCol.get(colNum)
       if (group) {
@@ -220,60 +197,25 @@ export class ProgressExportService {
     })
   }
 
-  private weightOf(a: AssemblyRow): number {
-    return a.weight_kg != null ? Number(a.weight_kg) : 0
-  }
-
-  private computeMetrics(a: AssemblyRow, totalWeightKg: number): ComputedMetrics {
-    const p = a.progress
-    const empty: ComputedMetrics = {
-      fab_overall_pct: null, zone_fab_contribution_pct: null, load_pct: null,
-      erection_weight_kg: null, erection_pcs_pct: null, zone_erection_contribution_pct: null,
-    }
-    if (!p) return empty // no progress row yet — blank, not zero, matches the sheet's own convention
-
-    const qty = effectiveQty(a.qty)
-    const weightKg = this.weightOf(a)
-    const rowWeightShare = totalWeightKg > 0 ? (weightKg * qty) / totalWeightKg : 0
-
-    const fabOverallPct = Math.round(
-      (Object.keys(STAGE_WEIGHTS) as FabStage[]).reduce((sum, stage) => {
-        const pct = Number(p[stage] ?? 0)
-        return sum + pct * STAGE_WEIGHTS[stage]
-      }, 0) / 100,
-    )
-    const loadedPcs = Number(p.loaded_pcs ?? 0)
-    const erectedPcs = Number(p.erected_pcs ?? 0)
-    const loadPct = Math.round((loadedPcs / qty) * 100)
-    const erectionPcsPct = Math.round((erectedPcs / qty) * 100)
-
-    return {
-      fab_overall_pct: fabOverallPct,
-      zone_fab_contribution_pct: Math.round(rowWeightShare * (fabOverallPct / 100) * 10000) / 100,
-      load_pct: loadPct,
-      erection_weight_kg: Math.round(((weightKg * erectedPcs) / qty) * 100) / 100,
-      erection_pcs_pct: erectionPcsPct,
-      zone_erection_contribution_pct: Math.round(rowWeightShare * (erectionPcsPct / 100) * 10000) / 100,
-    }
-  }
-
-  private buildDataRow(idx: number, zoneLabel: string, a: AssemblyRow, totalWeightKg: number): unknown[] {
-    const p = a.progress
-    const metrics = this.computeMetrics(a, totalWeightKg)
-    return PROGRESS_EXPORT_COLUMNS.map(col => {
+  private buildDataRow(idx: number, zoneLabel: string, a: AssemblyRow, totalWeightKg: number, columns: ProgressColumnSpec[], config: PhaseDef[]): unknown[] {
+    const v = a.view
+    const fractions = v ? phaseFractionsOf(config, v, { qty: a.qty, weightKg: a.weight_kg }) : null
+    return columns.map(col => {
       switch (col.kind) {
         case 'index': return idx + 1
         case 'zone': return zoneLabel
         case 'mark': return a.assembly_mark
         case 'readonly': return this.readonlyValue(col.field as string, a)
-        case 'fab_stage': return p?.[col.field as string] ?? null
+        // A stage with no value yet is 0 (status: its first value); a mark with no progress rows at all stays blank.
+        case 'pct':
+        case 'pcs':
+        case 'kg': return v ? Number(v[col.field as string] ?? 0) : null
+        case 'status': return v ? String(v[col.field as string] ?? col.statusValues?.[0] ?? '') : null
         case 'date': {
-          const v = p?.[col.field as string] as Date | null | undefined
-          return v ? v.toISOString().slice(0, 10) : null
+          const d = v?.[col.field as string]
+          return d instanceof Date ? d.toISOString().slice(0, 10) : null
         }
-        case 'pcs': return p?.[col.field as string] ?? null
-        case 'status': return p?.payment_status ?? null
-        case 'computed': return metrics[col.computed as ProgressComputedKind]
+        case 'computed': return computedValue(col, a, fractions, totalWeightKg)
         default: return null
       }
     })

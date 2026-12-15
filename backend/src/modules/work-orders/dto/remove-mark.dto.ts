@@ -1,4 +1,4 @@
-import { IsInt, IsPositive, IsString, MinLength } from 'class-validator'
+import { IsBoolean, IsInt, IsOptional, IsPositive, IsString, MinLength } from 'class-validator'
 import { MarkQcBreakdownDto } from './mark-qc-breakdown.dto'
 
 /**
@@ -20,4 +20,9 @@ export class RemoveMarkDto extends MarkQcBreakdownDto {
   @IsString()
   @MinLength(1)
   reason: string
+
+  /** false = this WO only (MO page BOM update, decision 9). Default true keeps the WO page's sibling cascade. */
+  @IsOptional()
+  @IsBoolean()
+  cascade?: boolean
 }

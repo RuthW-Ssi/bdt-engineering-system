@@ -1,5 +1,5 @@
 import { vi } from 'vitest'
-import { fireEvent, render, screen } from '@testing-library/react'
+import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { toast } from 'sonner'
 import { UpdateBomModal } from './UpdateBomModal'
@@ -9,13 +9,20 @@ import { UpdateBomModal } from './UpdateBomModal'
 // to MAIN_DISPATCH_NOTE / ACC_DISPATCH_NOTE. Same mocking precedent as
 // useBomDispatches.test.tsx (QueryClientProvider wrapper, mocked api hooks).
 const submit = vi.fn().mockResolvedValue({ id: 99, hold_summary: null })
+const submitManual = vi.hoisted(() => vi.fn())
+const flowState = vi.hoisted(() => ({ pendingMismatch: null as unknown }))
+const detailState = vi.hoisted(() => ({ data: undefined as unknown }))
+vi.mock('./UploadNcDialog', () => ({ UploadNcDialog: ({ onDone, onClose }: { onDone?: () => void; onClose: () => void }) => (
+  <div data-testid="upload-nc-dialog"><button onClick={() => { onDone?.(); onClose() }}>nc-done</button></div>
+) }))
 vi.mock('../../hooks/useBomDispatches', () => ({
+  useDispatchDetail: () => ({ data: detailState.data }),
   useUploadBomWithPreview: () => ({
     submit,
-    confirm: vi.fn(),
+    submitManual,
     confirmReview: vi.fn(),
     cancel: vi.fn(),
-    pendingMismatch: null,
+    pendingMismatch: flowState.pendingMismatch,
     pendingReview: null,
     uploadMutation: { isPending: false },
     isPreviewing: false,
@@ -31,6 +38,8 @@ vi.mock('sonner', () => ({ toast: { error: vi.fn(), warning: vi.fn(), success: v
 
 afterEach(() => {
   vi.clearAllMocks()
+  flowState.pendingMismatch = null
+  detailState.data = undefined
 })
 beforeEach(() => { afterUpload.mockResolvedValue(false) })
 
@@ -56,6 +65,14 @@ function makeFile(name: string) {
 }
 
 describe('UpdateBomModal — Dispatch Note in the same picker', () => {
+  it('the same NC file name picked twice is listed once', () => {
+    renderModal('combined')
+    const [, ncInput] = fileInputs()
+    fireEvent.change(ncInput, { target: { files: [new File(['x'], 'a.nc1')] } })
+    fireEvent.change(ncInput, { target: { files: [new File(['y'], 'a.nc1')] } })
+    expect(screen.getByText('NC FILES (1)')).toBeInTheDocument()
+  })
+
   it('NC FILES has Clear all: removes every NC file at once', () => {
     renderModal('combined')
     const [, ncInput] = fileInputs()
@@ -194,5 +211,79 @@ describe('UpdateBomModal — file sections layout', () => {
     expect(row).toHaveTextContent('MAIN BOM Files')
     expect(row).toHaveTextContent('ACC BOM Files')
     expect(row).not.toHaveTextContent('NC Files')
+  })
+})
+
+describe('UpdateBomModal — parts the Part List lacks (2026-12-10)', () => {
+  const prefill = { part_mark: 'p10', slot: null, profile: 'PL10x100', grade: null, length_mm: null, weight_kg: 1.5, qty: 36, description: null, used_by: ['A9 ×2'], conflicts: [], nc_file: null }
+  it('parts only: Cancel and Enter parts manually (no Upload anyway); Continue sends the rows', async () => {
+    flowState.pendingMismatch = { unmatchedAssemblyMarks: [], unmatchedPartMarks: ['p10'], manual_prefill: [prefill], review: {} }
+    submitManual.mockResolvedValue(null)
+    renderModal('combined')
+    expect(screen.queryByText('Upload anyway')).toBeNull()
+    fireEvent.click(screen.getByText('Enter parts manually'))
+    fireEvent.change(screen.getByLabelText('Length p10'), { target: { value: '1200' } })
+    fireEvent.click(screen.getByText('Continue'))
+    await waitFor(() => expect(submitManual).toHaveBeenCalledWith([{ part_mark: 'p10', profile: 'PL10x100', length_mm: 1200, weight_kg: 1.5, qty: 36 }]))
+  })
+  it('an assembly missing from the Assembly List: Cancel only', () => {
+    flowState.pendingMismatch = { unmatchedAssemblyMarks: ['Z1'], unmatchedPartMarks: [], manual_prefill: [], review: {} }
+    renderModal('combined')
+    expect(screen.queryByText('Enter parts manually')).toBeNull()
+    expect(screen.getByRole('dialog', { name: "Can't upload" })).toBeTruthy()
+  })
+})
+
+describe('UpdateBomModal — NC must be complete first (BDT-D-09)', () => {
+  const dropAllBom = () => {
+    const [bomInput] = fileInputs()
+    fireEvent.change(bomInput, { target: { files: [makeFile('Assembly List.xlsx'), makeFile('Assembly Part List.xlsx'), makeFile('Part List.xlsx')] } })
+  }
+
+  it('nothing missing: no box, Upload enabled once the files are in', () => {
+    detailState.data = { nc_status: { need: 2, have: 2, missing: [], carried: [], filled: [] } }
+    renderModal('combined')
+    dropAllBom()
+    expect(screen.queryByTestId('nc-incomplete')).toBeNull()
+    expect(screen.getByRole('button', { name: 'Upload' })).toBeEnabled()
+  })
+
+  it('missing parts: box with the count and marks, Upload disabled even with all files', () => {
+    detailState.data = { nc_status: { need: 3, have: 1, missing: ['ESB-LP1', 'ESB-LP2'], carried: [], filled: [] } }
+    renderModal('combined')
+    dropAllBom()
+    expect(screen.getByTestId('nc-incomplete')).toHaveTextContent('Upload NC for 2 parts before uploading a new revision')
+    expect(screen.getByTestId('nc-incomplete')).toHaveTextContent('ESB-LP1, ESB-LP2')
+    expect(screen.getByRole('button', { name: 'Upload' })).toBeDisabled()
+  })
+
+  it('the Upload NC button opens the Upload NC dialog', () => {
+    detailState.data = { nc_status: { need: 1, have: 0, missing: ['ESB-LP1'], carried: [], filled: [] } }
+    renderModal('combined')
+    expect(screen.queryByTestId('upload-nc-dialog')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'Upload NC' }))
+    expect(screen.getByTestId('upload-nc-dialog')).toBeInTheDocument()
+  })
+
+  it('a stale page: a 409 NC_INCOMPLETE shows the same box and blocks Upload', async () => {
+    detailState.data = { nc_status: { need: 1, have: 1, missing: [], carried: [], filled: [] } }
+    submit.mockRejectedValueOnce({ response: { data: { code: 'NC_INCOMPLETE', message: 'Upload NC for these parts before uploading a new BOM revision: ESB-LP1', parts: ['ESB-LP1'] } } })
+    renderModal('combined')
+    dropAllBom()
+    fireEvent.click(screen.getByRole('button', { name: 'Upload' }))
+    await waitFor(() => expect(screen.getByTestId('nc-incomplete')).toHaveTextContent('Upload NC for 1 part before uploading a new revision'))
+    expect(screen.getByRole('button', { name: 'Upload' })).toBeDisabled()
+  })
+
+  it('after the NC upload the 409 box goes away', async () => {
+    detailState.data = { nc_status: { need: 1, have: 1, missing: [], carried: [], filled: [] } }
+    submit.mockRejectedValueOnce({ response: { data: { code: 'NC_INCOMPLETE', message: 'x', parts: ['ESB-LP1'] } } })
+    renderModal('combined')
+    dropAllBom()
+    fireEvent.click(screen.getByRole('button', { name: 'Upload' }))
+    await waitFor(() => expect(screen.getByTestId('nc-incomplete')).toBeInTheDocument())
+    fireEvent.click(screen.getByRole('button', { name: 'Upload NC' }))
+    fireEvent.click(screen.getByText('nc-done'))
+    expect(screen.queryByTestId('nc-incomplete')).toBeNull()
   })
 })

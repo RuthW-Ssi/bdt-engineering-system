@@ -1,6 +1,6 @@
 // Per-mark BOM rev helpers (2026-10-26, wiki features/bom-mark-revision-plan.md).
 
-import type { MarkDiffDto, RevReviewRowDto, RevSource } from '../../api/dispatches'
+import type { KeepChoice, MarkDiffDto, PartReviewRowDto, RevReviewRowDto, RevSource } from '../../api/dispatches'
 
 export type RevMove = { from: number; to: number }
 
@@ -100,19 +100,39 @@ export function revError(r: RevReviewRowDto, text: string): string | null {
   return null
 }
 
-// ── A missing mark is deleted or renamed — the user says which, before save (2026-11-23, Tao) ──
-export type MissingDecision = 'delete' | { rename: string }
+// ── A missing mark is deleted, renamed or kept — the user says which, before save (2026-11-23, Tao; keep 2026-12-10) ──
+/** a Set of marks, or the Map `autoKeptParts` returns */
+type MarkSet = { has(mark: string): boolean; keys(): IterableIterator<string> }
+export type MissingDecision = 'delete' | 'keep' | { rename: string }
 
 /** Removed marks the uploaded Dispatch Note still lists (not cancelled) — the Assembly List may be an incomplete export. */
 export function removedStillInDn(rows: Pick<RevReviewRowDto, 'mark' | 'kind' | 'in_dn' | 'dn_cancelled_in_files'>[]): string[] {
   return rows.filter(r => r.kind === 'removed' && r.in_dn && !r.dn_cancelled_in_files).map(r => r.mark)
 }
 
-/** Removed marks with no decision yet — save stays disabled while any are left. */
-export function missingDecisions(rows: Pick<RevReviewRowDto, 'mark' | 'kind'>[], decisions: Record<string, MissingDecision>): string[] {
-  return rows.filter(r => r.kind === 'removed' && !decisions[r.mark]).map(r => r.mark)
+/** Removed parts a kept assembly uses: kept with it, no question asked. part mark → the kept assemblies that use it. */
+export function autoKeptParts(parts: Pick<PartReviewRowDto, 'mark' | 'kind' | 'used_by'>[], assemblyDecisions: Record<string, MissingDecision>): Map<string, string[]> {
+  const out = new Map<string, string[]>()
+  for (const p of parts) {
+    if (p.kind !== 'removed') continue
+    const by = (p.used_by ?? []).filter(a => assemblyDecisions[a] === 'keep')
+    if (by.length) out.set(p.mark, by)
+  }
+  return out
 }
 
-export function renamesFrom(decisions: Record<string, MissingDecision>): { from_mark: string; to_mark: string }[] {
-  return Object.entries(decisions).flatMap(([from, d]) => (typeof d === 'object' ? [{ from_mark: from, to_mark: d.rename }] : []))
+/** Removed marks with no decision yet — save stays disabled while any are left. `autoKept` rows need none. */
+export function missingDecisions(rows: Pick<RevReviewRowDto, 'mark' | 'kind'>[], decisions: Record<string, MissingDecision>, autoKept: MarkSet = new Set()): string[] {
+  return rows.filter(r => r.kind === 'removed' && !decisions[r.mark] && !autoKept.has(r.mark)).map(r => r.mark)
+}
+
+/** Renames to send; a part kept with its assembly never counts as renamed. */
+export function renamesFrom(decisions: Record<string, MissingDecision>, autoKept: MarkSet = new Set()): { from_mark: string; to_mark: string }[] {
+  return Object.entries(decisions).flatMap(([from, d]) => (typeof d === 'object' && !autoKept.has(from) ? [{ from_mark: from, to_mark: d.rename }] : []))
+}
+
+/** The `keep` field of the upload: marks chosen เก็บไว้, plus the parts that came along with a kept assembly. */
+export function keepFrom(assemblyDecisions: Record<string, MissingDecision>, partDecisions: Record<string, MissingDecision>, autoKept: MarkSet = new Set()): KeepChoice {
+  const kept = (d: Record<string, MissingDecision>) => Object.entries(d).filter(([, v]) => v === 'keep').map(([m]) => m)
+  return { assemblies: kept(assemblyDecisions), parts: [...new Set([...kept(partDecisions).filter(m => !autoKept.has(m)), ...autoKept.keys()])] }
 }

@@ -849,7 +849,7 @@ describe('WorkOrderAutoCreateService.computePartBudget', () => {
       expect.objectContaining({ where: expect.objectContaining({ bom_assembly_part_id: 500, work_order: { mo_id: 42 } }) }),
     )
     expect(tx.mo_assembly_line.findUnique).toHaveBeenCalledWith(
-      expect.objectContaining({ where: { mo_id_bom_assembly_id: { mo_id: 42, bom_assembly_id: 1 } } }),
+      expect.objectContaining({ where: { mo_id_bom_assembly_id: { mo_id: 42, bom_assembly_id: 1 }, removed_at: null } }),
     )
   })
 
@@ -909,7 +909,7 @@ describe('WorkOrderAutoCreateService.computeMarkBudget', () => {
   })
 
   it('sums committed across multiple sibling WOs of the SAME operation', async () => {
-    const tx = makeMarkBudgetTx({ work_order_mark: { findMany: jest.fn().mockResolvedValue([{ qty_planned: 2 }, { qty_planned: 1 }]) } })
+    const tx = makeMarkBudgetTx({ work_order_mark: { findMany: jest.fn().mockResolvedValueOnce([{ qty_planned: 2 }, { qty_planned: 1 }]).mockResolvedValue([]) } })
     const svc = new WorkOrderAutoCreateService()
 
     const result = await svc.computeMarkBudget(tx, 1, 10, 100, 5)
@@ -931,7 +931,7 @@ describe('WorkOrderAutoCreateService.computeMarkBudget', () => {
   })
 
   it('remaining never goes negative even if committed somehow exceeds total (floors at 0)', async () => {
-    const tx = makeMarkBudgetTx({ work_order_mark: { findMany: jest.fn().mockResolvedValue([{ qty_planned: 99 }]) } })
+    const tx = makeMarkBudgetTx({ work_order_mark: { findMany: jest.fn().mockResolvedValueOnce([{ qty_planned: 99 }]).mockResolvedValue([]) } })
     const svc = new WorkOrderAutoCreateService()
 
     const result = await svc.computeMarkBudget(tx, 1, 10, 100, 1)
@@ -962,5 +962,47 @@ describe('WorkOrderAutoCreateService.createOrAddMarks — history', () => {
     const r = await new WorkOrderAutoCreateService().createOrAddMarks(tx, 1, 1, [{ assembly_line_id: 1, qty: 2 }], 'tao')
     expect(tx.work_order_event.create).toHaveBeenCalledWith({ data: { work_order_id: 900, event_type: 'CREATED', notes: 'สร้าง WO · 1 mark: BUH1-3 ×2', recorded_by: 'tao' } })
     expect(tx.mo_status_history.create).toHaveBeenCalledWith({ data: { mo_id: 1, from_status: 'IN_PROGRESS', to_status: 'IN_PROGRESS', changed_by: 'tao', reason: `สร้าง ${r.wo_code} (Operation 010 · 1 mark: BUH1-3 ×2)` } })
+  })
+})
+
+// MO follows the BOM (2026-11-26): a line the BOM dropped (removed_at set) is
+// not on the MO any more — no WO, no mark budget, no part budget for it.
+describe('WorkOrderAutoCreateService — removed MO lines', () => {
+  it('removed lines excluded from WO budget (computeMarkBudget): line reads filter removed_at', async () => {
+    const tx = makeTx({ mo_assembly_line: { findMany: jest.fn().mockResolvedValue([]), findUnique: jest.fn().mockResolvedValue(null) } })
+    const svc = new WorkOrderAutoCreateService()
+    await expect(svc.createOrAddMarks(tx, 1, 1, [{ assembly_line_id: 1, qty: 1 }], 'tester')).rejects.toThrow('Assembly line(s) not found on MO 1: 1')
+    expect(tx.mo_assembly_line.findMany.mock.calls[0][0].where).toEqual({ id: { in: [1] }, mo_id: 1, removed_at: null })
+    await expect(svc.previewMarksImpact(tx, 1, 1, [{ assembly_line_id: 1, qty: 1 }])).rejects.toThrow('not found')
+    expect(tx.mo_assembly_line.findMany.mock.calls[1][0].where).toEqual({ id: { in: [1] }, mo_id: 1, removed_at: null })
+
+    tx.bom_assembly_part = { findUniqueOrThrow: jest.fn().mockResolvedValue({ assembly_id: 100, qty: 3 }) }
+    const r = await svc.computePartBudget(tx, 1, 500)
+    expect(tx.mo_assembly_line.findUnique.mock.calls[0][0].where).toEqual({ mo_id_bom_assembly_id: { mo_id: 1, bom_assembly_id: 100 }, removed_at: null })
+    expect(r.total).toBe(0)
+  })
+})
+
+// Ruling 21 (I5): marks still on a row the line's row replaced (a pending BOM
+// update decision) hold their qty too — a new WO can't double-plan the mark.
+describe('WorkOrderAutoCreateService.computeMarkBudget — pending decisions', () => {
+  it('counts non-removed marks of non-CANCELLED WOs on rows whose successor is the line row', async () => {
+    const client: any = {
+      work_order_mark: { findMany: jest.fn().mockImplementation(({ where }: any) => Promise.resolve(
+        where.bom_assembly_id !== undefined
+          ? [{ qty_planned: 1 }] // already on the line's own row
+          : [{ bom_assembly_id: 100, qty_planned: 2 }, { bom_assembly_id: 101, qty_planned: 5 }], // on superseded rows
+      )) },
+    }
+    const lineage = { successorOf: jest.fn().mockImplementation((_db: unknown, id: number) => Promise.resolve(
+      id === 100 ? { kind: 'replaced', row: { id: 200 } } : { kind: 'replaced', row: { id: 999 } },
+    )) }
+    const svc = new WorkOrderAutoCreateService(lineage as any)
+    await expect(svc.computeMarkBudget(client, 7, 3, 200, 4)).resolves.toEqual({ total: 4, committed: 3, remaining: 1 })
+    const pendingWhere = client.work_order_mark.findMany.mock.calls[1][0].where
+    expect(pendingWhere).toEqual({
+      removed_at: null, NOT: { bom_assembly_id: 200 }, bom_assembly: { status: { not: 'ACTIVE' } },
+      work_order: { mo_id: 7, source_routing_op_id: 3, status: { not: 'CANCELLED' } },
+    })
   })
 })

@@ -27,6 +27,8 @@ export interface ParsedPart {
   weight_kg?: number
   // See ParsedAssembly.slot.
   slot?: 'MAIN' | 'ACC' | null
+  /** Entered by hand in the upload dialog (2026-12-10) — stands in for a Part List row. */
+  manual?: boolean
 }
 
 export interface ParsedAssemblyPart {
@@ -34,6 +36,10 @@ export interface ParsedAssemblyPart {
   part_mark: string
   qty?: number
   sequence?: number
+  // Read from the Assembly Part List so a part missing from the Part List can be prefilled (manual parts, 2026-12-10).
+  profile?: string
+  grade?: string
+  weight_kg?: number // per piece (Tekla "Weight (kg)/1 Pcs.")
 }
 
 export interface ParsedBomFile {
@@ -309,6 +315,9 @@ export class XlsxParserService {
     }
 
     const qtyCol = findCol(header, QTY_COLS)
+    const profileCol = findCol(header, PROFILE_COLS)
+    const gradeCol = findCol(header, GRADE_COLS)
+    const weightCol = findCol(header, WEIGHT_COLS)
     const dataRows = filterDataRows(rows.slice(headerIdx + 1))
     if (dataRows.length === 0) throw new BadRequestException('Assembly Part List: sheet has no data rows')
 
@@ -320,7 +329,10 @@ export class XlsxParserService {
       if (!rawAsmMark || !rawPartMark) continue
       const assembly_mark = stripKnownContractPrefix(rawAsmMark, contractNo)
       const part_mark = stripKnownContractPrefix(rawPartMark, contractNo)
-      assemblyParts.push({ assembly_mark, part_mark, qty: cellNum(r, qtyCol), sequence: i + 1 })
+      assemblyParts.push({
+        assembly_mark, part_mark, qty: cellNum(r, qtyCol), sequence: i + 1,
+        profile: cellStr(r, profileCol), grade: cellStr(r, gradeCol), weight_kg: cellNum(r, weightCol),
+      })
     }
 
     return { docType: 'ASSEMBLY_PART_LIST', assemblies: [], parts: [], assemblyParts }
@@ -349,6 +361,8 @@ export class XlsxParserService {
     const markCol = header.findIndex(h => h === 'assemblypart')
     const qtyCol = findCol(header, QTY_COLS)
     const gradeCol = findCol(header, GRADE_COLS)
+    const profileCol = findCol(header, PROFILE_COLS)
+    const weightCol = findCol(header, WEIGHT_COLS)
 
     const assemblyParts: ParsedAssemblyPart[] = []
     let currentAssemblyMark: string | null = null
@@ -384,6 +398,9 @@ export class XlsxParserService {
           part_mark: strip(markVal),
           qty: cellNum(r, qtyCol),
           sequence,
+          profile: cellStr(r, profileCol),
+          grade: cellStr(r, gradeCol),
+          weight_kg: cellNum(r, weightCol),
         })
       } else {
         this.logger.warn(`BOM parse: part-shaped row found with no open assembly (mark="${markVal}") — skipped`)

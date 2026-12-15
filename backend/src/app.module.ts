@@ -38,11 +38,13 @@ import { WorkOrdersModule } from './modules/work-orders/work-orders.module'
 // Cutting Plan
 import { CuttingPlanModule } from './modules/cutting-plan/cutting-plan.module'
 import { CuttingPlanTestModule } from './modules/cutting-plan-test/cutting-plan-test.module'
+import { CuttingPlanPlateTestModule } from './modules/cutting-plan-plate-test/cutting-plan-plate-test.module'
 // Sprint 23
 import { BimModule } from './modules/bim/bim.module'
 // Sprint 27
 import { UsersModule } from './modules/users/users.module'
 import { DocumentsModule } from './modules/documents/documents.module'
+import { CostsModule } from './modules/costs/costs.module'
 
 @Module({
   imports: [
@@ -84,11 +86,13 @@ import { DocumentsModule } from './modules/documents/documents.module'
     // Cutting Plan
     CuttingPlanModule,
     CuttingPlanTestModule,
+    CuttingPlanPlateTestModule,
     // Sprint 23
     BimModule,
     // Sprint 27
     UsersModule,
     DocumentsModule,
+    CostsModule,
   ],
   // Customer users: default-deny + project scoping + weight/date stripping
   providers: [

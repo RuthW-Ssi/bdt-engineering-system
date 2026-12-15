@@ -1,22 +1,18 @@
 import { Fragment, useEffect, useRef, useState } from 'react'
 import { Search, Pencil, ChevronUp, ChevronDown, X, Trash2, RotateCcw } from 'lucide-react'
-import type { ProgressZoneRow, UpdateAssemblyProgressPayload, BulkUpdateAssemblyProgressPayload, DeletedPlaceholderAssembly, PaymentStatus } from '../../api/projectProgress'
-import { FAB_STAGES, PAYMENT_STATUSES } from '../../api/projectProgress'
-import { STATUS_META, PHASE_META } from './statusMeta'
+import type { ProgressPhaseDef, ProgressZoneRow, UpdateAssemblyProgressPayload, BulkUpdateAssemblyProgressPayload, DeletedPlaceholderAssembly } from '../../api/projectProgress'
+import { statusLabelOf, phaseColorOf, phaseLetters, livePhaseList } from './statusMeta'
 import { usePermission } from '../../hooks/usePermission'
+import { useStageLabels } from '../../hooks/useProjectProgress'
 import { useConfirm } from '../ui/ConfirmDialog'
-import { PctInput, FieldGroup, ProgressEditFields, SectionHeader } from './ProgressEditForm'
-import { useAuth } from '../../context/AuthContext'
-import { editableGroups, lockedNotes } from '../../lib/progressDepartments'
-import {
-  dateInput, numInput, toInputDate, STAGE_LABEL,
-  DATE_FIELDS, DATE_LABEL, FAB_DATE_FIELDS, FAB_DATE_LABEL, ERECTION_DATE_FIELDS, ERECTION_DATE_LABEL, DATE_GUARD_LABEL,
-  clampPct, rowToDraft, diffDraft,
-} from './progressEditShared'
-import { dateInputGuardHandlers } from '../../lib/dateInputGuard'
+import { ProgressEditFields, PhaseSection, NoStagesNotice } from './ProgressEditForm'
+import { canEditAnyPhase } from '../../lib/progressDepartments'
+import { livePhases, rowToDraft, diffDraft } from './progressEditShared'
 
 interface Props {
   rows: ProgressZoneRow[]
+  // The project's phases and stages (useProgressStages) — one form section each.
+  phases: ProgressPhaseDef[]
   selectedAssemblyId: number | null
   // Clicking a row both selects it (for the Drawing panel) and, in 3D mode,
   // zooms/isolates it in the viewport — a single click now does both, so
@@ -101,15 +97,6 @@ const mono: React.CSSProperties = { fontFamily: 'IBM Plex Mono, ui-monospace, mo
 
 const NEUTRAL_METRIC = '#C2C2C2'
 
-// Each metric gets its own color independent of the row's overall status —
-// a row can legally be out-of-order (e.g. erected before fab hits 100%), so
-// the chip reflects that metric's own completeness, not the derived status.
-function metricColor(done: boolean, active: boolean, doneColor: string, activeColor: string) {
-  if (done) return doneColor
-  if (active) return activeColor
-  return NEUTRAL_METRIC
-}
-
 function ProgressChip({ label, value, color, title }: { label: string; value: string; color: string; title?: string }) {
   return (
     <span title={title} style={{
@@ -124,10 +111,11 @@ function ProgressChip({ label, value, color, title }: { label: string; value: st
 }
 
 export function ProgressAssemblyTable({
-  rows, selectedAssemblyId, autoExpandRequest, onViewIn3D, onUpdate, onBulkUpdate, onDelete, saving,
+  rows, phases, selectedAssemblyId, autoExpandRequest, onViewIn3D, onUpdate, onBulkUpdate, onDelete, saving,
   showDeleted, onToggleShowDeleted, deletedAssemblies, deletedLoading, onRestore, restoring,
   rightPanelView, onSetRightPanelView, customer,
 }: Props) {
+  useStageLabels() // re-render when stage names arrive
   const canUpdate = usePermission('project-tracking', 'update') && !customer
   // Delete/restore of a placeholder assembly is gated on its own permission
   // tier, separate from ordinary progress-entry 'update' — see the design
@@ -144,7 +132,7 @@ export function ProgressAssemblyTable({
 
   const openEdit = (r: ProgressZoneRow) => {
     setExpandedId(r.assembly_id)
-    setEditDraft(rowToDraft(r))
+    setEditDraft(rowToDraft(r, phases))
   }
   const closeEdit = () => setExpandedId(null)
 
@@ -172,12 +160,18 @@ export function ProgressAssemblyTable({
   const [bulkDraft, setBulkDraft] = useState<BulkUpdateAssemblyProgressPayload>({})
   // Department-owned sections (2026-09-29) — locked inputs for sections the
   // user's department doesn't own; the backend rejects them anyway.
-  const { user } = useAuth()
-  const canBulk = editableGroups(user?.role)
-  const [bulkTouched, setBulkTouched] = useState<Set<keyof BulkUpdateAssemblyProgressPayload>>(new Set())
+  const live = livePhases(phases)
+  const chipPhases = livePhaseList(phases)
+  const letters = phaseLetters(chipPhases)
+  const [bulkTouched, setBulkTouched] = useState<Set<string>>(new Set())
 
   const q = search.trim().toLowerCase()
-  const visible = q ? rows.filter(r => r.mark.toLowerCase().includes(q)) : rows
+  // Marks whose stored kg is above their BOM weight (not shown to customers — they have no weights).
+  const hasOver = (r: ProgressZoneRow) => Object.keys(r.kg_over ?? {}).length > 0
+  const overCount = customer ? 0 : rows.filter(hasOver).length
+  const [overOnly, setOverOnly] = useState(false)
+  const overActive = overOnly && overCount > 0
+  const visible = rows.filter(r => (!q || r.mark.toLowerCase().includes(q)) && (!overActive || hasOver(r)))
 
   // Clicking a piece in the 3D viewer sets selectedAssemblyId — scroll that
   // row into view here so the table follows the 3D selection. If an active
@@ -196,18 +190,22 @@ export function ProgressAssemblyTable({
     rowRefs.current.get(selectedAssemblyId)?.scrollIntoView({ block: 'start', behavior: 'smooth' })
   }, [selectedAssemblyId, rows, q])
 
-  // Three separate footer numbers matching the backend rollup exactly:
-  // fab weighted by weight_kg, load/erection by pieces (Σ/Σ).
+  // One footer number per phase, matching the backend rollup: Σ/Σ by pieces when every
+  // active stage of the phase is pcs, otherwise weighted by weight_kg (a mark with no
+  // weight, or a customer view with no weight_kg at all, falls back to pieces / adds nothing).
   const totalWeight = rows.reduce((s, r) => s + (r.weight_kg ?? 0), 0)
   const effQty = (r: ProgressZoneRow) => Math.max(1, Math.round(r.qty ?? 1))
-  const totalQty = rows.reduce((s, r) => s + effQty(r), 0)
-  // Customers get no weight_kg (stripped server-side) — fall back to a
-  // piece-weighted fab average rather than a misleading 0%.
-  const fabPct = totalWeight > 0
-    ? rows.reduce((s, r) => s + (r.weight_kg ?? 0) * r.fab_pct, 0) / totalWeight
-    : customer && totalQty > 0 ? rows.reduce((s, r) => s + effQty(r) * r.fab_pct, 0) / totalQty : 0
-  const loadedPcs = rows.reduce((s, r) => s + Math.min(effQty(r), r.loaded_pcs), 0)
-  const erectedPcs = rows.reduce((s, r) => s + Math.min(effQty(r), r.erected_pcs), 0)
+  const phaseFooter = (p: ProgressPhaseDef) => {
+    const byPcs = p.stages.filter(s => s.active).every(s => s.input_type === 'pcs')
+    const useQty = byPcs || (customer && totalWeight <= 0)
+    let num = 0, den = 0
+    for (const r of rows) {
+      const w = useQty ? effQty(r) : (r.weight_kg ?? 0)
+      num += w * (r.phase_pct?.[p.id] ?? 0)
+      den += w
+    }
+    return den > 0 ? num / den : 0
+  }
 
   // BIM-first progress entry (2026-09) — one zone's table is either all
   // placeholder rows or all real rows (rows come from a single getZoneRows
@@ -216,7 +214,7 @@ export function ProgressAssemblyTable({
   const showWeight = !isPlaceholderZone && !customer
   const colCount = (customer ? 2 : 4) + (showWeight ? 1 : 0)
 
-  const setBulkField = <K extends keyof BulkUpdateAssemblyProgressPayload>(field: K, value: BulkUpdateAssemblyProgressPayload[K]) => {
+  const setBulkField = (field: string, value: unknown) => {
     setBulkDraft(d => ({ ...d, [field]: value }))
     setBulkTouched(t => new Set(t).add(field))
   }
@@ -230,7 +228,7 @@ export function ProgressAssemblyTable({
   const applyBulk = () => {
     if (!bulkTouched.size || !bulkIds.size) return
     const payload: BulkUpdateAssemblyProgressPayload = {}
-    for (const field of bulkTouched) (payload as Record<string, unknown>)[field] = bulkDraft[field]
+    for (const field of bulkTouched) (payload as Record<string, unknown>)[field] = (bulkDraft as Record<string, unknown>)[field] === '' ? 0 : (bulkDraft as Record<string, unknown>)[field]
     onBulkUpdate([...bulkIds], payload)
     clearBulkSelection()
   }
@@ -252,6 +250,21 @@ export function ProgressAssemblyTable({
           Assemblies
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: 14 }}>
+          {overCount > 0 && (
+            <button
+              type="button"
+              onClick={() => setOverOnly(v => !v)}
+              aria-pressed={overActive}
+              title={overActive ? 'Show all marks' : 'Show only marks whose kg is above the BOM weight'}
+              style={{
+                display: 'inline-flex', alignItems: 'center', gap: 5, font: 'inherit', fontSize: 11, fontWeight: 700, whiteSpace: 'nowrap',
+                padding: '3px 9px', borderRadius: 999, cursor: 'pointer',
+                border: '1px solid var(--color-ssi-600)', background: overActive ? 'var(--color-ssi-600)' : 'var(--color-ssi-50)', color: overActive ? 'white' : 'var(--color-ssi-600)',
+              }}
+            >
+              {overCount} over BOM weight{overActive && <X size={11} aria-hidden />}
+            </button>
+          )}
           <div style={{ position: 'relative', width: 200 }}>
             <Search size={13} style={{ position: 'absolute', left: 8, top: '50%', transform: 'translateY(-50%)', color: '#ABABAB' }} />
             <input
@@ -277,110 +290,18 @@ export function ProgressAssemblyTable({
               <X size={13} /> Clear
             </button>
           </div>
-          {/* Grouped to match the single-row edit panel below (Fabrication /
-              Material Payment / Transport / Erection, same group headers and
-              grid layout) — this used to be one undifferentiated flex-wrap
-              of every field, which drifted from that panel's structure. */}
-          <SectionHeader label="Fabrication" notes={lockedNotes(canBulk, 'fabrication', 'fab_dates')} dim={!canBulk.has('fabrication')} />
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(5, 1fr)', gap: '10px 12px', marginBottom: 12 }}>
-            {FAB_STAGES.map(stage => (
-              <FieldGroup key={stage} label={STAGE_LABEL[stage]}>
-                <PctInput
-                  placeholder="—"
-                  value={bulkTouched.has(stage) ? bulkDraft[stage] ?? '' : ''}
-                  disabled={!canBulk.has('fabrication')}
-                  onChange={e => setBulkField(stage, e.target.value === '' ? 0 : clampPct(Number(e.target.value)))}
-                  style={{ color: bulkTouched.has(stage) ? '#1A1A1A' : '#ABABAB' }}
-                />
-              </FieldGroup>
-            ))}
-          </div>
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, 1fr)', gap: '10px 14px', marginBottom: 16 }}>
-            {FAB_DATE_FIELDS.map(field => (
-              <FieldGroup key={field} label={FAB_DATE_LABEL[field]}>
-                <input
-                  type="date"
-                  value={bulkDraft[field] ? toInputDate(bulkDraft[field] as string) : ''}
-                  disabled={!canBulk.has('fab_dates')}
-                  style={{ ...dateInput, width: '100%', color: bulkTouched.has(field) ? '#1A1A1A' : '#ABABAB' }}
-                  {...dateInputGuardHandlers(v => setBulkField(field, v || null), DATE_GUARD_LABEL[field])}
-                />
-              </FieldGroup>
-            ))}
-          </div>
-
-          <SectionHeader label="Material Payment" notes={lockedNotes(canBulk, 'payment')} dim={!canBulk.has('payment')} />
-          <div style={{ display: 'flex', marginBottom: 16 }}>
-            <FieldGroup label="Status">
-              <select
-                value={bulkTouched.has('payment_status') ? bulkDraft.payment_status ?? '' : ''}
-                disabled={!canBulk.has('payment')}
-                onChange={e => setBulkField('payment_status', e.target.value as PaymentStatus)}
-                style={{ ...dateInput, width: 140, color: bulkTouched.has('payment_status') ? '#1A1A1A' : '#ABABAB' }}
-              >
-                <option value="" disabled>No change</option>
-                {PAYMENT_STATUSES.map(s => <option key={s} value={s}>{s}</option>)}
-              </select>
-            </FieldGroup>
-          </div>
-
-          {/* Transport — load dates + pieces loaded (as a "set full" flag;
-              see the comment on the field below for why). */}
-          <SectionHeader label="Transport" notes={lockedNotes(canBulk, 'transport', 'transport_dates')} dim={!canBulk.has('transport')} />
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '10px 14px', marginBottom: 16 }}>
-            {DATE_FIELDS.map(field => (
-              <FieldGroup key={field} label={DATE_LABEL[field]}>
-                <input
-                  type="date"
-                  value={bulkDraft[field] ? toInputDate(bulkDraft[field] as string) : ''}
-                  disabled={!canBulk.has('transport_dates')}
-                  style={{ ...dateInput, width: '100%', color: bulkTouched.has(field) ? '#1A1A1A' : '#ABABAB' }}
-                  {...dateInputGuardHandlers(v => setBulkField(field, v || null), DATE_GUARD_LABEL[field])}
-                />
-              </FieldGroup>
-            ))}
-            {/* Same raw pcs count as the single-row form — selected rows can
-                have different qty, so the backend clamps each row
-                independently to its own qty rather than sharing one cap. */}
-            <FieldGroup label="Loaded (pcs)">
-              <input
-                type="number" min={0} placeholder="—"
-                value={bulkTouched.has('loaded_pcs') ? bulkDraft.loaded_pcs ?? '' : ''}
-                disabled={!canBulk.has('transport')}
-                onChange={e => setBulkField('loaded_pcs', e.target.value === '' ? 0 : Math.max(0, Math.round(Number(e.target.value))))}
-                style={{ ...numInput, color: bulkTouched.has('loaded_pcs') ? '#1A1A1A' : '#ABABAB' }}
-              />
-            </FieldGroup>
-          </div>
-
-          {/* Erection — Plan/Actual Finish first (Transport's Plan→Actual
-              order), then pieces erected (full = done). */}
-          <SectionHeader label="Erection" notes={lockedNotes(canBulk, 'erection', 'erection_dates')} dim={!canBulk.has('erection')} />
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '10px 14px' }}>
-            {ERECTION_DATE_FIELDS.map(field => (
-              <FieldGroup key={field} label={ERECTION_DATE_LABEL[field]}>
-                <input
-                  type="date"
-                  value={bulkDraft[field] ? toInputDate(bulkDraft[field] as string) : ''}
-                  disabled={!canBulk.has('erection_dates')}
-                  style={{ ...dateInput, width: '100%', color: bulkTouched.has(field) ? '#1A1A1A' : '#ABABAB' }}
-                  {...dateInputGuardHandlers(v => setBulkField(field, v || null), DATE_GUARD_LABEL[field])}
-                />
-              </FieldGroup>
-            ))}
-            <FieldGroup label="Erected (pcs)">
-              <input
-                type="number" min={0} placeholder="—"
-                value={bulkTouched.has('erected_pcs') ? bulkDraft.erected_pcs ?? '' : ''}
-                disabled={!canBulk.has('erection')}
-                onChange={e => setBulkField('erected_pcs', e.target.value === '' ? 0 : Math.max(0, Math.round(Number(e.target.value))))}
-                style={{ ...numInput, color: bulkTouched.has('erected_pcs') ? '#1A1A1A' : '#ABABAB' }}
-              />
-            </FieldGroup>
-          </div>
+          {/* The same phase sections as the single-row panel below. pcs and kg
+              take a raw value — each selected row clamps to its own qty / weight. */}
+          {!live.length && <NoStagesNotice />}
+          {live.map(p => (
+            <PhaseSection
+              key={p.id} phase={p} values={bulkDraft as Record<string, unknown>} onSet={setBulkField} touched={bulkTouched}
+              qty={1} weightKg={null} saving={false} bulk canEdit={p.can_edit}
+            />
+          ))}
 
           <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginTop: 16 }}>
-            {canUpdate && canBulk.size > 0 && (
+            {canUpdate && canEditAnyPhase(live) && (
               <button
                 onClick={applyBulk}
                 disabled={saving || !bulkTouched.size}
@@ -420,7 +341,6 @@ export function ProgressAssemblyTable({
             {visible.map(r => {
               const expanded = expandedId === r.assembly_id
               const checked = bulkIds.has(r.assembly_id)
-              const qty = effQty(r)
               return (
                 <Fragment key={r.assembly_id}>
                   <tr
@@ -466,27 +386,33 @@ export function ProgressAssemblyTable({
                         {r.weight_kg != null ? `${r.weight_kg.toFixed(1)} kg` : '—'}
                       </td>
                     )}
-                    <td style={td} title={STATUS_META[r.status].label}>
-                      {/* Each chip's color is its own metric's completeness —
-                          not the row's single derived status — so all four
-                          phases stay independently scannable at a glance. */}
+                    <td style={td} title={statusLabelOf(r, phases)}>
+                      {/* Each chip's colour is its own phase's completeness —
+                          not the row's single derived status — so every phase
+                          stays independently scannable at a glance. The letter
+                          carries the phase name as its hover title. */}
                       <div style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
-                        <ProgressChip
-                          label="F" value={`${r.fab_pct.toFixed(0)}%`}
-                          color={metricColor(r.fab_pct >= 100, r.fab_pct > 0, PHASE_META.fabrication.dark, PHASE_META.fabrication.light)}
-                        />
-                        <ProgressChip
-                          label="M" value={`${r.payment_pct}%`} title={r.payment_status}
-                          color={metricColor(r.payment_status === 'Paid', false, PHASE_META.payment.dark, PHASE_META.payment.light)}
-                        />
-                        <ProgressChip
-                          label="T" value={`${r.load_pct}%`} title={`${r.loaded_pcs}/${qty} pcs loaded`}
-                          color={metricColor(r.loaded_pcs >= qty, r.loaded_pcs > 0, PHASE_META.load.dark, PHASE_META.load.light)}
-                        />
-                        <ProgressChip
-                          label="E" value={`${r.erect_pct}%`} title={`${r.erected_pcs}/${qty} pcs erected`}
-                          color={metricColor(r.erected_pcs >= qty, r.erected_pcs > 0, PHASE_META.erection.dark, PHASE_META.erection.light)}
-                        />
+                        {chipPhases.map(p => {
+                          const pct = r.phase_pct?.[p.id]
+                          const waits = pct === null
+                          const state = r.phases?.[p.id]
+                          const over = p.stages.some(s => (r.kg_over?.[s.id] ?? 0) > 0)
+                          return (
+                            <Fragment key={p.id}>
+                              <ProgressChip
+                                label={letters.get(p.id) ?? '?'} value={waits ? '—' : `${Math.round(pct ?? 0)}%`}
+                                title={waits ? `${p.name} — waiting for BOM weight` : p.name}
+                                color={state?.passed ? phaseColorOf(p, state.shade) : NEUTRAL_METRIC}
+                              />
+                              {over && (
+                                <span
+                                  title={`Over BOM weight by ${Object.values(r.kg_over).reduce((a, b) => a + b, 0).toLocaleString('en-US')} kg — fix the kg`}
+                                  style={{ color: 'var(--color-ssi-600)', fontWeight: 800, fontSize: 12, lineHeight: 1 }}
+                                >!</span>
+                              )}
+                            </Fragment>
+                          )
+                        })}
                       </div>
                     </td>
                     {!customer && <td style={{ ...td, textAlign: 'center' }}>
@@ -539,11 +465,12 @@ export function ProgressAssemblyTable({
                       <td colSpan={colCount} style={{ padding: '14px 16px 16px', borderBottom: '1px solid #EDEFF2' }}>
                         <ProgressEditFields
                           row={r}
+                          phases={phases}
                           draft={editDraft}
                           onChange={setEditDraft}
                           saving={saving}
                           onSave={() => {
-                            const payload = diffDraft(editDraft, r)
+                            const payload = diffDraft(editDraft, r, phases)
                             if (Object.keys(payload).length) onUpdate(r.assembly_id, payload)
                             closeEdit()
                           }}
@@ -569,9 +496,9 @@ export function ProgressAssemblyTable({
                 <td colSpan={colCount} style={{ padding: '10px 12px', fontSize: 11.5, color: '#8E8E8E', borderTop: '1px solid #E0E0E0' }}>
                   {rows.length} assemblies
                   {!customer && <> · <b style={{ ...mono, color: '#1A1A1A' }}>{(totalWeight / 1000).toFixed(1)} t</b> total</>}
-                  {' · '}fab <b style={{ ...mono, color: '#1A1A1A' }}>{fabPct.toFixed(1)}%</b>
-                  {' · '}load <b style={{ ...mono, color: '#1A1A1A' }} title={`${loadedPcs}/${totalQty} pcs`}>{totalQty > 0 ? Math.round((loadedPcs / totalQty) * 100) : 0}%</b>
-                  {' · '}erect <b style={{ ...mono, color: '#1A1A1A' }} title={`${erectedPcs}/${totalQty} pcs`}>{totalQty > 0 ? Math.round((erectedPcs / totalQty) * 100) : 0}%</b>
+                  {chipPhases.map(p => (
+                    <Fragment key={p.id}>{' · '}<span title={p.name}>{letters.get(p.id)}</span> <b style={{ ...mono, color: 'var(--color-chrome-900)' }}>{phaseFooter(p).toFixed(p.stages.filter(s => s.active).every(s => s.input_type === 'pcs') ? 0 : 1)}%</b></Fragment>
+                  ))}
                 </td>
               </tr>
             </tfoot>

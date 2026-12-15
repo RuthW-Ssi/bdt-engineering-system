@@ -242,7 +242,7 @@ export function parseMachineTimes(txt: string, pierces?: number): MachineTimes |
   const totalAt = body.search(/^Total\b/m)
   if (totalAt < 0) return null
   const header = body.search(/^m\tmm\/min/m) // the units row; numbers start after it
-  const tokens = body.slice(header >= 0 ? header + 8 : 0, totalAt).match(/\d+(?:\.\d+)?/g) ?? []
+  const tokens: string[] = body.slice(header >= 0 ? header + 8 : 0, totalAt).match(/\d+(?:\.\d+)?/g) ?? []
   const ints = tokens.filter(t => !t.includes('.')).map(Number)
   const counted = (v: number) => ints.filter(x => x === v).length
   const feeds = [...new Set(ints.filter(v => v >= 100 && v !== pierces && counted(v) === 1))].sort((a, b) => a - b)

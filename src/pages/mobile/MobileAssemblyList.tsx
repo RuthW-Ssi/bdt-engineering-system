@@ -1,9 +1,9 @@
 import { useState } from 'react'
 import { useNavigate, useParams } from 'react-router-dom'
-import { Search, ChevronRight, ChevronDown, ChevronUp, RotateCcw, Info as InfoIcon, LayoutDashboard, Cuboid as CuboidIcon, Boxes } from 'lucide-react'
+import { Search, ChevronRight, ChevronDown, ChevronUp, RotateCcw, Info as InfoIcon, LayoutDashboard, Cuboid as CuboidIcon, Boxes, X } from 'lucide-react'
 import {
   useProgressZoneRows, useProgressOverview, useProgressBimMatch,
-  useDeletedPlaceholderAssemblies, useRestorePlaceholderAssembly,
+  useDeletedPlaceholderAssemblies, useRestorePlaceholderAssembly, useProgressStages,
 } from '../../hooks/useProjectProgress'
 import { useProject } from '../../hooks/useProjects'
 import { useProjectZones } from '../../hooks/useProjectZones'
@@ -16,14 +16,8 @@ import { MobileBimCard } from '../../components/mobile/MobileBimCard'
 import { MobileTabBar } from '../../components/mobile/MobileTabBar'
 import { useIsCustomer } from '../../hooks/useIsCustomer'
 import { computeDelayInfo, DELAY_STATUS_COLOR, type DelayStatus } from '../../components/progress/delayStatus'
-
-const STATUS_DOT: Record<string, string> = {
-  notstart: '#C2C2C2',
-  fabrication: '#BA7517',
-  load: '#185FA5',
-  erection: '#639922',
-  done: '#27500A',
-}
+import { PhasePctList } from '../../components/progress/PhasePctList'
+import { defaultPhaseColor, livePhaseList } from '../../components/progress/statusMeta'
 
 // Short status words only (Overdue/At risk/On track) — the tooltip-grade
 // "Complete"/"Not due yet" copy stays desktop-only since mobile has no
@@ -47,16 +41,20 @@ export function MobileAssemblyList() {
   const [zoneInfoOpen, setZoneInfoOpen] = useState(false)
 
   const { data: overview } = useProgressOverview(code)
+  const livePhases = livePhaseList(useProgressStages(code).data?.phases ?? [])
   const { data: project } = useProject(code)
   const { data: projectZones } = useProjectZones(project?.id)
   const { data: zoneBimMatch } = useProgressBimMatch(code, zoneIdNum)
   const zoneRollup = overview?.zones.find(z => z.zone_id === zoneIdNum)
   const zoneDetail = projectZones?.find(z => z.id === zoneIdNum)
-  const zoneDelayInfo = zoneDetail && zoneRollup && !customer
-    ? computeDelayInfo(zoneDetail.target_start, zoneDetail.target_end, zoneRollup.fab_pct * 0.5 + zoneRollup.erect_pct * 0.5)
+  const zoneDelayInfo = zoneDetail && zoneRollup && !customer && zoneRollup.combined_pct != null
+    ? computeDelayInfo(zoneDetail.target_start, zoneDetail.target_end, zoneRollup.combined_pct)
     : null
 
-  const rows = (data ?? []).filter(r => !q.trim() || r.mark.toLowerCase().includes(q.trim().toLowerCase()))
+  const [overOnly, setOverOnly] = useState(false)
+  const overOf = (r: { kg_over?: Record<number, number> }) => Object.values(r.kg_over ?? {}).reduce((a, b) => a + b, 0)
+  const overCount = customer ? 0 : (data ?? []).filter(r => overOf(r) > 0).length
+  const rows = (data ?? []).filter(r => (!q.trim() || r.mark.toLowerCase().includes(q.trim().toLowerCase())) && (!overOnly || overOf(r) > 0))
   const isPlaceholderZone = (data?.length ?? 0) > 0 && data![0].is_placeholder
   // Restore is gated on 'delete' (its own tier), not 'update' — see the
   // design note on projects.controller.ts's deletePlaceholderAssembly.
@@ -109,7 +107,7 @@ export function MobileAssemblyList() {
               <InfoIcon size={13} className="flex-shrink-0" style={{ opacity: 0.5 }} />
             </button>
           )}
-          {zoneRollup && <MobileProgressStatCards total={zoneRollup} />}
+          {zoneRollup && <MobileProgressStatCards total={zoneRollup} phases={livePhases} />}
         </div>
 
         {tab === '3d' && (
@@ -140,6 +138,16 @@ export function MobileAssemblyList() {
             />
           </div>
 
+          {overCount > 0 && (
+            <button
+              onClick={() => setOverOnly(o => !o)} aria-pressed={overOnly}
+              className="self-start inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-[12px] font-semibold border"
+              style={{ borderColor: 'var(--color-ssi-600)', background: overOnly ? 'var(--color-ssi-600)' : 'white', color: overOnly ? 'white' : 'var(--color-ssi-600)' }}
+            >
+              {overCount} over BOM weight{overOnly && <X size={12} />}
+            </button>
+          )}
+
           {isLoading && <div className="text-center text-chrome-400 text-sm py-10">Loading…</div>}
           {!isLoading && rows.length === 0 && (
             <div className="text-center text-chrome-400 text-sm py-10">No assemblies found</div>
@@ -158,7 +166,7 @@ export function MobileAssemblyList() {
               >
                 <span
                   className="flex-shrink-0 w-2.5 h-2.5 rounded-full"
-                  style={{ background: STATUS_DOT[r.status] ?? '#C2C2C2' }}
+                  style={{ background: defaultPhaseColor(r, livePhases) }}
                   aria-hidden
                 />
                 <div className="min-w-0 flex-1">
@@ -167,10 +175,12 @@ export function MobileAssemblyList() {
                     {r.stale && <span className="ml-1.5 text-[10px] font-bold text-amber-700 bg-amber-50 px-1.5 py-0.5 rounded">⚠ stale</span>}
                   </div>
                   <div className="text-xs text-chrome-400">
-                    {r.is_placeholder
-                      ? `Fab ${Math.round(r.fab_pct)}%`
-                      : `Fab ${Math.round(r.fab_pct)}% · Load ${r.loaded_pcs}/${r.qty ?? 1} · Erect ${r.erected_pcs}/${r.qty ?? 1}`}
+                    <PhasePctList dim phases={r.is_placeholder ? livePhases.slice(0, 1) : livePhases} pcts={r.phase_pct ?? {}} />
+                    {!customer && overOf(r) > 0 && <span className="ml-1.5 font-extrabold" style={{ color: 'var(--color-ssi-600)' }} aria-hidden>!</span>}
                   </div>
+                  {!customer && overOf(r) > 0 && (
+                    <div className="text-[11px] mt-0.5" style={{ color: 'var(--color-ssi-600)', opacity: 0.8 }}>Over BOM weight by {overOf(r).toLocaleString('en-US')} kg</div>
+                  )}
                 </div>
                 {!customer && <ChevronRight size={18} className="text-chrome-200 flex-shrink-0" />}
               </Row>

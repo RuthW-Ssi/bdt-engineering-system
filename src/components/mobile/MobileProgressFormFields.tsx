@@ -2,55 +2,20 @@ import { useEffect, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { toast } from 'sonner'
 import { Trash2 } from 'lucide-react'
-import { useUpdateAssemblyProgress, useDeletePlaceholderAssembly } from '../../hooks/useProjectProgress'
+import { useUpdateAssemblyProgress, useDeletePlaceholderAssembly, useProgressStages } from '../../hooks/useProjectProgress'
 import { usePermission } from '../../hooks/usePermission'
 import { useConfirm } from '../ui/ConfirmDialog'
-import { FAB_STAGES, PAYMENT_STATUSES } from '../../api/projectProgress'
-import type { ProgressZoneRow, UpdateAssemblyProgressPayload, FabStage, PaymentStatus } from '../../api/projectProgress'
+import type { ProgressPhaseDef, ProgressStageDef, ProgressZoneRow, UpdateAssemblyProgressPayload } from '../../api/projectProgress'
+import { fieldLabel } from '../../lib/fabStageLabels'
+import {
+  rowToDraft, diffDraft, NO_STAGES_MESSAGE, hasWeight, waitsForWeight, waitingText, fmtKg, livePhases, activeStagesOf, stageKeyOf, dateKeyOf, dateLabels, phasePct,
+  clampPct, clampPcs, toInputDate,
+} from '../progress/progressEditShared'
 import { MobileDateWheelPicker } from './MobileDateWheelPicker'
-import { useAuth } from '../../context/AuthContext'
-import { editableGroups, lockedNotes, type ProgressGroupKey } from '../../lib/progressDepartments'
+import { editableByText, lockedNote, canEditAnyPhase } from '../../lib/progressDepartments'
 
-const STAGE_LABEL: Record<FabStage, string> = {
-  cut: 'Cut', buildup: 'Build-Up', weld1: 'Weld', fitup_drill: 'Fitup/Drill', weld2: 'Weld (2)',
-  qc_inspection: 'QC Inspection', primer: 'Primer', fireproof: 'Fireproof', top_coat: 'TOP', qc_final: 'QC Final',
-}
-
-// Same clamp semantics as the desktop table (ProgressAssemblyTable.tsx) —
-// kept as a small local copy rather than exporting from that file, since
-// this is the only other consumer and the two forms otherwise share nothing.
-const clampPct = (v: number) => Math.min(100, Math.max(0, Math.round(v)))
-const clampPcs = (v: number, qty: number | null) => Math.min(Math.max(1, Math.round(qty ?? 1)), Math.max(0, Math.round(v)))
-const toInputDate = (v: string | null) => (v ? v.slice(0, 10) : '')
-
-function rowToDraft(r: ProgressZoneRow): UpdateAssemblyProgressPayload {
-  return {
-    ...Object.fromEntries(FAB_STAGES.map(s => [s, r[s]])),
-    fab_plan_finish_date: r.fab_plan_finish_date,
-    fab_actual_finish_date: r.fab_actual_finish_date,
-    plan_load_date: r.plan_load_date,
-    actual_load_date: r.actual_load_date,
-    loaded_pcs: r.loaded_pcs,
-    erected_pcs: r.erected_pcs,
-    payment_status: r.payment_status,
-    erection_plan_finish_date: r.erection_plan_finish_date,
-    erection_actual_finish_date: r.erection_actual_finish_date,
-  }
-}
-
-const EDIT_FIELDS = [
-  ...FAB_STAGES, 'fab_plan_finish_date', 'fab_actual_finish_date',
-  'plan_load_date', 'actual_load_date', 'loaded_pcs', 'erected_pcs',
-  'payment_status', 'erection_plan_finish_date', 'erection_actual_finish_date',
-] as const
-
-function diffDraft(draft: UpdateAssemblyProgressPayload, original: ProgressZoneRow): UpdateAssemblyProgressPayload {
-  const payload: UpdateAssemblyProgressPayload = {}
-  for (const f of EDIT_FIELDS) if (draft[f as keyof typeof draft] !== original[f as keyof ProgressZoneRow]) {
-    (payload as Record<string, unknown>)[f] = draft[f as keyof typeof draft]
-  }
-  return payload
-}
+// rowToDraft / diffDraft are the desktop form's (progressEditShared) — the
+// form is the project's phases, each with its stages and dates (2026-12-14).
 
 const section = 'text-[11px] font-bold uppercase tracking-wide text-ssi-600 mt-5 mb-2 first:mt-0'
 const label = 'block text-xs font-medium text-chrome-600 mb-1'
@@ -67,26 +32,82 @@ interface Props {
   variant: 'page' | 'sheet'
 }
 
-// Section title; a section the user's department doesn't own shows a lock
-// note (2026-09-29) instead of being hidden.
-function Section({ title, notes }: { title: string; notes: string[] }) {
+// Phase title with "Editable by …" and its % on the right; a phase the user's
+// department can't edit shows a lock note instead of being hidden.
+function Section({ title, meta, note, right }: { title: string; meta: string; note: string | null; right: string }) {
   return (
-    <div className={section}>
+    <div className={`${section} flex items-baseline gap-2`}>
       {title}
-      {notes.map(n => <span key={n} className="ml-2 text-[11px] font-medium normal-case tracking-normal text-chrome-400">{n} <span className="text-ssi-600">*</span></span>)}
+      <span className="text-[11px] font-medium normal-case tracking-normal text-chrome-400">{note ?? meta}{note && <span className="text-ssi-600"> *</span>}</span>
+      <span className="ml-auto font-mono text-[12px] normal-case tracking-normal text-chrome-700">{right}</span>
+    </div>
+  )
+}
+
+// One stage's input by its type (mobile styling).
+function StageField({ stage, value, onSet, qty, weightKg, disabled, original, overBy }: {
+  stage: ProgressStageDef; value: unknown; onSet: (v: unknown) => void; qty: number; weightKg: number | null; disabled: boolean
+  original?: Record<string, unknown>; overBy?: number
+}) {
+  const key = stageKeyOf(stage)
+  const dis = 'disabled:bg-chrome-50 disabled:text-chrome-400'
+  if (stage.input_type === 'pct') {
+    return (
+      <div className="min-w-0">
+        <label className={label}>{fieldLabel(key)}</label>
+        <div className="relative">
+          <input type="number" min={0} max={100} inputMode="numeric" value={(value as number | '') ?? 0} disabled={disabled} onFocus={e => e.target.select()}
+            onChange={e => onSet(e.target.value === '' ? '' : Number(e.target.value))}
+            onBlur={() => onSet(clampPct(Number(value ?? 0)))}
+            className={`${input} pr-8 ${dis}`} />
+          <span className="absolute right-3 top-1/2 -translate-y-1/2 text-xs text-chrome-400">%</span>
+        </div>
+      </div>
+    )
+  }
+  if (stage.input_type === 'pcs') {
+    return (
+      <div className="min-w-0">
+        <label className={label}>{stage.name} (pcs, max {qty})</label>
+        <input type="number" min={0} max={qty} inputMode="numeric" disabled={disabled} value={(value as number) ?? 0} onFocus={e => e.target.select()}
+          onChange={e => onSet(clampPcs(Number(e.target.value), qty))} className={`${input} ${dis}`} />
+      </div>
+    )
+  }
+  if (stage.input_type === 'kg') {
+    // No weight yet: typed raw, no max (the % waits for the BOM weight).
+    const weighed = hasWeight(weightKg)
+    const changed = Number(value ?? 0) !== Number(original?.[key] ?? 0)
+    const over = weighed && Number(value ?? 0) > (weightKg ?? 0) && changed
+    const storedOver = weighed && !changed && (overBy ?? 0) > 0
+    return (
+      <div className="min-w-0">
+        <label className={label}>{weighed ? `${stage.name} / ${fmtKg(weightKg ?? 0)} kg` : `${stage.name} (kg)`}</label>
+        <input type="number" min={0} step="any" inputMode="decimal" disabled={disabled} value={(value as number) ?? 0}
+          onFocus={e => e.target.select()}
+          onChange={e => onSet(e.target.value === '' ? 0 : Math.max(0, Number(e.target.value)))}
+          className={`${input} ${dis} ${over || storedOver ? 'border-ssi-600' : ''}`} />
+        {over && <div className="text-[11px] text-ssi-600 mt-1">max {fmtKg(weightKg ?? 0)} kg</div>}
+        {storedOver && <div className="text-[11px] text-ssi-600 mt-1">over BOM weight by {fmtKg(overBy ?? 0)} kg</div>}
+      </div>
+    )
+  }
+  return (
+    <div className="min-w-0">
+      <label className={label}>{fieldLabel(key)}</label>
+      <select disabled={disabled} value={String(value ?? '')} onChange={e => onSet(e.target.value)} className={`${input} ${dis}`}>
+        {stage.status_values.map(v => <option key={v} value={v}>{v}</option>)}
+      </select>
     </div>
   )
 }
 
 export function MobileProgressFormFields({ code, row, onSaved, variant }: Props) {
   const canUpdate = usePermission('project-tracking', 'update')
-  // Each section is editable by one department only (2026-09-29) — the
-  // backend enforces it; locked sections stay visible with a note.
-  const { user } = useAuth()
-  const depts = editableGroups(user?.role)
-  const can = (g: ProgressGroupKey) => canUpdate && depts.has(g)
-  // Notes only matter to someone who could otherwise edit (canUpdate).
-  const notes = (main: ProgressGroupKey, dates?: ProgressGroupKey) => (canUpdate ? lockedNotes(depts, main, dates) : [])
+  // Each phase is editable by the departments it lists (+ BCD, admin) — the
+  // backend enforces it; locked phases stay visible with a note.
+  const phases: ProgressPhaseDef[] = useProgressStages(code).data?.phases ?? []
+  const live = livePhases(phases)
   // Delete is gated on its own permission tier, separate from ordinary
   // progress-entry 'update' — see the design note on projects.controller.ts's
   // deletePlaceholderAssembly endpoint.
@@ -107,16 +128,19 @@ export function MobileProgressFormFields({ code, row, onSaved, variant }: Props)
     deleteMutation.mutate(row.assembly_id, { onSuccess: () => navigate(-1) })
   }
 
-  const [draft, setDraft] = useState<UpdateAssemblyProgressPayload>(() => rowToDraft(row))
+  const [draft, setDraft] = useState<UpdateAssemblyProgressPayload>(() => rowToDraft(row, phases))
   // Resync only when switching assemblies, not on every local edit.
-  useEffect(() => { setDraft(rowToDraft(row)) }, [row.assembly_id])
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  useEffect(() => { setDraft(rowToDraft(row, phases)) }, [row.assembly_id, phases.length])
 
-  const qty = row.qty ?? 1
-  const set = <K extends keyof UpdateAssemblyProgressPayload>(k: K, v: UpdateAssemblyProgressPayload[K]) =>
-    setDraft(d => ({ ...d, [k]: v }))
+  const qty = Math.max(1, Math.round(row.qty ?? 1))
+  const d = draft as Record<string, unknown>
+  const set = (k: string, v: unknown) => setDraft(prev => ({ ...prev, [k]: v }) as UpdateAssemblyProgressPayload)
+  const kgOver = live.some(p => activeStagesOf(p).some(s => s.input_type === 'kg' && (row.weight_kg ?? 0) > 0
+    && Number(d[stageKeyOf(s)] ?? 0) > (row.weight_kg ?? 0) && Number(d[stageKeyOf(s)] ?? 0) !== Number((row as unknown as Record<string, unknown>)[stageKeyOf(s)] ?? 0)))
 
   const handleSave = () => {
-    const payload = diffDraft(draft, row)
+    const payload = diffDraft(draft, row, phases)
     if (!Object.keys(payload).length) { toast.info('No changes to save'); return }
     updateMutation.mutate(
       { assemblyId: row.assembly_id, payload },
@@ -137,121 +161,38 @@ export function MobileProgressFormFields({ code, row, onSaved, variant }: Props)
           </div>
         )}
 
-        <Section title="Fabrication" notes={notes('fabrication', 'fab_dates')} />
-        <div className="grid grid-cols-2 gap-3">
-          {FAB_STAGES.map(stage => (
-            <div key={stage} className="min-w-0">
-              <label className={label}>{STAGE_LABEL[stage]}</label>
-              <div className="relative">
-                <input
-                  type="number" min={0} max={100} inputMode="numeric"
-                  value={draft[stage] ?? 0}
-                  disabled={!can('fabrication')}
-                  onChange={e => set(stage, clampPct(Number(e.target.value)))}
-                  className={`${input} pr-8 disabled:bg-chrome-50 disabled:text-chrome-400`}
-                />
-                <span className="absolute right-3 top-1/2 -translate-y-1/2 text-xs text-chrome-400">%</span>
+        {!live.length && (
+          <div className="mb-3 bg-chrome-50 border border-dashed border-chrome-200 text-chrome-600 text-sm rounded-lg p-3">{NO_STAGES_MESSAGE}</div>
+        )}
+        {live.map(p => {
+          const labels = dateLabels(p)
+          const off = !canUpdate || !p.can_edit
+          return (
+            <div key={p.id}>
+              <Section title={p.name} meta={`Editable by ${editableByText(p)}`} note={canUpdate ? lockedNote(p) : null} right={waitsForWeight(p, row.weight_kg) ? waitingText(p, d) : `${Math.round(phasePct(p, d, qty, row.weight_kg))}%`} />
+              <div className="grid grid-cols-2 gap-3">
+                {activeStagesOf(p).map(s => (
+                  <StageField key={s.id} stage={s} value={d[stageKeyOf(s)]} onSet={v => set(stageKeyOf(s), v)} qty={qty} weightKg={row.weight_kg} disabled={off} original={row as unknown as Record<string, unknown>} overBy={row.kg_over?.[s.id]} />
+                ))}
               </div>
+              {p.has_dates && (
+                <div className="grid grid-cols-2 gap-3 mt-3">
+                  {(['plan', 'actual'] as const).map(which => (
+                    <div key={which} className="min-w-0">
+                      <label className={label}>{labels[which]}</label>
+                      <MobileDateWheelPicker
+                        label={`${p.name} ${labels[which]}`}
+                        value={toInputDate((d[dateKeyOf(p, which)] as string | null) ?? null)}
+                        onChange={v => set(dateKeyOf(p, which), v)}
+                        disabled={off}
+                      />
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
-          ))}
-        </div>
-        <div className="grid grid-cols-2 gap-3 mt-3">
-          <div className="min-w-0">
-            <label className={label}>Plan Finish</label>
-            <MobileDateWheelPicker
-              label="Plan Finish"
-              value={toInputDate(draft.fab_plan_finish_date ?? null)}
-              onChange={v => set('fab_plan_finish_date', v)}
-              disabled={!can('fab_dates')}
-            />
-          </div>
-          <div className="min-w-0">
-            <label className={label}>Actual Finish</label>
-            <MobileDateWheelPicker
-              label="Actual Finish"
-              value={toInputDate(draft.fab_actual_finish_date ?? null)}
-              onChange={v => set('fab_actual_finish_date', v)}
-              disabled={!can('fab_dates')}
-            />
-          </div>
-        </div>
-
-        <Section title="Transport" notes={notes('transport', 'transport_dates')} />
-        <div className="flex flex-col gap-3">
-          <div className="grid grid-cols-2 gap-3">
-            <div className="min-w-0">
-              <label className={label}>Plan Load</label>
-              <MobileDateWheelPicker
-                label="Plan Load"
-                value={toInputDate(draft.plan_load_date ?? null)}
-                onChange={v => set('plan_load_date', v)}
-                disabled={!can('transport_dates')}
-              />
-            </div>
-            <div className="min-w-0">
-              <label className={label}>Actual Load</label>
-              <MobileDateWheelPicker
-                label="Actual Load"
-                value={toInputDate(draft.actual_load_date ?? null)}
-                onChange={v => set('actual_load_date', v)}
-                disabled={!can('transport_dates')}
-              />
-            </div>
-          </div>
-          <div className="min-w-0">
-            <label className={label}>Loaded (pcs, max {qty})</label>
-            <input type="number" min={0} max={qty} inputMode="numeric" disabled={!can('transport')}
-              value={draft.loaded_pcs ?? 0}
-              onChange={e => set('loaded_pcs', clampPcs(Number(e.target.value), qty))}
-              className={`${input} disabled:bg-chrome-50 disabled:text-chrome-400`} />
-          </div>
-        </div>
-
-        <Section title="Material Payment" notes={notes('payment')} />
-        <div className="flex flex-col gap-3">
-          <div className="min-w-0">
-            <label className={label}>Status</label>
-            <select
-              disabled={!can('payment')}
-              value={draft.payment_status ?? 'Not Disbursed'}
-              onChange={e => set('payment_status', e.target.value as PaymentStatus)}
-              className={`${input} disabled:bg-chrome-50 disabled:text-chrome-400`}
-            >
-              {PAYMENT_STATUSES.map(s => <option key={s} value={s}>{s}</option>)}
-            </select>
-          </div>
-        </div>
-
-        <Section title="Erection" notes={notes('erection', 'erection_dates')} />
-        <div className="flex flex-col gap-3">
-          <div className="min-w-0">
-            <label className={label}>Erected (pcs, max {qty})</label>
-            <input type="number" min={0} max={qty} inputMode="numeric" disabled={!can('erection')}
-              value={draft.erected_pcs ?? 0}
-              onChange={e => set('erected_pcs', clampPcs(Number(e.target.value), qty))}
-              className={`${input} disabled:bg-chrome-50 disabled:text-chrome-400`} />
-          </div>
-          <div className="grid grid-cols-2 gap-3">
-            <div className="min-w-0">
-              <label className={label}>Plan Finish</label>
-              <MobileDateWheelPicker
-                label="Plan Finish"
-                value={toInputDate(draft.erection_plan_finish_date ?? null)}
-                onChange={v => set('erection_plan_finish_date', v)}
-                disabled={!can('erection_dates')}
-              />
-            </div>
-            <div className="min-w-0">
-              <label className={label}>Actual Finish</label>
-              <MobileDateWheelPicker
-                label="Actual Finish"
-                value={toInputDate(draft.erection_actual_finish_date ?? null)}
-                onChange={v => set('erection_actual_finish_date', v)}
-                disabled={!can('erection_dates')}
-              />
-            </div>
-          </div>
-        </div>
+          )
+        })}
 
         {/* Delete only ever applies to placeholder (Pending BOM) assemblies,
             and only from the full-page form — not the quick-edit sheet
@@ -271,7 +212,7 @@ export function MobileProgressFormFields({ code, row, onSaved, variant }: Props)
         )}
       </div>
 
-      {canUpdate && depts.size > 0 && (
+      {canUpdate && canEditAnyPhase(live) && (
         <div
           className={
             variant === 'page'
@@ -281,7 +222,7 @@ export function MobileProgressFormFields({ code, row, onSaved, variant }: Props)
         >
           <button
             onClick={handleSave}
-            disabled={updateMutation.isPending}
+            disabled={updateMutation.isPending || kgOver}
             className="w-full py-3.5 rounded-lg bg-ssi-600 text-white font-semibold text-[15px] active:bg-ssi-800 disabled:opacity-50"
           >
             {updateMutation.isPending ? 'Saving…' : 'Save Progress'}

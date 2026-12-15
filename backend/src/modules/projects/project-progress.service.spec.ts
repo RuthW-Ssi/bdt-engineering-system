@@ -1,17 +1,19 @@
-import { ForbiddenException, NotFoundException } from '@nestjs/common'
-import { ProjectProgressService, computeFabPct, computeStatus, computePhases, effectiveQty, STAGE_WEIGHTS, FAB_STAGES } from './project-progress.service'
+import { BadRequestException, ForbiddenException, NotFoundException } from '@nestjs/common'
+import { ProjectProgressService, computePhaseStates, effectiveQty } from './project-progress.service'
+import { phaseRows, standardConfig } from './progress-test-fixtures'
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
-// Shallow-merges each top-level module (bom_assembly_progress, etc.) so an
-// override like `{ bom_assembly_progress: { upsert } }` keeps the default
-// findUnique mock instead of clobbering it — every existing test that only
-// overrides `upsert` still gets a working findUnique for free.
+const CONFIG = standardConfig() // stages: 1 Cut(60) 2 Weld(40) | 3 Paid kg | 4 Loaded pcs | 5 Erected pcs
+
+// Shallow-merges each top-level module so an override like `{ bom_assembly: { findFirst } }` keeps the other default mocks.
 function makePrisma(overrides: Record<string, unknown> = {}) {
   const base = {
     project: { findUnique: jest.fn().mockResolvedValue({ id: 1, project_code: '0X220' }) },
     project_zone: { findFirst: jest.fn().mockResolvedValue({ id: 10, project_id: 1 }), findMany: jest.fn().mockResolvedValue([]) },
-    bom_assembly: { findFirst: jest.fn(), findMany: jest.fn().mockResolvedValue([]) },
-    bom_assembly_progress: { upsert: jest.fn(), findUnique: jest.fn().mockResolvedValue(null) },
+    bom_assembly: { findFirst: jest.fn(), findMany: jest.fn().mockResolvedValue([]), update: jest.fn() },
+    project_progress_phase: { findMany: jest.fn().mockResolvedValue(phaseRows(CONFIG)) },
+    bom_assembly_stage_progress: { findMany: jest.fn().mockResolvedValue([]), upsert: jest.fn().mockResolvedValue({}) },
+    bom_assembly_phase_date: { findMany: jest.fn().mockResolvedValue([]), upsert: jest.fn().mockResolvedValue({}) },
     progress_change_batch: { create: jest.fn().mockResolvedValue({ id: 1 }) },
     progress_change_entry: { createMany: jest.fn() },
     bom_dispatch: { findMany: jest.fn().mockResolvedValue([]) },
@@ -21,600 +23,347 @@ function makePrisma(overrides: Record<string, unknown> = {}) {
   const merged: Record<string, unknown> = { ...base }
   for (const [key, value] of Object.entries(overrides)) {
     const baseValue = (base as Record<string, unknown>)[key]
-    merged[key] = value && typeof value === 'object' && baseValue && typeof baseValue === 'object'
-      ? { ...baseValue, ...value }
-      : value
+    merged[key] = value && typeof value === 'object' && baseValue && typeof baseValue === 'object' ? { ...baseValue, ...value } : value
   }
   const prisma = merged as unknown as any
-  // Supports both the legacy array-of-promises form (still used by
-  // bulkUpdateAssemblyProgress's older sibling calls, if any remain) and
-  // the interactive callback form — `tx` is just the same mock prisma
-  // object, since every mocked method already lives on it directly.
-  prisma.$transaction = jest.fn((arg: unknown) =>
-    typeof arg === 'function' ? arg(prisma) : Promise.all(arg as Promise<unknown>[]),
-  )
+  prisma.$transaction = jest.fn((arg: unknown) => (typeof arg === 'function' ? arg(prisma) : Promise.all(arg as Promise<unknown>[])))
   return prisma
 }
 
-const EMPTY = {
-  cut: 0, buildup: 0, weld1: 0, fitup_drill: 0, weld2: 0,
-  qc_inspection: 0, primer: 0, fireproof: 0, top_coat: 0, qc_final: 0,
-  fab_plan_finish_date: null, fab_actual_finish_date: null,
-  plan_load_date: null, actual_load_date: null,
-  loaded_pcs: 0, erected_pcs: 0,
-  erection_plan_finish_date: null, erection_actual_finish_date: null, payment_status: 'Not Disbursed',
-}
 const D = new Date('2026-07-01')
+const sr = (stage_id: number, input_type: string, v: number) => ({ stage_id, pct: input_type === 'pct' ? v : 0, pcs: input_type === 'pcs' ? v : null, kg: input_type === 'kg' ? v : null, status_value: null, stage: { input_type } })
+const date = (phase_id: number, plan: string | null, actual: string | null = null) => ({ phase_id, plan_date: plan ? new Date(plan) : null, actual_date: actual ? new Date(actual) : null })
 
 describe('effectiveQty', () => {
   it('null/zero/decimal qty all resolve to at least one physical piece', () => {
     expect(effectiveQty(null)).toBe(1)
-    expect(effectiveQty(undefined)).toBe(1)
     expect(effectiveQty(0)).toBe(1)
     expect(effectiveQty(4)).toBe(4)
-    expect(effectiveQty('16.000')).toBe(16) // Prisma Decimal arrives stringy
+    expect(effectiveQty('16.000')).toBe(16)
     expect(effectiveQty(2.6)).toBe(3)
   })
 })
 
-describe('computeFabPct', () => {
-  it('no row = 0', () => {
-    expect(computeFabPct(null)).toBe(0)
+describe('computePhaseStates — per-mark % and status', () => {
+  const full = { 'stage:1': 100, 'stage:2': 100, 'stage:3': 100, 'stage:4': 2, 'stage:5': 2 }
+  const meta = { qty: 2, weightKg: 100 }
+
+  it('phase % = Σ weight × fraction; passed once above 0; dark only at 100', () => {
+    const s = computePhaseStates(CONFIG, { 'stage:1': 100, 'stage:2': 25, 'stage:4': 1 }, meta)
+    expect(s.phase_pct).toEqual({ 1: 70, 2: 0, 3: 50, 4: 0 })
+    expect(s.phases[1]).toEqual({ passed: true, shade: 'light' })
+    expect(s.phases[2].passed).toBe(false)
+    expect(s.status).toBe('progress')
+    expect(s.status_phase_id).toBe(3) // the furthest phase with progress, in preset order
   })
 
-  it('single stage contributes exactly its weight', () => {
-    expect(computeFabPct({ ...EMPTY, cut: 100 })).toBe(10)
-    expect(computeFabPct({ ...EMPTY, weld1: 100 })).toBe(15)
-    expect(computeFabPct({ ...EMPTY, qc_final: 100 })).toBe(5)
+  it('done = every active phase at 100%', () => {
+    const s = computePhaseStates(CONFIG, full, meta)
+    expect(s.status).toBe('done')
+    expect(computePhaseStates(CONFIG, { ...full, 'stage:5': 1 }, meta).status).toBe('progress')
   })
 
-  it('all stages at 100 = exactly 100 (weights sum to 100)', () => {
-    const all100 = Object.fromEntries(FAB_STAGES.map(s => [s, 100]))
-    expect(computeFabPct({ ...EMPTY, ...all100 })).toBe(100)
-    expect(Object.values(STAGE_WEIGHTS).reduce((a, b) => a + b, 0)).toBe(100)
+  it('no values = notstart', () => {
+    expect(computePhaseStates(CONFIG, null, meta).status).toBe('notstart')
   })
 
-  it('fractional stage values weight proportionally', () => {
-    // weld1 at 50% of its 15 weight = 7.5
-    expect(computeFabPct({ ...EMPTY, weld1: 50 })).toBe(7.5)
+  it('kg over the weight is kept and counts as 100%', () => {
+    expect(computePhaseStates(CONFIG, { 'stage:3': 900 }, meta).phase_pct[2]).toBe(100)
   })
 
-  it('worked mixed example matches the Excel weight table', () => {
-    // cut 100 (10) + buildup 100 (10) + weld1 100 (15) + fitup 50 (5) = 40
-    expect(computeFabPct({ ...EMPTY, cut: 100, buildup: 100, weld1: 100, fitup_drill: 50 })).toBe(40)
-  })
-})
-
-describe('computeStatus — phase ladder + shade', () => {
-  it('no row = notstart', () => {
-    expect(computeStatus(null, 4)).toEqual({ status: 'notstart', shade: 'light' })
+  it('a kg phase on a mark with no weight is null ("waits for BOM weight"), never passed, and blocks done', () => {
+    const noW = { qty: 2, weightKg: null }
+    const s = computePhaseStates(CONFIG, { ...full }, noW)
+    expect(s.phase_pct[2]).toBeNull()
+    expect(s.phases[2].passed).toBe(false)
+    expect(s.status).not.toBe('done')
   })
 
-  it('any fab progress = fabrication light; all stages done = fabrication dark', () => {
-    expect(computeStatus({ ...EMPTY, cut: 1 }, 4)).toEqual({ status: 'fabrication', shade: 'light' })
-    const all100 = Object.fromEntries(FAB_STAGES.map(s => [s, 100]))
-    expect(computeStatus({ ...EMPTY, ...all100 }, 4)).toEqual({ status: 'fabrication', shade: 'dark' })
-  })
-
-  it('partial load = load light; full load = load dark', () => {
-    expect(computeStatus({ ...EMPTY, loaded_pcs: 1 }, 4)).toEqual({ status: 'load', shade: 'light' })
-    expect(computeStatus({ ...EMPTY, loaded_pcs: 4 }, 4)).toEqual({ status: 'load', shade: 'dark' })
-  })
-
-  it('partial erection = erection light; full erection = done', () => {
-    expect(computeStatus({ ...EMPTY, erected_pcs: 1 }, 4)).toEqual({ status: 'erection', shade: 'light' })
-    expect(computeStatus({ ...EMPTY, erected_pcs: 4 }, 4)).toEqual({ status: 'done', shade: 'light' })
-  })
-
-  it('furthest phase wins — out-of-order entry is legal', () => {
-    // erected with zero fab: still erection
-    expect(computeStatus({ ...EMPTY, erected_pcs: 1 }, 4).status).toBe('erection')
-    // loaded full + fab partial: load dark (load is further than fabrication)
-    expect(computeStatus({ ...EMPTY, cut: 50, loaded_pcs: 4 }, 4)).toEqual({ status: 'load', shade: 'dark' })
-  })
-
-  it('actual_load_date alone does NOT advance status — pcs are the phase signal', () => {
-    expect(computeStatus({ ...EMPTY, actual_load_date: D }, 4)).toEqual({ status: 'notstart', shade: 'light' })
-  })
-
-  it('null qty behaves as one piece', () => {
-    expect(computeStatus({ ...EMPTY, loaded_pcs: 1 }, null)).toEqual({ status: 'load', shade: 'dark' })
-    expect(computeStatus({ ...EMPTY, erected_pcs: 1 }, null)).toEqual({ status: 'done', shade: 'light' })
+  it('a hidden phase or a phase with no active stage is left out', () => {
+    const cfg = standardConfig()
+    cfg[3].active = false
+    cfg[2].stages[0].active = false
+    expect(Object.keys(computePhaseStates(cfg, null, meta).phase_pct)).toEqual(['1', '2'])
+    const s = computePhaseStates(cfg, { 'stage:1': 100, 'stage:2': 100, 'stage:3': 100 }, meta)
+    expect(s.status).toBe('done')
   })
 })
 
-describe('computePhases — independent per-phase pass + shade', () => {
-  it('no row = every phase not passed; payment always reports dark shade regardless', () => {
-    expect(computePhases(null, 4)).toEqual({
-      fabrication: { passed: false, shade: 'light' },
-      payment: { passed: false, shade: 'dark' },
-      load: { passed: false, shade: 'light' },
-      erection: { passed: false, shade: 'light' },
+describe('getOverview — zone and project rollup', () => {
+  const overview = async (rows: any[], zones = [{ id: 10, code: 'Z1', label: 'Zone-A', is_placeholder: false }], config = CONFIG) => {
+    const prisma = makePrisma({
+      project_zone: { findMany: jest.fn().mockResolvedValue(zones) },
+      bom_assembly: { findMany: jest.fn().mockResolvedValue(rows) },
+      project_progress_phase: { findMany: jest.fn().mockResolvedValue(phaseRows(config)) },
     })
+    return new ProjectProgressService(prisma).getOverview('0X220')
+  }
+  const mark = (over: any) => ({ dispatch: { zone_id: 10, source: 'BOM' }, phase_dates: [], stage_progress: [], ...over })
+  const A = mark({ qty: 2, weight_kg: 100, stage_progress: [sr(1, 'pct', 100), sr(3, 'kg', 50), sr(4, 'pcs', 1)] }) // fab 60, pay 50, load 50
+  const B = mark({ qty: 2, weight_kg: 300, stage_progress: [sr(1, 'pct', 100), sr(2, 'pct', 100), sr(3, 'kg', 600), sr(4, 'pcs', 2)] }) // fab 100, pay 100 (kg over), load 100
+  const C = mark({ qty: 1, weight_kg: null, stage_progress: [sr(3, 'kg', 70)] }) // no weight: kg held
+
+  it('weight-based phases = Σ(weight × %) / Σ weight; pcs-based phase = Σ pcs / Σ qty', async () => {
+    const { total } = await overview([A, B, C])
+    const pct = Object.fromEntries(total.phases.map(p => [p.phase_id, p.pct]))
+    expect(pct[1]).toBe(90) // (100×60 + 300×100) / 400
+    expect(pct[2]).toBe(87.5) // (100×50 + 300×100) / 400 — C has no weight and adds nothing
+    expect(pct[3]).toBe(60) // (1 + 2 + 0) / 5 pcs
+    expect(pct[4]).toBe(0)
+    expect(total.phases.map(p => p.basis)).toEqual(['weight', 'weight', 'pcs', 'pcs'])
   })
 
-  it('fabrication: any progress = passed/light; all stages at 100 = passed/dark', () => {
-    expect(computePhases({ ...EMPTY, cut: 1 }, 4).fabrication).toEqual({ passed: true, shade: 'light' })
-    const all100 = Object.fromEntries(FAB_STAGES.map(s => [s, 100]))
-    expect(computePhases({ ...EMPTY, ...all100 }, 4).fabrication).toEqual({ passed: true, shade: 'dark' })
+  it('combined % = equal average of the phases with dates on (Fabrication, Transportation, Erection)', async () => {
+    const { total } = await overview([A, B, C])
+    expect(total.combined_pct).toBe(50) // (90 + 60 + 0) / 3 — Material Payment has no dates
   })
 
-  it('payment: only "Paid" counts as passed; no partial state', () => {
-    expect(computePhases({ ...EMPTY, payment_status: 'Paid' }, 4).payment).toEqual({ passed: true, shade: 'dark' })
-    expect(computePhases({ ...EMPTY, payment_status: 'Not Disbursed' }, 4).payment).toEqual({ passed: false, shade: 'dark' })
-    expect(computePhases({ ...EMPTY, payment_status: 'Disbursed' }, 4).payment).toEqual({ passed: false, shade: 'dark' })
+  it('kg over the weight: counted in kg_over_count; kg stored on a mark with no weight: held_kg + held_by_stage', async () => {
+    const { total } = await overview([A, B, C])
+    expect(total.kg_over_count).toBe(1)
+    const pay = total.phases.find(p => p.phase_id === 2)!
+    expect(pay.held_kg).toBe(70)
+    expect(pay.held_by_stage).toEqual([{ stage_id: 3, kg: 70 }])
+    expect(total.phases.find(p => p.phase_id === 1)!.held_kg).toBeUndefined()
   })
 
-  it('load: partial pcs = passed/light; full pcs = passed/dark', () => {
-    expect(computePhases({ ...EMPTY, loaded_pcs: 1 }, 4).load).toEqual({ passed: true, shade: 'light' })
-    expect(computePhases({ ...EMPTY, loaded_pcs: 4 }, 4).load).toEqual({ passed: true, shade: 'dark' })
+  it('status buckets: done / in progress / not started', async () => {
+    const D = mark({ qty: 1, weight_kg: 10, stage_progress: [sr(1, 'pct', 100), sr(2, 'pct', 100), sr(3, 'kg', 10), sr(4, 'pcs', 1), sr(5, 'pcs', 1)] })
+    const { total } = await overview([A, C, D])
+    expect(total.buckets).toEqual({ notstart: 1, in_progress: 1, done: 1 })
   })
 
-  it('erection: partial pcs = passed/light; full pcs = passed/dark — NOT folded into a "done" terminal state like computeStatus', () => {
-    expect(computePhases({ ...EMPTY, erected_pcs: 1 }, 4).erection).toEqual({ passed: true, shade: 'light' })
-    expect(computePhases({ ...EMPTY, erected_pcs: 4 }, 4).erection).toEqual({ passed: true, shade: 'dark' })
+  it('zero rows → zeros, no division blow-ups; combined null when no phase has dates', async () => {
+    const { total } = await overview([])
+    expect(total.phases.every(p => p.pct === 0)).toBe(true)
+    const noDates = standardConfig().map(p => ({ ...p, has_dates: false }))
+    expect((await overview([A], undefined, noDates)).total.combined_pct).toBeNull()
   })
 
-  it('phases are independent — mid-fabrication + paid, and fully-erected + unpaid, both hold true simultaneously', () => {
-    const midFabPaid = computePhases({ ...EMPTY, cut: 50, payment_status: 'Paid' }, 4)
-    expect(midFabPaid.fabrication).toEqual({ passed: true, shade: 'light' })
-    expect(midFabPaid.payment).toEqual({ passed: true, shade: 'dark' })
+  it('a phase whose every active stage is pcs uses pieces; adding a kg stage switches it to weight', async () => {
+    const cfg = standardConfig()
+    cfg[2].stages.push({ ...cfg[2].stages[0], id: 8, name: 'Kg', input_type: 'kg', weight: 0 })
+    const { total } = await overview([A, B], undefined, cfg)
+    expect(total.phases.find(p => p.phase_id === 3)!.basis).toBe('weight')
+  })
 
-    const erectedUnpaid = computePhases({ ...EMPTY, erected_pcs: 4, payment_status: 'Not Disbursed' }, 4)
-    expect(erectedUnpaid.erection).toEqual({ passed: true, shade: 'dark' })
-    expect(erectedUnpaid.payment).toEqual({ passed: false, shade: 'dark' })
+  it('a hidden stage is not counted', async () => {
+    const cfg = standardConfig()
+    cfg[0].stages[1].active = false
+    cfg[0].stages[0].weight = 100
+    const { total } = await overview([A], undefined, cfg)
+    expect(total.phases.find(p => p.phase_id === 1)!.pct).toBe(100)
+  })
+
+  it('placeholder-zone marks are in the placeholder zone row but not in the project total', async () => {
+    const P = mark({ qty: 1, weight_kg: 1000, stage_progress: [sr(1, 'pct', 100), sr(2, 'pct', 100)], dispatch: { zone_id: 20, source: 'BIM_PLACEHOLDER' } })
+    const r = await overview([A, P], [{ id: 10, code: 'Z1', label: 'Zone-A', is_placeholder: false }, { id: 20, code: 'BIM', label: 'BIM', is_placeholder: true }])
+    expect(r.zones.find(z => z.zone_id === 20)!.assembly_count).toBe(1)
+    expect(r.total.assembly_count).toBe(1)
+    expect(r.total.phases.find(p => p.phase_id === 1)!.pct).toBe(60)
+  })
+
+  it('plan-date breakdown per phase with dates: not started / on time / delay', async () => {
+    const past = '2020-01-01'
+    const rows = [
+      mark({ qty: 1, weight_kg: 10, stage_progress: [sr(1, 'pct', 100), sr(2, 'pct', 100)], phase_dates: [date(1, past, '2019-12-31')] }), // done on time
+      mark({ qty: 1, weight_kg: 10, stage_progress: [sr(1, 'pct', 10)], phase_dates: [date(1, past)] }), // started, plan passed → delay
+      mark({ qty: 1, weight_kg: 10, stage_progress: [], phase_dates: [date(1, past)] }), // not started
+    ]
+    const { total } = await overview(rows)
+    expect(total.phases[0].plan_breakdown).toEqual([{ date: past, total: 3, not_started: 1, on_time: 1, delay: 1 }])
+    expect(total.phases[1].plan_breakdown).toBeUndefined() // Material Payment has no dates
   })
 })
 
-describe('getOverview rollup', () => {
-  it('fab weighted by weight_kg; load/erection by pieces (Σ/Σ, not averaged)', async () => {
-    const all100 = Object.fromEntries(FAB_STAGES.map(s => [s, 100]))
-    const rows = [
-      // 10kg fully fabricated + paid, qty 4, loaded 4, erected 0 → load dark
-      { weight_kg: 10, qty: 4, progress: { ...EMPTY, ...all100, loaded_pcs: 4, payment_status: 'Paid' }, dispatch: { zone_id: 10 } },
-      // 30kg untouched, unpaid, qty 4 → notstart
-      { weight_kg: 30, qty: 4, progress: null, dispatch: { zone_id: 10 } },
-    ]
-    const prisma = makePrisma({
-      project_zone: { findMany: jest.fn().mockResolvedValue([{ id: 10, code: 'ZA', label: 'Zone-A' }]), findFirst: jest.fn() },
-      bom_assembly: { findMany: jest.fn().mockResolvedValue(rows), findFirst: jest.fn() },
-    })
-    const svc = new ProjectProgressService(prisma)
-    const result = await svc.getOverview('0X220')
-
-    // fab: (10kg×100 + 30kg×0) / 40kg = 25
-    expect(result.total.fab_pct).toBe(25)
-    // payment: (10kg×100 + 30kg×0) / 40kg = 25 — same weighted formula as fab_pct
-    expect(result.total.payment_pct).toBe(25)
-    // load: 4 of 8 pcs = 50% — NOT the per-row average (100+0)/2
-    expect(result.total.load_pct).toBe(50)
-    expect(result.total.erect_pct).toBe(0)
-    expect(result.total.total_qty).toBe(8)
-    expect(result.total.loaded_pcs).toBe(4)
-    expect(result.total.buckets).toEqual({ notstart: 1, in_progress: 1, done: 0 })
-  })
-
-  it('fabrication/load/erection all map to the in_progress bucket', async () => {
-    const rows = [
-      { weight_kg: 1, qty: 2, progress: { ...EMPTY, cut: 50 }, dispatch: { zone_id: 10 } },
-      { weight_kg: 1, qty: 2, progress: { ...EMPTY, loaded_pcs: 1 }, dispatch: { zone_id: 10 } },
-      { weight_kg: 1, qty: 2, progress: { ...EMPTY, erected_pcs: 1 }, dispatch: { zone_id: 10 } },
-      { weight_kg: 1, qty: 2, progress: { ...EMPTY, erected_pcs: 2 }, dispatch: { zone_id: 10 } },
-    ]
-    const prisma = makePrisma({
-      project_zone: { findMany: jest.fn().mockResolvedValue([{ id: 10, code: 'ZA', label: 'Zone-A' }]), findFirst: jest.fn() },
-      bom_assembly: { findMany: jest.fn().mockResolvedValue(rows), findFirst: jest.fn() },
-    })
-    const svc = new ProjectProgressService(prisma)
-    const result = await svc.getOverview('0X220')
-    expect(result.total.buckets).toEqual({ notstart: 0, in_progress: 3, done: 1 })
-  })
-
-  it('zero rows → zero guards, no division blowups', async () => {
-    const prisma = makePrisma({
-      project_zone: { findMany: jest.fn().mockResolvedValue([{ id: 10, code: 'ZA', label: 'Zone-A' }]), findFirst: jest.fn() },
-      bom_assembly: { findMany: jest.fn().mockResolvedValue([]), findFirst: jest.fn() },
-    })
-    const svc = new ProjectProgressService(prisma)
-    const result = await svc.getOverview('0X220')
-    expect(result.total).toMatchObject({ fab_pct: 0, load_pct: 0, erect_pct: 0, total_qty: 0 })
-  })
-
-  it('rollup caps over-qty pcs defensively (carry-forward after qty shrink)', async () => {
-    const rows = [
-      // loaded_pcs 16 carried forward but qty now 4 → counts as 4, not 16
-      { weight_kg: 1, qty: 4, progress: { ...EMPTY, loaded_pcs: 16 }, dispatch: { zone_id: 10 } },
-    ]
-    const prisma = makePrisma({
-      project_zone: { findMany: jest.fn().mockResolvedValue([{ id: 10, code: 'ZA', label: 'Zone-A' }]), findFirst: jest.fn() },
-      bom_assembly: { findMany: jest.fn().mockResolvedValue(rows), findFirst: jest.fn() },
-    })
-    const svc = new ProjectProgressService(prisma)
-    const result = await svc.getOverview('0X220')
-    expect(result.total.loaded_pcs).toBe(4)
-    expect(result.total.load_pct).toBe(100)
-  })
-
-  it('fab_plan_breakdown groups by plan date into not_started/on_time/delay, sorted ascending; no-plan-date rows are excluded', async () => {
-    const earlier = new Date('2020-01-01')
-    const later = new Date('2021-06-15')
-    const future = new Date('2099-01-01')
-    const all100 = Object.fromEntries(FAB_STAGES.map(s => [s, 100]))
-    const rows = [
-      // "earlier" date group: done-on-time, done-late, never-started
-      { weight_kg: 1, qty: 1, progress: { ...EMPTY, ...all100, fab_plan_finish_date: earlier, fab_actual_finish_date: earlier }, dispatch: { zone_id: 10 } },
-      { weight_kg: 1, qty: 1, progress: { ...EMPTY, ...all100, fab_plan_finish_date: earlier, fab_actual_finish_date: future }, dispatch: { zone_id: 10 } },
-      { weight_kg: 1, qty: 1, progress: { ...EMPTY, fab_plan_finish_date: earlier }, dispatch: { zone_id: 10 } },
-      // "later" date group: in-progress but plan date already passed (undated completion signal falls back to "today") → delay
-      { weight_kg: 1, qty: 1, progress: { ...EMPTY, cut: 50, fab_plan_finish_date: later }, dispatch: { zone_id: 10 } },
-      // no plan date at all → excluded from every bucket, never appears
-      { weight_kg: 1, qty: 1, progress: { ...EMPTY, ...all100 }, dispatch: { zone_id: 10 } },
-    ]
-    const prisma = makePrisma({
-      project_zone: { findMany: jest.fn().mockResolvedValue([{ id: 10, code: 'ZA', label: 'Zone-A' }]), findFirst: jest.fn() },
-      bom_assembly: { findMany: jest.fn().mockResolvedValue(rows), findFirst: jest.fn() },
-    })
-    const svc = new ProjectProgressService(prisma)
-    const result = await svc.getOverview('0X220')
-
-    expect(result.total.fab_plan_breakdown).toEqual([
-      { date: '2020-01-01', total: 3, not_started: 1, on_time: 1, delay: 1 },
-      { date: '2021-06-15', total: 1, not_started: 0, on_time: 0, delay: 1 },
-    ])
-  })
-
-  it('erection_plan_breakdown mirrors the same on_time/delay logic via erected_pcs/erection dates; empty when nobody set the field', async () => {
-    const past = new Date('2020-01-01')
-    const emptyResult = await new ProjectProgressService(makePrisma({
-      project_zone: { findMany: jest.fn().mockResolvedValue([{ id: 10, code: 'ZA', label: 'Zone-A' }]), findFirst: jest.fn() },
-      bom_assembly: { findMany: jest.fn().mockResolvedValue([{ weight_kg: 1, qty: 1, progress: EMPTY, dispatch: { zone_id: 10 } }]), findFirst: jest.fn() },
-    })).getOverview('0X220')
-    expect(emptyResult.total.erection_plan_breakdown).toEqual([])
-
-    const rows = [
-      // erected on time
-      { weight_kg: 1, qty: 2, progress: { ...EMPTY, erected_pcs: 2, erection_plan_finish_date: past, erection_actual_finish_date: past }, dispatch: { zone_id: 10 } },
-      // never erected at all → not_started, regardless of whether the plan date has passed
-      { weight_kg: 1, qty: 2, progress: { ...EMPTY, erection_plan_finish_date: past }, dispatch: { zone_id: 10 } },
-    ]
-    const result = await new ProjectProgressService(makePrisma({
-      project_zone: { findMany: jest.fn().mockResolvedValue([{ id: 10, code: 'ZA', label: 'Zone-A' }]), findFirst: jest.fn() },
-      bom_assembly: { findMany: jest.fn().mockResolvedValue(rows), findFirst: jest.fn() },
-    })).getOverview('0X220')
-
-    expect(result.total.erection_plan_breakdown).toEqual([{ date: '2020-01-01', total: 2, not_started: 1, on_time: 1, delay: 0 }])
-  })
-
-  it('fab_plan_breakdown is scoped per zone (not project-wide) — each zone entry and total both carry their own', async () => {
-    const date = new Date('2020-01-01')
-    const rows = [
-      // Zone 10: one assembly planned for this date, not started
-      { weight_kg: 1, qty: 1, progress: { ...EMPTY, fab_plan_finish_date: date }, dispatch: { zone_id: 10 } },
-      // Zone 20: two assemblies planned for the SAME date, both not started
-      { weight_kg: 1, qty: 1, progress: { ...EMPTY, fab_plan_finish_date: date }, dispatch: { zone_id: 20 } },
-      { weight_kg: 1, qty: 1, progress: { ...EMPTY, fab_plan_finish_date: date }, dispatch: { zone_id: 20 } },
-    ]
-    const result = await new ProjectProgressService(makePrisma({
-      project_zone: {
-        findMany: jest.fn().mockResolvedValue([
-          { id: 10, code: 'ZA', label: 'Zone-A' },
-          { id: 20, code: 'ZB', label: 'Zone-B' },
-        ]),
-      },
-      bom_assembly: { findMany: jest.fn().mockResolvedValue(rows), findFirst: jest.fn() },
-    })).getOverview('0X220')
-
-    expect(result.zones.find(z => z.zone_id === 10)!.fab_plan_breakdown).toEqual([{ date: '2020-01-01', total: 1, not_started: 1, on_time: 0, delay: 0 }])
-    expect(result.zones.find(z => z.zone_id === 20)!.fab_plan_breakdown).toEqual([{ date: '2020-01-01', total: 2, not_started: 2, on_time: 0, delay: 0 }])
-    // total combines both zones — not just an alias for either one
-    expect(result.total.fab_plan_breakdown).toEqual([{ date: '2020-01-01', total: 3, not_started: 3, on_time: 0, delay: 0 }])
-  })
-
-  describe('schedule_progress — Fab/Erection Plan-vs-Actual, each with its own window', () => {
-    it('no assembly has fab_plan_finish_date/erection_plan_finish_date set → plan_pct/window null per phase, actual pcts still computed', async () => {
-      const rows = [
-        { weight_kg: 1, qty: 1, progress: { ...EMPTY, cut: 100, buildup: 100, weld1: 100, fitup_drill: 100, weld2: 100, qc_inspection: 100, primer: 100, fireproof: 100, top_coat: 100, qc_final: 100, erected_pcs: 1 }, dispatch: { zone_id: 10 } },
-      ]
-      const result = await new ProjectProgressService(makePrisma({
-        project_zone: { findMany: jest.fn().mockResolvedValue([{ id: 10, code: 'ZA', label: 'Zone-A' }]) },
-        bom_assembly: { findMany: jest.fn().mockResolvedValue(rows), findFirst: jest.fn() },
-      })).getOverview('0X220')
-
-      expect(result.schedule_progress.fab.window_start).toBeNull()
-      expect(result.schedule_progress.fab.plan_pct).toBeNull()
-      expect(result.schedule_progress.fab.actual_pct).toBe(result.total.fab_pct)
-      expect(result.schedule_progress.erection.window_start).toBeNull()
-      expect(result.schedule_progress.erection.plan_pct).toBeNull()
-      expect(result.schedule_progress.erection.actual_pct).toBe(result.total.erect_pct)
-      expect(result.schedule_progress.combined_plan_pct).toBeNull()
-    })
-
-    it('fab window entirely in the past clamps fab.plan_pct to 100; entirely in the future clamps to 0', async () => {
-      const pastFab = await new ProjectProgressService(makePrisma({
-        project_zone: { findMany: jest.fn().mockResolvedValue([{ id: 10, code: 'ZA', label: 'Zone-A' }]) },
-        bom_assembly: {
-          findMany: jest.fn().mockResolvedValue([
-            { weight_kg: 1, qty: 1, progress: { ...EMPTY, fab_plan_finish_date: new Date('2020-01-01') }, dispatch: { zone_id: 10 } },
-            { weight_kg: 1, qty: 1, progress: { ...EMPTY, fab_plan_finish_date: new Date('2020-06-01') }, dispatch: { zone_id: 10 } },
-          ]),
-          findFirst: jest.fn(),
-        },
-      })).getOverview('0X220')
-      expect(pastFab.schedule_progress.fab.plan_pct).toBe(100)
-      expect(pastFab.schedule_progress.fab.total_days).toBe(152) // Jan(31)+Feb(29 leap)+Mar(31)+Apr(30)+May(31)
-      expect(pastFab.schedule_progress.fab.elapsed_days).toBe(152) // clamped to total_days, same as plan_pct
-
-      const futureFab = await new ProjectProgressService(makePrisma({
-        project_zone: { findMany: jest.fn().mockResolvedValue([{ id: 10, code: 'ZA', label: 'Zone-A' }]) },
-        bom_assembly: {
-          findMany: jest.fn().mockResolvedValue([
-            { weight_kg: 1, qty: 1, progress: { ...EMPTY, fab_plan_finish_date: new Date('2099-01-01') }, dispatch: { zone_id: 10 } },
-            { weight_kg: 1, qty: 1, progress: { ...EMPTY, fab_plan_finish_date: new Date('2099-06-01') }, dispatch: { zone_id: 10 } },
-          ]),
-          findFirst: jest.fn(),
-        },
-      })).getOverview('0X220')
-      expect(futureFab.schedule_progress.fab.plan_pct).toBe(0)
-      expect(futureFab.schedule_progress.fab.total_days).toBe(151) // Jan(31)+Feb(28)+Mar(31)+Apr(30)+May(31), 2099 not a leap year
-      expect(futureFab.schedule_progress.fab.elapsed_days).toBe(0)
-    })
-
-    it('fab and erection each get their own window from their own plan-finish dates, not a shared one', async () => {
-      const rows = [
-        { weight_kg: 1, qty: 1, progress: { ...EMPTY, fab_plan_finish_date: new Date('2020-01-01') }, dispatch: { zone_id: 10 } },
-        { weight_kg: 1, qty: 1, progress: { ...EMPTY, fab_plan_finish_date: new Date('2020-03-01') }, dispatch: { zone_id: 10 } },
-        { weight_kg: 1, qty: 1, progress: { ...EMPTY, erection_plan_finish_date: new Date('2020-05-01') }, dispatch: { zone_id: 10 } },
-        { weight_kg: 1, qty: 1, progress: { ...EMPTY, erection_plan_finish_date: new Date('2020-08-01') }, dispatch: { zone_id: 10 } },
-      ]
-      const result = await new ProjectProgressService(makePrisma({
-        project_zone: { findMany: jest.fn().mockResolvedValue([{ id: 10, code: 'ZA', label: 'Zone-A' }]) },
-        bom_assembly: { findMany: jest.fn().mockResolvedValue(rows), findFirst: jest.fn() },
-      })).getOverview('0X220')
-
-      expect(result.schedule_progress.fab.window_start).toBe('2020-01-01')
-      expect(result.schedule_progress.fab.window_end).toBe('2020-03-01')
-      expect(result.schedule_progress.erection.window_start).toBe('2020-05-01')
-      expect(result.schedule_progress.erection.window_end).toBe('2020-08-01')
-    })
-
-    it('combined_plan_pct blends fab.plan_pct and erection.plan_pct 50/50; null unless BOTH phases have a window', async () => {
-      const fabOnly = await new ProjectProgressService(makePrisma({
-        project_zone: { findMany: jest.fn().mockResolvedValue([{ id: 10, code: 'ZA', label: 'Zone-A' }]) },
-        bom_assembly: {
-          findMany: jest.fn().mockResolvedValue([
-            { weight_kg: 1, qty: 1, progress: { ...EMPTY, fab_plan_finish_date: new Date('2020-01-01') }, dispatch: { zone_id: 10 } },
-            { weight_kg: 1, qty: 1, progress: { ...EMPTY, fab_plan_finish_date: new Date('2020-06-01') }, dispatch: { zone_id: 10 } },
-          ]),
-          findFirst: jest.fn(),
-        },
-      })).getOverview('0X220')
-      expect(fabOnly.schedule_progress.fab.plan_pct).toBe(100)
-      expect(fabOnly.schedule_progress.erection.plan_pct).toBeNull()
-      expect(fabOnly.schedule_progress.combined_plan_pct).toBeNull()
-
-      const both = await new ProjectProgressService(makePrisma({
-        project_zone: { findMany: jest.fn().mockResolvedValue([{ id: 10, code: 'ZA', label: 'Zone-A' }]) },
-        bom_assembly: {
-          findMany: jest.fn().mockResolvedValue([
-            { weight_kg: 1, qty: 1, progress: { ...EMPTY, fab_plan_finish_date: new Date('2020-01-01') }, dispatch: { zone_id: 10 } },
-            { weight_kg: 1, qty: 1, progress: { ...EMPTY, fab_plan_finish_date: new Date('2020-06-01'), erection_plan_finish_date: new Date('2020-08-01') }, dispatch: { zone_id: 10 } },
-            { weight_kg: 1, qty: 1, progress: { ...EMPTY, erection_plan_finish_date: new Date('2020-05-01') }, dispatch: { zone_id: 10 } },
-          ]),
-          findFirst: jest.fn(),
-        },
-      })).getOverview('0X220')
-      expect(both.schedule_progress.fab.plan_pct).toBe(100)
-      expect(both.schedule_progress.erection.plan_pct).toBe(100)
-      expect(both.schedule_progress.combined_plan_pct).toBe(100)
-    })
-
-    it('combined_actual_pct is a flat 50/50 split of fab_pct and erect_pct', async () => {
-      const rows = [
-        // fab 40% (cut+buildup+weld1 = 10+10+15=35, plus fitup 50%*10=5 → 40), qty 4 erected 2 → erect_pct 50
-        { weight_kg: 1, qty: 4, progress: { ...EMPTY, cut: 100, buildup: 100, weld1: 100, fitup_drill: 50, erected_pcs: 2 }, dispatch: { zone_id: 10 } },
-      ]
-      const result = await new ProjectProgressService(makePrisma({
-        project_zone: { findMany: jest.fn().mockResolvedValue([{ id: 10, code: 'ZA', label: 'Zone-A' }]) },
-        bom_assembly: { findMany: jest.fn().mockResolvedValue(rows), findFirst: jest.fn() },
-      })).getOverview('0X220')
-
-      expect(result.total.fab_pct).toBe(40)
-      expect(result.total.erect_pct).toBe(50)
-      expect(result.schedule_progress.combined_actual_pct).toBe(45) // (40*0.5)+(50*0.5)
-    })
-  })
-
-  describe('getOverview — placeholder zone exclusion', () => {
-    it('includes the placeholder zone in zones[] (tagged is_placeholder) but excludes its assemblies from total', async () => {
-      const prisma = makePrisma({
-        project_zone: {
-          findMany: jest.fn().mockResolvedValue([
-            { id: 10, code: 'Z1', label: 'Zone 1', is_placeholder: false },
-            { id: 900, code: '__PENDING_BOM__', label: '⏳ Pending BOM', is_placeholder: true },
-          ]),
-        },
-        bom_assembly: {
-          findMany: jest.fn().mockResolvedValue([
-            { weight_kg: 1000, qty: 2, progress: null, dispatch: { zone_id: 10, source: 'BOM_UPLOAD' } },
-            { weight_kg: null, qty: null, progress: null, dispatch: { zone_id: 900, source: 'BIM_PLACEHOLDER' } },
-          ]),
-        },
-      })
-      const svc = new ProjectProgressService(prisma)
-      const overview = await svc.getOverview('0X220')
-
-      expect(overview.zones).toHaveLength(2)
-      expect(overview.zones.find(z => z.zone_id === 900)!.is_placeholder).toBe(true)
-      expect(overview.zones.find(z => z.zone_id === 900)!.assembly_count).toBe(1) // its own row still counts for itself
-      expect(overview.total.assembly_count).toBe(1) // but the PROJECT total excludes it
-      expect(overview.total.total_weight_kg).toBe(1000)
-    })
-  })
-})
-
-describe('getProjectRows', () => {
-  it('rows carry stages, pcs, four pcts, status, shade, payment/erection-date fields and per-phase state', async () => {
+describe('getProjectRows — row output', () => {
+  it('carries each stage value, dates, phase %, status and kg_over (kg above the weight is kept)', async () => {
     const prisma = makePrisma({
       bom_assembly: {
-        findMany: jest.fn().mockResolvedValue([
-          { id: 1, assembly_mark: 'TC-FB1', weight_kg: 10, qty: 4, progress: { ...EMPTY, cut: 100, loaded_pcs: 2, payment_status: 'Paid' }, dispatch: { zone: { id: 10, code: 'Z1', label: 'Zone 1' } } },
-        ]),
-        findFirst: jest.fn(),
+        findMany: jest.fn().mockResolvedValue([{
+          id: 1, assembly_mark: 'M1', qty: 2, weight_kg: 100, stage_progress: [sr(3, 'kg', 150), sr(1, 'pct', 40)],
+          phase_dates: [date(1, '2026-12-10')], dispatch: { zone: { id: 10, code: 'Z1', label: 'Zone-A' } },
+        }]),
       },
     })
-    const svc = new ProjectProgressService(prisma)
-    const rows = await svc.getProjectRows('0X220')
-    expect(rows[0]).toMatchObject({
-      assembly_id: 1, mark: 'TC-FB1', qty: 4,
-      zone_id: 10, zone_code: 'Z1', zone_label: 'Zone 1',
-      cut: 100, buildup: 0,
-      loaded_pcs: 2, erected_pcs: 0,
-      erection_actual_finish_date: null, payment_status: 'Paid',
-      fab_pct: 10, load_pct: 50, erect_pct: 0, payment_pct: 100,
-      status: 'load', shade: 'light',
-      phases: {
-        fabrication: { passed: true, shade: 'light' },
-        payment: { passed: true, shade: 'dark' },
-        load: { passed: true, shade: 'light' },
-        erection: { passed: false, shade: 'light' },
-      },
+    const [row] = await new ProjectProgressService(prisma).getProjectRows('0X220') as any[]
+    expect(row['stage:3']).toBe(150)
+    expect(row['stage:1']).toBe(40)
+    expect(row['stage:2']).toBe(0) // no row = default
+    expect(row['phase:1:plan']).toEqual(new Date('2026-12-10'))
+    expect(row['phase:2:plan']).toBeUndefined() // Material Payment has no dates
+    expect(row.kg_over).toEqual({ 3: 50 })
+    expect(row.phase_pct).toEqual({ 1: 24, 2: 100, 3: 0, 4: 0 })
+    expect(row.status).toBe('progress')
+  })
+
+  it('a mark with no weight: phase % for the kg phase is null, the typed kg is returned as typed', async () => {
+    const prisma = makePrisma({
+      bom_assembly: { findMany: jest.fn().mockResolvedValue([{ id: 1, assembly_mark: 'M1', qty: 1, weight_kg: null, stage_progress: [sr(3, 'kg', 70)], phase_dates: [], dispatch: { zone: { id: 10, code: 'Z1', label: 'Z' } } }]) },
     })
+    const [row] = await new ProjectProgressService(prisma).getProjectRows('0X220') as any[]
+    expect(row.phase_pct[2]).toBeNull()
+    expect(row['stage:3']).toBe(70)
+    expect(row.kg_over).toEqual({})
   })
 })
 
 describe('updateAssemblyProgress', () => {
-  it('404s when the assembly belongs to a different project', async () => {
-    const prisma = makePrisma({ bom_assembly: { findFirst: jest.fn().mockResolvedValue(null), findMany: jest.fn() } })
-    const svc = new ProjectProgressService(prisma)
-    await expect(svc.updateAssemblyProgress('0X220', 999, { cut: 50 }, 1, 'admin')).rejects.toThrow(NotFoundException)
+  const assembly = (over: any = {}) => ({ id: 80, qty: 4, weight_kg: 100, dispatch: { project_id: 1 }, ...over })
+  const svcOf = (a: any = assembly()) => {
+    const prisma = makePrisma({ bom_assembly: { findFirst: jest.fn().mockResolvedValue(a) } })
+    return { prisma, svc: new ProjectProgressService(prisma) }
+  }
+  const upsertOf = (prisma: any, stageId: number) => prisma.bom_assembly_stage_progress.upsert.mock.calls.map((c: any) => c[0]).find((c: any) => c.where.assembly_id_stage_id.stage_id === stageId)
+
+  it('404s when the assembly is in another project', async () => {
+    const { svc } = svcOf(null as any)
+    await expect(svc.updateAssemblyProgress('0X220', 80, { 'stage:1': 10 }, 1, 'BCD')).rejects.toThrow(NotFoundException)
   })
 
-  it('partial update — omitted fields stay undefined in the update clause', async () => {
-    const upsert = jest.fn().mockResolvedValue({ ...EMPTY, assembly_id: 1, cut: 50, write_uid: 1, write_date: D })
-    const prisma = makePrisma({
-      bom_assembly: { findFirst: jest.fn().mockResolvedValue({ id: 1, qty: 4, dispatch: { project_id: 1 } }), findMany: jest.fn() },
-      bom_assembly_progress: { upsert },
-    })
-    const svc = new ProjectProgressService(prisma)
-    await svc.updateAssemblyProgress('0X220', 1, { cut: 50 }, 1, 'admin')
-
-    const args = upsert.mock.calls[0][0]
-    expect(args.update.cut).toBe(50)
-    expect(args.update.buildup).toBeUndefined()
-    expect(args.update.loaded_pcs).toBeUndefined()
-    expect(args.update.plan_load_date).toBeUndefined()
+  it('clamps: pct to 0..100 (rounded), pcs to qty, kg to the weight', async () => {
+    const { svc, prisma } = svcOf()
+    await svc.updateAssemblyProgress('0X220', 80, { 'stage:1': 250, 'stage:2': 49.6, 'stage:3': 500, 'stage:4': 9 }, 1, 'BCD')
+    expect(upsertOf(prisma, 1).update.pct).toBe(100)
+    expect(upsertOf(prisma, 2).update.pct).toBe(50)
+    expect(upsertOf(prisma, 3).update.kg).toBe(100)
+    expect(upsertOf(prisma, 4).update.pcs).toBe(4)
   })
 
-  it('clamps percents to 0..100 with rounding (guards the "50"-for-0.5 typo class)', async () => {
-    const upsert = jest.fn().mockResolvedValue({ ...EMPTY, assembly_id: 1, write_uid: 1, write_date: D })
-    const prisma = makePrisma({
-      bom_assembly: { findFirst: jest.fn().mockResolvedValue({ id: 1, qty: 4, dispatch: { project_id: 1 } }), findMany: jest.fn() },
-      bom_assembly_progress: { upsert },
-    })
-    const svc = new ProjectProgressService(prisma)
-    await svc.updateAssemblyProgress('0X220', 1, { weld1: 5000, primer: -5, fireproof: 50.4 }, 1, 'admin')
-
-    const args = upsert.mock.calls[0][0]
-    expect(args.update.weld1).toBe(100)
-    expect(args.update.primer).toBe(0)
-    expect(args.update.fireproof).toBe(50)
+  it('a mark with no weight takes the typed kg raw (to 3 decimals)', async () => {
+    const { svc, prisma } = svcOf(assembly({ weight_kg: null }))
+    const out = await svc.updateAssemblyProgress('0X220', 80, { 'stage:3': 123.45678 }, 1, 'BCD') as any
+    expect(upsertOf(prisma, 3).update.kg).toBe(123.457)
+    expect(out.phase_pct[2]).toBeNull()
   })
 
-  it('clamps pcs to the assembly qty', async () => {
-    const upsert = jest.fn().mockResolvedValue({ ...EMPTY, assembly_id: 1, loaded_pcs: 4, write_uid: 1, write_date: D })
-    const prisma = makePrisma({
-      bom_assembly: { findFirst: jest.fn().mockResolvedValue({ id: 1, qty: 4, dispatch: { project_id: 1 } }), findMany: jest.fn() },
-      bom_assembly_progress: { upsert },
-    })
-    const svc = new ProjectProgressService(prisma)
-    await svc.updateAssemblyProgress('0X220', 1, { loaded_pcs: 99 }, 1, 'admin')
-    expect(upsert.mock.calls[0][0].update.loaded_pcs).toBe(4)
+  it('kg exactly the weight = 100% and not over; one more kg is capped at the weight', async () => {
+    const { svc } = svcOf(assembly({ weight_kg: 100 }))
+    const exact = await svc.updateAssemblyProgress('0X220', 80, { 'stage:3': 100 }, 1, 'BCD') as any
+    expect(exact.phase_pct[2]).toBe(100)
+    expect(exact.kg_over).toEqual({})
+    const { svc: svc2, prisma } = svcOf(assembly({ weight_kg: 100 }))
+    await svc2.updateAssemblyProgress('0X220', 80, { 'stage:3': 101 }, 1, 'BCD')
+    expect(upsertOf(prisma, 3).update.kg).toBe(100)
   })
 
-  it('coerces date strings and clears on explicit null', async () => {
-    const upsert = jest.fn().mockResolvedValue({ ...EMPTY, assembly_id: 1, write_uid: 1, write_date: D })
-    const prisma = makePrisma({
-      bom_assembly: { findFirst: jest.fn().mockResolvedValue({ id: 1, qty: 4, dispatch: { project_id: 1 } }), findMany: jest.fn() },
-      bom_assembly_progress: { upsert },
-    })
-    const svc = new ProjectProgressService(prisma)
-    await svc.updateAssemblyProgress('0X220', 1, { plan_load_date: '2026-07-01', actual_load_date: null }, 1, 'admin')
-
-    const args = upsert.mock.calls[0][0]
-    expect(args.update.plan_load_date).toEqual(new Date('2026-07-01'))
-    expect(args.update.actual_load_date).toBeNull()
+  it('kg of 1,000,000,000 or more → 400 with a clear message, with or without a weight (DECIMAL(12,3) limit)', async () => {
+    for (const weight_kg of [null, 100]) {
+      const { svc, prisma } = svcOf(assembly({ weight_kg }))
+      await expect(svc.updateAssemblyProgress('0X220', 80, { 'stage:3': 1_000_000_000 }, 1, 'BCD')).rejects.toThrow(/less than 1,000,000,000/)
+      expect(prisma.bom_assembly_stage_progress.upsert).not.toHaveBeenCalled()
+    }
+    const { svc } = svcOf(assembly({ weight_kg: null }))
+    await expect(svc.updateAssemblyProgress('0X220', 80, { 'stage:3': 999_999_999.5 }, 1, 'BCD')).resolves.toBeDefined()
   })
 
-  it('payment_status passes through untouched — string, no clamping', async () => {
-    const upsert = jest.fn().mockResolvedValue({ ...EMPTY, assembly_id: 1, payment_status: 'Paid', write_uid: 1, write_date: D })
+  it('response reports kg_over for a kg value above the weight stored earlier', async () => {
     const prisma = makePrisma({
-      bom_assembly: { findFirst: jest.fn().mockResolvedValue({ id: 1, qty: 4, dispatch: { project_id: 1 } }), findMany: jest.fn() },
-      bom_assembly_progress: { upsert },
+      bom_assembly: { findFirst: jest.fn().mockResolvedValue(assembly({ weight_kg: 100 })) },
+      bom_assembly_stage_progress: { findMany: jest.fn().mockResolvedValue([{ ...sr(3, 'kg', 160), assembly_id: 80 }]) },
     })
-    const svc = new ProjectProgressService(prisma)
-    await svc.updateAssemblyProgress('0X220', 1, { payment_status: 'Paid' }, 1, 'admin')
-    expect(upsert.mock.calls[0][0].update.payment_status).toBe('Paid')
+    const out = await new ProjectProgressService(prisma).updateAssemblyProgress('0X220', 80, { 'stage:1': 10 }, 1, 'BCD') as any
+    expect(out.kg_over).toEqual({ 3: 60 })
   })
 
-  it('erection_actual_finish_date coerces date strings and clears on explicit null', async () => {
-    const upsert = jest.fn().mockResolvedValue({ ...EMPTY, assembly_id: 1, write_uid: 1, write_date: D })
-    const prisma = makePrisma({
-      bom_assembly: { findFirst: jest.fn().mockResolvedValue({ id: 1, qty: 4, dispatch: { project_id: 1 } }), findMany: jest.fn() },
-      bom_assembly_progress: { upsert },
-    })
-    const svc = new ProjectProgressService(prisma)
-    await svc.updateAssemblyProgress('0X220', 1, { erection_actual_finish_date: '2026-08-01' }, 1, 'admin')
-    expect(upsert.mock.calls[0][0].update.erection_actual_finish_date).toEqual(new Date('2026-08-01'))
-
-    await svc.updateAssemblyProgress('0X220', 1, { erection_actual_finish_date: null }, 1, 'admin')
-    expect(upsert.mock.calls[1][0].update.erection_actual_finish_date).toBeNull()
+  it('writes dates, clears on explicit null, rejects a bad date and a phase without dates', async () => {
+    const { svc, prisma } = svcOf()
+    await svc.updateAssemblyProgress('0X220', 80, { 'phase:1:plan': '2026-12-10', 'phase:1:actual': null }, 1, 'BCD')
+    const call = prisma.bom_assembly_phase_date.upsert.mock.calls[0][0]
+    expect(call.where.assembly_id_phase_id).toEqual({ assembly_id: 80, phase_id: 1 })
+    expect(call.update.plan_date).toEqual(new Date('2026-12-10T00:00:00Z'))
+    await expect(svc.updateAssemblyProgress('0X220', 80, { 'phase:1:plan': '2026-02-31' }, 1, 'BCD')).rejects.toThrow('not a valid date')
+    await expect(svc.updateAssemblyProgress('0X220', 80, { 'phase:2:plan': '2026-12-10' }, 1, 'BCD')).rejects.toThrow('Unknown phase date')
   })
 
-  it('fab_plan_finish_date/fab_actual_finish_date coerce date strings and clear on explicit null', async () => {
-    const upsert = jest.fn().mockResolvedValue({ ...EMPTY, assembly_id: 1, write_uid: 1, write_date: D })
-    const prisma = makePrisma({
-      bom_assembly: { findFirst: jest.fn().mockResolvedValue({ id: 1, qty: 4, dispatch: { project_id: 1 } }), findMany: jest.fn() },
-      bom_assembly_progress: { upsert },
-    })
+  it('rejects an unknown or hidden stage, a non-number and a status outside its list', async () => {
+    const cfg = standardConfig()
+    cfg[0].stages[1].active = false
+    const prisma = makePrisma({ bom_assembly: { findFirst: jest.fn().mockResolvedValue(assembly()) }, project_progress_phase: { findMany: jest.fn().mockResolvedValue(phaseRows(cfg)) } })
     const svc = new ProjectProgressService(prisma)
-    await svc.updateAssemblyProgress('0X220', 1, { fab_plan_finish_date: '2026-07-15', fab_actual_finish_date: '2026-07-20' }, 1, 'admin')
-    expect(upsert.mock.calls[0][0].update.fab_plan_finish_date).toEqual(new Date('2026-07-15'))
-    expect(upsert.mock.calls[0][0].update.fab_actual_finish_date).toEqual(new Date('2026-07-20'))
-
-    await svc.updateAssemblyProgress('0X220', 1, { fab_plan_finish_date: null, fab_actual_finish_date: null }, 1, 'admin')
-    expect(upsert.mock.calls[1][0].update.fab_plan_finish_date).toBeNull()
-    expect(upsert.mock.calls[1][0].update.fab_actual_finish_date).toBeNull()
+    await expect(svc.updateAssemblyProgress('0X220', 80, { 'stage:2': 10 }, 1, 'BCD')).rejects.toThrow('Unknown stage')
+    await expect(svc.updateAssemblyProgress('0X220', 80, { 'stage:99': 10 } as any, 1, 'BCD')).rejects.toThrow('Unknown stage')
+    await expect(svc.updateAssemblyProgress('0X220', 80, { 'stage:1': 'abc' } as any, 1, 'BCD')).rejects.toThrow('enter a number')
   })
 
-  it('erection_plan_finish_date coerces date strings and clears on explicit null', async () => {
-    const upsert = jest.fn().mockResolvedValue({ ...EMPTY, assembly_id: 1, write_uid: 1, write_date: D })
-    const prisma = makePrisma({
-      bom_assembly: { findFirst: jest.fn().mockResolvedValue({ id: 1, qty: 4, dispatch: { project_id: 1 } }), findMany: jest.fn() },
-      bom_assembly_progress: { upsert },
-    })
-    const svc = new ProjectProgressService(prisma)
-    await svc.updateAssemblyProgress('0X220', 1, { erection_plan_finish_date: '2026-08-10' }, 1, 'admin')
-    expect(upsert.mock.calls[0][0].update.erection_plan_finish_date).toEqual(new Date('2026-08-10'))
-
-    await svc.updateAssemblyProgress('0X220', 1, { erection_plan_finish_date: null }, 1, 'admin')
-    expect(upsert.mock.calls[1][0].update.erection_plan_finish_date).toBeNull()
+  it('a project with no phases yet takes no progress', async () => {
+    const prisma = makePrisma({ bom_assembly: { findFirst: jest.fn().mockResolvedValue(assembly()) }, project_progress_phase: { findMany: jest.fn().mockResolvedValue([]) } })
+    await expect(new ProjectProgressService(prisma).updateAssemblyProgress('0X220', 80, { 'stage:1': 10 }, 1, 'BCD')).rejects.toThrow(BadRequestException)
   })
 
-  it('response carries the four pcts + status + shade + phases', async () => {
-    const upsert = jest.fn().mockResolvedValue({
-      ...EMPTY, assembly_id: 1, cut: 100, loaded_pcs: 2, payment_status: 'Paid', write_uid: 1, write_date: D,
-    })
+  it('an old fixed key (page opened before the deploy) is refused with a reload message', async () => {
+    const { svc, prisma } = svcOf()
+    for (const key of ['cut', 'loaded_pcs', 'payment_status', 'plan_load_date']) {
+      await expect(svc.updateAssemblyProgress('0X220', 80, { [key]: 1 } as any, 1, 'BCD')).rejects.toThrow('reload')
+    }
+    expect(prisma.bom_assembly_stage_progress.upsert).not.toHaveBeenCalled()
+  })
+
+  it('logs one manual_edit batch with old → new per changed field only', async () => {
     const prisma = makePrisma({
-      bom_assembly: { findFirst: jest.fn().mockResolvedValue({ id: 1, qty: 4, dispatch: { project_id: 1 } }), findMany: jest.fn() },
-      bom_assembly_progress: { upsert },
+      bom_assembly: { findFirst: jest.fn().mockResolvedValue(assembly()) },
+      bom_assembly_stage_progress: { findMany: jest.fn().mockResolvedValue([{ ...sr(1, 'pct', 30), assembly_id: 80 }]) },
     })
-    const svc = new ProjectProgressService(prisma)
-    const result = await svc.updateAssemblyProgress('0X220', 1, { cut: 100 }, 1, 'admin')
-    expect(result).toMatchObject({
-      fab_pct: 10, load_pct: 50, erect_pct: 0, payment_pct: 100,
-      status: 'load', shade: 'light',
-      phases: { payment: { passed: true, shade: 'dark' } },
+    await new ProjectProgressService(prisma).updateAssemblyProgress('0X220', 80, { 'stage:1': 30, 'stage:2': 20 }, 7, 'BCD')
+    expect(prisma.progress_change_batch.create).toHaveBeenCalledWith({ data: expect.objectContaining({ source: 'manual_edit', create_uid: 7 }) })
+    expect(prisma.progress_change_entry.createMany.mock.calls[0][0].data).toEqual([
+      { batch_id: 1, assembly_id: 80, field: 'stage:2', old_value: '0', new_value: '20' },
+    ])
+  })
+
+  describe('departments', () => {
+    it('BDP edits Fabrication but not Erection; nothing is written on a denial', async () => {
+      const { svc, prisma } = svcOf()
+      await expect(svc.updateAssemblyProgress('0X220', 80, { 'stage:1': 10 }, 1, 'BDP')).resolves.toBeDefined()
+      prisma.bom_assembly_stage_progress.upsert.mockClear()
+      await expect(svc.updateAssemblyProgress('0X220', 80, { 'stage:5': 1 }, 1, 'BDP')).rejects.toThrow(ForbiddenException)
+      expect(prisma.bom_assembly_stage_progress.upsert).not.toHaveBeenCalled()
     })
+
+    it('BCD edits every phase; admin edits anything; "Admin" and unknown departments edit nothing', async () => {
+      const { svc } = svcOf()
+      await expect(svc.updateAssemblyProgress('0X220', 80, { 'stage:3': 5, 'phase:4:plan': '2026-12-01' }, 1, 'BCD')).resolves.toBeDefined()
+      await expect(svc.updateAssemblyProgress('0X220', 80, { 'stage:3': 5 }, 1, 'admin')).resolves.toBeDefined()
+      await expect(svc.updateAssemblyProgress('0X220', 80, { 'stage:3': 6 }, 1, 'Admin')).rejects.toThrow(ForbiddenException)
+      await expect(svc.updateAssemblyProgress('0X220', 80, { 'stage:3': 6 }, 1, 'BTE')).rejects.toThrow(ForbiddenException)
+      await expect(svc.updateAssemblyProgress('0X220', 80, { 'stage:3': 6 }, 1, null)).rejects.toThrow(ForbiddenException)
+    })
+
+    it('a field resent with its current value is not an edit', async () => {
+      const prisma = makePrisma({
+        bom_assembly: { findFirst: jest.fn().mockResolvedValue(assembly()) },
+        bom_assembly_stage_progress: { findMany: jest.fn().mockResolvedValue([{ ...sr(5, 'pcs', 2), assembly_id: 80 }]) },
+      })
+      await expect(new ProjectProgressService(prisma).updateAssemblyProgress('0X220', 80, { 'stage:5': 2, 'stage:1': 10 }, 1, 'BDP')).resolves.toBeDefined()
+    })
+
+    it('bulk: one forbidden row rejects the whole batch', async () => {
+      const prisma = makePrisma({ bom_assembly: { findMany: jest.fn().mockResolvedValue([{ id: 80, assembly_mark: 'M', qty: 4, weight_kg: 100 }]) } })
+      await expect(new ProjectProgressService(prisma).bulkUpdateAssemblyProgress('0X220', { assembly_ids: [80], 'stage:5': 1 }, 1, 'BDP')).rejects.toThrow(ForbiddenException)
+      expect(prisma.bom_assembly_stage_progress.upsert).not.toHaveBeenCalled()
+    })
+  })
+})
+
+describe('bulkUpdateAssemblyProgress', () => {
+  it('applies one payload to every owned row, clamping pcs and kg per row against its own qty / weight', async () => {
+    const prisma = makePrisma({ bom_assembly: { findMany: jest.fn().mockResolvedValue([
+      { id: 80, assembly_mark: 'A', qty: 2, weight_kg: 100 }, { id: 81, assembly_mark: 'B', qty: 10, weight_kg: 500 },
+    ]) } })
+    const r = await new ProjectProgressService(prisma).bulkUpdateAssemblyProgress('0X220', { assembly_ids: [80, 81], 'stage:4': 5, 'stage:3': 200 }, 1, 'BCD')
+    expect(r).toEqual({ updated: 2 })
+    const calls = prisma.bom_assembly_stage_progress.upsert.mock.calls.map((c: any) => [c[0].where.assembly_id_stage_id.assembly_id, c[0].where.assembly_id_stage_id.stage_id, c[0].update])
+    const get = (a: number, s: number) => calls.find((c: any) => c[0] === a && c[1] === s)[2]
+    expect(get(80, 4).pcs).toBe(2)
+    expect(get(81, 4).pcs).toBe(5)
+    expect(get(80, 3).kg).toBe(100)
+    expect(get(81, 3).kg).toBe(200)
+    expect(prisma.progress_change_batch.create).toHaveBeenCalledWith({ data: expect.objectContaining({ source: 'bulk_edit' }) })
+  })
+
+  it('no owned rows is a no-op', async () => {
+    const prisma = makePrisma()
+    expect(await new ProjectProgressService(prisma).bulkUpdateAssemblyProgress('0X220', { assembly_ids: [1], 'stage:1': 5 }, 1, 'BCD')).toEqual({ updated: 0 })
   })
 })
 
@@ -713,144 +462,6 @@ describe('restorePlaceholderAssembly', () => {
   })
 })
 
-describe('bulkUpdateAssemblyProgress', () => {
-  it('applies shared percents/dates to every owned row', async () => {
-    const upsert = jest.fn().mockResolvedValue({})
-    const prisma = makePrisma({
-      bom_assembly: {
-        findMany: jest.fn().mockResolvedValue([{ id: 1, qty: 4 }, { id: 2, qty: 16 }]),
-        findFirst: jest.fn(),
-      },
-      bom_assembly_progress: { upsert },
-    })
-    const svc = new ProjectProgressService(prisma)
-    const result = await svc.bulkUpdateAssemblyProgress(
-      '0X220',
-      {
-        assembly_ids: [1, 2], cut: 100, plan_load_date: '2026-07-01', payment_status: 'Paid',
-        fab_plan_finish_date: '2026-07-10', fab_actual_finish_date: '2026-07-15',
-        erection_plan_finish_date: '2026-07-25', erection_actual_finish_date: '2026-08-01',
-      },
-      1,
-      'admin',
-    )
-
-    expect(result).toEqual({ updated: 2 })
-    expect(upsert).toHaveBeenCalledTimes(2)
-    for (const call of upsert.mock.calls) {
-      expect(call[0].update.cut).toBe(100)
-      expect(call[0].update.plan_load_date).toEqual(new Date('2026-07-01'))
-      expect(call[0].update.payment_status).toBe('Paid')
-      expect(call[0].update.fab_plan_finish_date).toEqual(new Date('2026-07-10'))
-      expect(call[0].update.fab_actual_finish_date).toEqual(new Date('2026-07-15'))
-      expect(call[0].update.erection_plan_finish_date).toEqual(new Date('2026-07-25'))
-      expect(call[0].update.erection_actual_finish_date).toEqual(new Date('2026-08-01'))
-    }
-  })
-
-  it('loaded_pcs clamps independently to each row\'s OWN qty', async () => {
-    const upsert = jest.fn().mockResolvedValue({})
-    const prisma = makePrisma({
-      bom_assembly: {
-        findMany: jest.fn().mockResolvedValue([{ id: 1, qty: 4 }, { id: 2, qty: 16 }]),
-        findFirst: jest.fn(),
-      },
-      bom_assembly_progress: { upsert },
-    })
-    const svc = new ProjectProgressService(prisma)
-    // One shared value (10) applied to rows with different qty: row 1 (qty 4)
-    // clamps down to its own max; row 2 (qty 16) is under its max, unchanged.
-    await svc.bulkUpdateAssemblyProgress('0X220', { assembly_ids: [1, 2], loaded_pcs: 10 }, 1, 'admin')
-
-    const byId = new Map(upsert.mock.calls.map((c: any[]) => [c[0].where.assembly_id, c[0].update.loaded_pcs]))
-    expect(byId.get(1)).toBe(4)
-    expect(byId.get(2)).toBe(10)
-    // erected untouched when omitted from the payload
-    expect(upsert.mock.calls[0][0].update.erected_pcs).toBeUndefined()
-  })
-
-  it('silently skips ids not belonging to the project; empty ownership is a no-op', async () => {
-    const upsert = jest.fn().mockResolvedValue({})
-    const prisma = makePrisma({
-      bom_assembly: { findMany: jest.fn().mockResolvedValue([{ id: 1, qty: 1 }]), findFirst: jest.fn() },
-      bom_assembly_progress: { upsert },
-    })
-    const svc = new ProjectProgressService(prisma)
-    const result = await svc.bulkUpdateAssemblyProgress('0X220', { assembly_ids: [1, 999], qc_final: 100 }, 1, 'admin')
-    expect(result).toEqual({ updated: 1 })
-
-    const prismaEmpty = makePrisma({
-      bom_assembly: { findMany: jest.fn().mockResolvedValue([]), findFirst: jest.fn() },
-    })
-    const svc2 = new ProjectProgressService(prismaEmpty)
-    expect(await svc2.bulkUpdateAssemblyProgress('0X220', { assembly_ids: [999], qc_final: 100 }, 1, 'admin')).toEqual({ updated: 0 })
-  })
-})
-
-// 2026-09-29 — department-scoped sections: BDP = Fabrication, BSC = Material
-// Payment/Transport, BCD = Erection, admin = all, anyone else = view-only.
-describe('progress edits — department sections', () => {
-  const makeSingle = (current: Record<string, unknown> | null = null) => {
-    const upsert = jest.fn().mockResolvedValue({ ...EMPTY, assembly_id: 1, write_uid: 1, write_date: D })
-    const prisma = makePrisma({
-      bom_assembly: { findFirst: jest.fn().mockResolvedValue({ id: 1, qty: 4, dispatch: { project_id: 1 } }), findMany: jest.fn() },
-      bom_assembly_progress: { upsert, findUnique: jest.fn().mockResolvedValue(current) },
-    })
-    return { svc: new ProjectProgressService(prisma), upsert }
-  }
-
-  it.each([
-    ['BDP', { cut: 50 }],
-    ['BCD', { payment_status: 'Paid' }],
-    ['BSC', { loaded_pcs: 2, actual_load_date: '2026-07-01' }],
-    ['BTC', { erected_pcs: 1, erection_actual_finish_date: '2026-08-01' }],
-  ])('%s can edit its own section', async (role, dto) => {
-    const { svc, upsert } = makeSingle()
-    await svc.updateAssemblyProgress('0X220', 1, dto as any, 1, role)
-    expect(upsert).toHaveBeenCalled()
-  })
-
-  it('BDP editing Erection is rejected and nothing is written', async () => {
-    const { svc, upsert } = makeSingle()
-    await expect(svc.updateAssemblyProgress('0X220', 1, { cut: 50, erected_pcs: 1 }, 1, 'BDP')).rejects.toThrow(ForbiddenException)
-    expect(upsert).not.toHaveBeenCalled()
-  })
-
-  it('a department with no section (BTE) cannot edit anything', async () => {
-    const { svc, upsert } = makeSingle()
-    await expect(svc.updateAssemblyProgress('0X220', 1, { cut: 50 }, 1, 'BTE')).rejects.toThrow(ForbiddenException)
-    expect(upsert).not.toHaveBeenCalled()
-  })
-
-  it('a field resent with its current value is not an edit (BDP resending erected_pcs unchanged is allowed)', async () => {
-    const { svc, upsert } = makeSingle({ ...EMPTY, erected_pcs: 3 })
-    await svc.updateAssemblyProgress('0X220', 1, { cut: 50, erected_pcs: 3 }, 1, 'BDP')
-    expect(upsert).toHaveBeenCalled()
-  })
-
-  it('bulk: one forbidden field rejects the whole batch, no row written', async () => {
-    const upsert = jest.fn().mockResolvedValue({})
-    const prisma = makePrisma({
-      bom_assembly: { findMany: jest.fn().mockResolvedValue([{ id: 1, qty: 4, progress: null }, { id: 2, qty: 4, progress: null }]), findFirst: jest.fn() },
-      bom_assembly_progress: { upsert },
-    })
-    const svc = new ProjectProgressService(prisma)
-    await expect(svc.bulkUpdateAssemblyProgress('0X220', { assembly_ids: [1, 2], cut: 100, payment_status: 'Paid' }, 1, 'BDP'))
-      .rejects.toThrow(ForbiddenException)
-    expect(upsert).not.toHaveBeenCalled()
-  })
-
-  it('bulk: own section only passes', async () => {
-    const upsert = jest.fn().mockResolvedValue({})
-    const prisma = makePrisma({
-      bom_assembly: { findMany: jest.fn().mockResolvedValue([{ id: 1, qty: 4, progress: null }]), findFirst: jest.fn() },
-      bom_assembly_progress: { upsert },
-    })
-    const svc = new ProjectProgressService(prisma)
-    await expect(svc.bulkUpdateAssemblyProgress('0X220', { assembly_ids: [1], loaded_pcs: 2, plan_load_date: '2026-07-01' }, 1, 'BSC'))
-      .resolves.toEqual({ updated: 1 })
-  })
-})
 
 describe('getZoneBimMatch', () => {
   it('matches exact marks and contract-prefix-stripped marks; junk never matches; surfaces model version', async () => {
@@ -983,148 +594,6 @@ describe('getProjectBimMatch', () => {
   })
 })
 
-describe('getZoneRows — placeholder zone', () => {
-  it('tags every row is_placeholder=true and flags marks missing from the latest bim_model as stale', async () => {
-    const prisma = makePrisma({
-      project_zone: { findFirst: jest.fn().mockResolvedValue({ id: 900, project_id: 1, is_placeholder: true }) },
-      bom_assembly: {
-        findMany: jest.fn().mockResolvedValue([
-          { id: 1, assembly_mark: 'WH-CO-001', weight_kg: null, qty: null, progress: null },
-          { id: 2, assembly_mark: 'WH-CO-002', weight_kg: null, qty: null, progress: null },
-        ]),
-      },
-      bim_model: { findFirst: jest.fn().mockResolvedValue({ id: 50, major_version: 1, minor_version: 0 }) },
-      bim_element: { findMany: jest.fn().mockResolvedValue([{ mark: 'WH-CO-001' }]) }, // WH-CO-002 no longer in the model
-    })
-    const svc = new ProjectProgressService(prisma)
-    const rows = await svc.getZoneRows('0X220', 900)
-
-    expect(rows).toHaveLength(2)
-    expect(rows.every(r => r.is_placeholder === true)).toBe(true)
-    expect(rows.find(r => r.mark === 'WH-CO-001')!.stale).toBe(false)
-    expect(rows.find(r => r.mark === 'WH-CO-002')!.stale).toBe(true)
-  })
-
-  it('a normal (non-placeholder) zone never queries bim_element and reports is_placeholder=false, stale=false', async () => {
-    const prisma = makePrisma({
-      project_zone: { findFirst: jest.fn().mockResolvedValue({ id: 10, project_id: 1, is_placeholder: false }) },
-      bom_assembly: {
-        findMany: jest.fn().mockResolvedValue([{ id: 1, assembly_mark: 'WH-CO-001', weight_kg: 100, qty: 2, progress: null }]),
-      },
-    })
-    const svc = new ProjectProgressService(prisma)
-    const rows = await svc.getZoneRows('0X220', 10)
-
-    expect(rows[0].is_placeholder).toBe(false)
-    expect(rows[0].stale).toBe(false)
-    expect(prisma.bim_element.findMany).not.toHaveBeenCalled()
-    expect(prisma.bim_model.findFirst).not.toHaveBeenCalled()
-  })
-})
-
-describe('getProjectPositions', () => {
-  it('groups (position, mark) pairs — a bay can hold several marks, a mark can span several bays', async () => {
-    const prisma = makePrisma({
-      bim_model: { findFirst: jest.fn().mockResolvedValue({ id: 7, major_version: 1, minor_version: 0 }) },
-      bom_assembly: {
-        findMany: jest.fn().mockResolvedValue([
-          { id: 1, assembly_mark: 'TC-FB1', weight_kg: 100, qty: 16, progress: { ...EMPTY, cut: 100 } },
-          { id: 2, assembly_mark: 'TC-RB1', weight_kg: 50, qty: 2, progress: null },
-        ]),
-        findFirst: jest.fn(),
-      },
-      bim_element: {
-        findMany: jest.fn().mockResolvedValue([]),
-        groupBy: jest.fn().mockResolvedValue([
-          { position: 'BAY-1', mark: 'TC-FB1', _count: { _all: 8 } },
-          { position: 'BAY-2', mark: 'TC-FB1', _count: { _all: 8 } },
-          { position: 'BAY-1', mark: 'TC-RB1', _count: { _all: 2 } },
-        ]),
-      },
-    })
-    const svc = new ProjectProgressService(prisma)
-    const result = await svc.getProjectPositions('0X220')
-
-    expect(result.model_id).toBe(7)
-    expect(result.unmatched).toEqual([])
-    // BAY-1 holds both marks; TC-FB1 also shows up again at BAY-2, same %s.
-    expect(result.groups).toEqual([
-      {
-        position: 'BAY-1',
-        marks: [
-          expect.objectContaining({ mark: 'TC-FB1', count: 8, fab_pct: 10 }),
-          expect.objectContaining({ mark: 'TC-RB1', count: 2, fab_pct: 0 }),
-        ],
-      },
-      {
-        position: 'BAY-2',
-        marks: [expect.objectContaining({ mark: 'TC-FB1', count: 8, fab_pct: 10 })],
-      },
-    ])
-  })
-
-  it('a BIM mark with no matching BOM row still appears in its group, with null progress instead of being dropped', async () => {
-    const prisma = makePrisma({
-      bim_model: { findFirst: jest.fn().mockResolvedValue({ id: 7, major_version: 1, minor_version: 0 }) },
-      bom_assembly: {
-        findMany: jest.fn().mockResolvedValue([{ id: 1, assembly_mark: 'TC-FB1', weight_kg: 100, qty: 16, progress: { ...EMPTY, cut: 100 } }]),
-        findFirst: jest.fn(),
-      },
-      bim_element: {
-        findMany: jest.fn().mockResolvedValue([]),
-        groupBy: jest.fn().mockResolvedValue([
-          { position: 'BAY-1', mark: 'TC-FB1', _count: { _all: 8 } },
-          { position: 'BAY-1', mark: 'PU99', _count: { _all: 3 } }, // in the model, never uploaded to BOM
-        ]),
-      },
-    })
-    const svc = new ProjectProgressService(prisma)
-    const result = await svc.getProjectPositions('0X220')
-
-    expect(result.groups).toEqual([
-      {
-        position: 'BAY-1',
-        marks: [
-          expect.objectContaining({ mark: 'PU99', count: 3, assembly_id: null, fab_pct: null, load_pct: null, erect_pct: null, status: null, shade: null }),
-          expect.objectContaining({ mark: 'TC-FB1', count: 8, fab_pct: 10 }),
-        ],
-      },
-    ])
-    expect(result.unmatched).toEqual([]) // TC-FB1 DID match — only the reverse direction (BOM w/ no BIM) belongs here
-  })
-
-  it('surfaces marks with no BIM position data under `unmatched` instead of dropping them', async () => {
-    const prisma = makePrisma({
-      bim_model: { findFirst: jest.fn().mockResolvedValue({ id: 7, major_version: 1, minor_version: 0 }) },
-      bom_assembly: {
-        findMany: jest.fn().mockResolvedValue([{ id: 3, assembly_mark: 'TC-ZZ1', weight_kg: 10, qty: 4, progress: null }]),
-        findFirst: jest.fn(),
-      },
-      bim_element: { findMany: jest.fn().mockResolvedValue([]), groupBy: jest.fn().mockResolvedValue([]) },
-    })
-    const svc = new ProjectProgressService(prisma)
-    const result = await svc.getProjectPositions('0X220')
-
-    expect(result.groups).toEqual([])
-    expect(result.unmatched).toEqual([expect.objectContaining({ mark: 'TC-ZZ1', count: 4 })]) // count falls back to qty
-  })
-
-  it('no complete BIM model — every assembly reported as unmatched, none silently dropped', async () => {
-    const prisma = makePrisma({
-      bom_assembly: {
-        findMany: jest.fn().mockResolvedValue([{ id: 1, assembly_mark: 'TC-FB1', weight_kg: 100, qty: 16, progress: null }]),
-        findFirst: jest.fn(),
-      },
-    })
-    const svc = new ProjectProgressService(prisma)
-    const result = await svc.getProjectPositions('0X220')
-
-    expect(result).toEqual({
-      model_id: null, model_version: null, groups: [],
-      unmatched: [expect.objectContaining({ mark: 'TC-FB1', count: 16 })],
-    })
-  })
-})
 
 // 2026-09-29 — department is read live from res_users (security F-001),
 // not the JWT role, so a department change applies immediately.

@@ -1,12 +1,17 @@
 import {
-  Controller, Get, Post, Patch, Delete, Body, Param, ParseIntPipe, Query, UseGuards, Res,
+  Controller, Get, Post, Put, Patch, Delete, Body, Param, ParseIntPipe, Query, UseGuards, Res,
+  UseInterceptors, UploadedFile, BadRequestException,
 } from '@nestjs/common'
+import { FileInterceptor } from '@nestjs/platform-express'
+import { memoryStorage } from 'multer'
 import { Response } from 'express'
-import { ApiTags, ApiOperation, ApiBearerAuth } from '@nestjs/swagger'
+import { ApiTags, ApiOperation, ApiBearerAuth, ApiConsumes, ApiBody } from '@nestjs/swagger'
 import { ProjectsService } from './projects.service'
 import { ProjectProgressService, UpdateAssemblyProgressDto, BulkUpdateAssemblyProgressDto } from './project-progress.service'
 import { ProgressExportService } from './progress-export.service'
 import { ProgressHistoryService } from './progress-history.service'
+import { ProgressImportService } from './progress-import.service'
+import { ProgressStagesService, type ApplyPresetDto } from './progress-stages.service'
 import { CreateProjectDto } from './dto/create-project.dto'
 import { UpdateProjectDto } from './dto/update-project.dto'
 import { QueryProjectDto } from './dto/query-project.dto'
@@ -27,6 +32,8 @@ export class ProjectsController {
     private readonly progressSvc: ProjectProgressService,
     private readonly exportSvc: ProgressExportService,
     private readonly historySvc: ProgressHistoryService,
+    private readonly importSvc: ProgressImportService,
+    private readonly stagesSvc: ProgressStagesService,
   ) {}
 
   @Post()
@@ -47,6 +54,37 @@ export class ProjectsController {
   // ── Sprint 24: Project Progress Overview ──────────────────────
   // Registered before the ':project_code' catch-alls out of caution;
   // segment counts differ so there is no actual conflict either way.
+
+  // Per-project progress stages (2026-12-14) — read by everyone who can see
+  // progress; changed only by admin / BCD applying a preset.
+  @Get(':project_code/progress-stages')
+  @CustomerAccessible()
+  @RequiresPermission('project-tracking', 'view')
+  @ApiOperation({ summary: "The project's phases and stages (removed ones included), whether the caller may edit each phase / the config" })
+  async getProgressStages(@Param('project_code') code: string, @CurrentUser() user: JwtPayload) {
+    return this.stagesSvc.list(code, await this.progressSvc.departmentOf(user.sub))
+  }
+
+  @Get(':project_code/progress-stages/history')
+  @RequiresPermission('project-tracking', 'view')
+  @ApiOperation({ summary: 'Changes to the project phases / stages (apply preset, add, remove, …), newest first' })
+  getProgressStageHistory(@Param('project_code') code: string) {
+    return this.stagesSvc.history(code)
+  }
+
+  @Post(':project_code/progress-stages/preview')
+  @RequiresPermission('project-tracking', 'view')
+  @ApiOperation({ summary: 'Marks at 100% today that applying a preset would drop below 100, per phase — no writes' })
+  previewProgressStages(@Param('project_code') code: string, @Body() dto: ApplyPresetDto) {
+    return this.stagesSvc.previewPreset(code, dto)
+  }
+
+  @Post(':project_code/progress-stages/apply-preset')
+  @RequiresPermission('project-tracking', 'update')
+  @ApiOperation({ summary: "Use a preset for this project: its phases and stages replace the project's (same-name ones keep their data)" })
+  async applyProgressPreset(@Param('project_code') code: string, @Body() dto: ApplyPresetDto, @CurrentUser() user: JwtPayload) {
+    return this.stagesSvc.applyPreset(code, dto, user.sub, await this.progressSvc.departmentOf(user.sub))
+  }
 
   @Get(':project_code/progress/overview')
   @CustomerAccessible()
@@ -111,8 +149,18 @@ export class ProjectsController {
   @Get(':project_code/progress/history')
   @RequiresPermission('project-tracking', 'view')
   @ApiOperation({ summary: 'List every progress change batch (manual edit, bulk edit, import, rollback) for this project, newest first' })
-  getProgressHistory(@Param('project_code') code: string) {
-    return this.historySvc.listBatches(code)
+  getProgressHistory(
+    @Param('project_code') code: string,
+    @Query('phase_ids') phaseIds?: string, @Query('user_id') userId?: string, @Query('from') from?: string, @Query('to') to?: string,
+  ) {
+    return this.historySvc.listBatches(code, { phase_ids: phaseIds, user_id: userId, from, to })
+  }
+
+  @Get(':project_code/progress/history-users')
+  @RequiresPermission('project-tracking', 'view')
+  @ApiOperation({ summary: 'Users that appear in this project\'s progress history (History page user filter)' })
+  getProgressHistoryUsers(@Param('project_code') code: string) {
+    return this.historySvc.listUsers(code)
   }
 
   @Get(':project_code/progress/history/:batch_id')
@@ -120,6 +168,16 @@ export class ProjectsController {
   @ApiOperation({ summary: 'Field-level detail of one change batch' })
   getProgressHistoryBatch(@Param('project_code') code: string, @Param('batch_id', ParseIntPipe) batchId: number) {
     return this.historySvc.getBatchDetail(code, batchId)
+  }
+
+  @Get(':project_code/progress/assemblies/:assembly_id/history')
+  @RequiresPermission('project-tracking', 'view')
+  @ApiOperation({ summary: 'One mark\'s progress change history (field-level old → new per batch), newest first' })
+  getAssemblyProgressHistory(
+    @Param('project_code') code: string, @Param('assembly_id', ParseIntPipe) assemblyId: number,
+    @Query('phase_ids') phaseIds?: string, @Query('user_id') userId?: string, @Query('from') from?: string, @Query('to') to?: string,
+  ) {
+    return this.historySvc.getAssemblyHistory(code, assemblyId, { phase_ids: phaseIds, user_id: userId, from, to })
   }
 
   @Post(':project_code/progress/history/:batch_id/rollback')
@@ -150,6 +208,31 @@ export class ProjectsController {
     @CurrentUser() user: JwtPayload,
   ) {
     return this.progressSvc.restorePlaceholderAssembly(code, assemblyId, user.sub)
+  }
+
+  // Excel import (restored 2026-12-03) — only a file exported by this
+  // system. Preview never writes; confirm re-parses the same file on the
+  // server. Both apply the department rule to every changed field.
+  @Post(':project_code/progress/import/preview')
+  @RequiresPermission('project-tracking', 'update')
+  @ApiConsumes('multipart/form-data')
+  @ApiBody({ schema: { type: 'object', properties: { file: { type: 'string', format: 'binary' } } } })
+  @ApiOperation({ summary: 'Parse + validate an uploaded progress Excel file, no writes — returns the field-level diff, unmatched marks, and skipped cells' })
+  @UseInterceptors(FileInterceptor('file', { storage: memoryStorage(), limits: { fileSize: 20 * 1024 * 1024 } }))
+  async previewProgressImport(@Param('project_code') code: string, @UploadedFile() file: MulterFile, @CurrentUser() user: JwtPayload) {
+    assertXlsx(file)
+    return this.importSvc.previewImport(code, file.buffer, await this.progressSvc.departmentOf(user.sub))
+  }
+
+  @Post(':project_code/progress/import/confirm')
+  @RequiresPermission('project-tracking', 'update')
+  @ApiConsumes('multipart/form-data')
+  @ApiBody({ schema: { type: 'object', properties: { file: { type: 'string', format: 'binary' } } } })
+  @ApiOperation({ summary: 'Re-parse the same file server-side and apply every changed cell in one transaction, logged as one import batch' })
+  @UseInterceptors(FileInterceptor('file', { storage: memoryStorage(), limits: { fileSize: 20 * 1024 * 1024 } }))
+  async confirmProgressImport(@Param('project_code') code: string, @UploadedFile() file: MulterFile, @CurrentUser() user: JwtPayload) {
+    assertXlsx(file)
+    return this.importSvc.confirmImport(code, file.buffer, file.originalname, user.sub, await this.progressSvc.departmentOf(user.sub))
   }
 
   // Registered before ':assembly_id' below — same path prefix, and NestJS
@@ -228,4 +311,11 @@ export class ProjectsController {
   actionClose(@Param('project_code') code: string, @CurrentUser() user: JwtPayload) {
     return this.svc.doAction(code, 'action_close', user.sub)
   }
+}
+
+interface MulterFile { originalname: string; size: number; buffer: Buffer }
+
+function assertXlsx(file: MulterFile | undefined): asserts file is MulterFile {
+  if (!file) throw new BadRequestException('No file uploaded')
+  if (!/\.xlsx$/i.test(file.originalname)) throw new BadRequestException('Progress import: .xlsx only (use the file exported from this page)')
 }

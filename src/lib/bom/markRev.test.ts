@@ -90,7 +90,7 @@ describe('review helpers', () => {
 })
 
 // Every missing mark gets a decision before save (2026-11-23, Tao)
-import { missingDecisions, removedStillInDn, renamesFrom } from './markRev'
+import { autoKeptParts, keepFrom, missingDecisions, removedStillInDn, renamesFrom } from './markRev'
 
 describe('missing-mark decisions', () => {
   const removed = (mark: string, over: Partial<RevReviewRowDto> = {}) => row({ mark, kind: 'removed', warning: null, editable: false, ...over })
@@ -107,5 +107,27 @@ describe('missing-mark decisions', () => {
 
   it('turns rename decisions into pairs', () => {
     expect(renamesFrom({ 'ESB-CO1': 'delete', 'ESB-CO3': { rename: 'ESB-CO3A' } })).toEqual([{ from_mark: 'ESB-CO3', to_mark: 'ESB-CO3A' }])
+  })
+})
+
+describe('keep (เก็บไว้, 2026-12-10)', () => {
+  const rows = [{ mark: 'RF1', kind: 'removed' as const }, { mark: 'RF2', kind: 'removed' as const }]
+  const parts = [{ mark: 'p1', kind: 'removed' as const, used_by: ['RF1', 'RF2'] }, { mark: 'p2', kind: 'removed' as const, used_by: ['RF2'] }, { mark: 'p3', kind: 'added' as const, used_by: ['RF1'] }]
+
+  it('autoKeptParts: removed parts used by a kept assembly, with the assemblies that keep them', () => {
+    expect(autoKeptParts(parts, { RF1: 'keep', RF2: 'delete' })).toEqual(new Map([['p1', ['RF1']]]))
+    expect(autoKeptParts(parts, { RF1: 'keep', RF2: 'keep' })).toEqual(new Map([['p1', ['RF1', 'RF2']], ['p2', ['RF2']]]))
+    expect(autoKeptParts(parts, { RF1: 'delete' }).size).toBe(0)
+  })
+  it('missingDecisions: keep counts as a choice, an auto-kept part needs none', () => {
+    expect(missingDecisions(rows, { RF1: 'keep' })).toEqual(['RF2'])
+    expect(missingDecisions(parts, {}, new Map([['p1', ['RF1']]]))).toEqual(['p2'])
+  })
+  it('keepFrom: the kept marks, plus the parts that came along; a renamed-looking part never counts twice', () => {
+    expect(keepFrom({ RF1: 'keep', RF2: 'delete' }, { p2: 'keep', p1: 'delete' }, new Map([['p1', ['RF1']]]))).toEqual({ assemblies: ['RF1'], parts: ['p2', 'p1'] })
+    expect(keepFrom({}, {})).toEqual({ assemblies: [], parts: [] })
+  })
+  it('renamesFrom skips auto-kept parts and keep decisions', () => {
+    expect(renamesFrom({ p1: { rename: 'p1b' }, p2: 'keep', p4: { rename: 'p4b' } }, new Map([['p1', ['RF1']]]))).toEqual([{ from_mark: 'p4', to_mark: 'p4b' }])
   })
 })

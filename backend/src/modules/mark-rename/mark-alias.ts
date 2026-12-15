@@ -93,8 +93,11 @@ export function usableFormerNames(names: string[], activeMarks: ReadonlySet<stri
  *  chain's very last name — this lets the caller fall back to the FURTHEST hop
  *  that IS among its own parts, not just the chain's end (fix round 2). Shared
  *  by MO switch and WO accept (final review) so both pick the same target. */
-export function partRenameChain(renames: RenameRow[], mark: string, since: number): { mark: string; renameIds: number[] }[] {
-  const rows = renames.filter(r => r.kind === 'PART')
+export const partRenameChain = (renames: RenameRow[], mark: string, since: number) => renameChain(renames, 'PART', mark, since)
+
+/** Same forward chain for either kind (ASSEMBLY: BomLineageService.successorOf, 2026-11-26). */
+export function renameChain(renames: RenameRow[], kind: RenameKind, mark: string, since: number): { mark: string; renameIds: number[] }[] {
+  const rows = ofKind(renames, kind)
   const chain = [{ mark, renameIds: [] as number[] }]
   let name = mark, bound = since, ids: number[] = []
   for (;;) {

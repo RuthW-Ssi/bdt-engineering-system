@@ -235,9 +235,28 @@ describe('WoMarksTable — accept-new-version modal', () => {
     expect(onAcceptVersion).toHaveBeenCalledWith(1, { note: 'ok to proceed', qty_qc_passed: undefined, qty_rework: undefined, qty_renew: undefined, apply_to_other_wos: true })
   })
 
-  it('requires a valid QC breakdown when qty_done already exceeds the new target qty', () => {
+  // Ruling 13 (2026-11-26): accept keeps the WO's own qty (decision 14) — the
+  // breakdown follows qty_done vs the mark's qty_planned, not the BOM's new qty.
+  it('asks no QC breakdown when qty_done is within the mark\'s own qty, even if the BOM qty dropped below it', () => {
+    const marks = [makeMark({ qty_planned: 12, qty_done: 10 })]
+    const bom = makeBom({ delta_types: ['QTY_CHANGED'], delta_details: { qty: { from: 12, to: 8 } } })
+    render(<WoMarksTable {...baseProps({ marks, bomVersionStatus: [bom] })} />)
+    fireEvent.click(screen.getByTitle('Accept new BOM version'))
+    expect(screen.getByRole('button', { name: 'Accept' })).not.toBeDisabled()
+    expect(screen.queryByLabelText('QC Passed')).not.toBeInTheDocument()
+  })
+
+  it('shows the server message when accept is refused (400/409)', async () => {
+    const onAcceptVersion = vi.fn().mockRejectedValue(httpError(409, { message: 'BOM เปลี่ยนอีกแล้ว — เปิด BOM update ใหม่' }))
+    render(<WoMarksTable {...baseProps({ bomVersionStatus: [makeBom()], onAcceptVersion })} />)
+    fireEvent.click(screen.getByTitle('Accept new BOM version'))
+    fireEvent.click(screen.getByRole('button', { name: 'Accept' }))
+    expect(await screen.findByText('BOM เปลี่ยนอีกแล้ว — เปิด BOM update ใหม่')).toBeInTheDocument()
+  })
+
+  it('requires a valid QC breakdown when qty_done already exceeds the mark\'s own qty', () => {
     const onAcceptVersion = vi.fn().mockResolvedValue(undefined)
-    const marks = [makeMark({ qty_done: 10 })]
+    const marks = [makeMark({ qty_planned: 8, qty_done: 10 })]
     const bom = makeBom({ delta_types: ['QTY_CHANGED'], delta_details: { qty: { from: 12, to: 8 } } })
     render(<WoMarksTable {...baseProps({ marks, bomVersionStatus: [bom], onAcceptVersion })} />)
 

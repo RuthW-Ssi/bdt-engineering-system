@@ -124,6 +124,7 @@ export const ALL_MODULES = [
   'cutting-plan',
   'orders',
   'machines',
+  'costs', // project costing (UAP2026 1.1.12, 2026-12-15) — mirror of backend permission-modules.ts
 ] as const
 
 export type ModuleKey = (typeof ALL_MODULES)[number]
@@ -150,6 +151,7 @@ export const MODULE_LABELS: Record<ModuleKey, string> = {
   'cutting-plan': 'Cutting Plan',
   orders: 'Order',
   machines: 'Machine & Resources',
+  costs: 'Project Cost',
 }
 
 // Department is free text (admin can type a brand new one in the create-user

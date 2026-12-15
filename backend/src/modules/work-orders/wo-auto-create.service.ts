@@ -2,6 +2,7 @@ import { BadRequestException, Injectable, NotFoundException } from '@nestjs/comm
 import { Prisma } from '@prisma/client'
 import { computeActivityDurationRaw } from './activity-duration.util'
 import { opBelongsToMo } from '../manufacturing-orders/preshop/preshop-op'
+import { BomLineageService, lineRowResolver } from '../mark-rename/bom-lineage.service'
 import { evalFormulaExpr } from './consume-formula.util'
 
 /**
@@ -27,7 +28,8 @@ import { evalFormulaExpr } from './consume-formula.util'
  */
 @Injectable()
 export class WorkOrderAutoCreateService {
-  constructor() {}
+  // MO follows the BOM (ruling 21): marks pending a BOM update decision count in the budget
+  constructor(private readonly lineage: BomLineageService = new BomLineageService()) {}
 
   /**
    * Creates a NEW work_order for (moId, operationId) and adds a `work_order_mark` row
@@ -53,7 +55,7 @@ export class WorkOrderAutoCreateService {
     await tx.$queryRaw`SELECT id FROM manufacturing_order WHERE id = ${moId} FOR UPDATE`
     const mo = await tx.manufacturing_order.findUnique({
       where: { id: moId },
-      select: { id: true, routing_template_id: true, shop_type: true, status: true },
+      select: { id: true, routing_template_id: true, has_preshop_op: true, status: true },
     })
     if (!mo) throw new NotFoundException(`MO ${moId} not found`)
 
@@ -68,7 +70,7 @@ export class WorkOrderAutoCreateService {
     const qtyByLineId = new Map(marks.map((m) => [m.assembly_line_id, m.qty]))
     const uniqueLineIds = [...qtyByLineId.keys()]
     const lines = await tx.mo_assembly_line.findMany({
-      where: { id: { in: uniqueLineIds }, mo_id: moId },
+      where: { id: { in: uniqueLineIds }, mo_id: moId, removed_at: null }, // a line the BOM dropped takes no WO (2026-11-26)
       include: { bom_assembly: { select: { id: true, dispatch_id: true, assembly_mark: true } } },
     })
     const foundLineIds = new Set(lines.map((l) => l.id))
@@ -372,7 +374,7 @@ export class WorkOrderAutoCreateService {
       select: { assembly_id: true, qty: true },
     })
     const line = await client.mo_assembly_line.findUnique({
-      where: { mo_id_bom_assembly_id: { mo_id: moId, bom_assembly_id: bap.assembly_id } },
+      where: { mo_id_bom_assembly_id: { mo_id: moId, bom_assembly_id: bap.assembly_id }, removed_at: null },
       select: { qty: true },
     })
     // Pieces, not kg (2026-09-21) — bap.qty is already a per-one-assembly
@@ -433,7 +435,19 @@ export class WorkOrderAutoCreateService {
       },
       select: { qty_planned: true },
     })
-    const committed = others.reduce((sum, o) => sum + Number(o.qty_planned), 0)
+    let committed = others.reduce((sum, o) => sum + Number(o.qty_planned), 0)
+
+    // MO follows the BOM (ruling 21): a mark still on a row this row replaced
+    // (the BOM update decision is pending) holds its qty too
+    const pending = await client.work_order_mark.findMany({
+      where: {
+        removed_at: null, NOT: { bom_assembly_id: bomAssemblyId }, bom_assembly: { status: { not: 'ACTIVE' } },
+        work_order: { mo_id: moId, source_routing_op_id: operationId, status: { not: 'CANCELLED' } },
+      },
+      select: { bom_assembly_id: true, qty_planned: true },
+    })
+    const rowOf = await lineRowResolver(this.lineage, client, pending.map(m => m.bom_assembly_id), [bomAssemblyId])
+    for (const m of pending) if (rowOf(m.bom_assembly_id) === bomAssemblyId) committed += Number(m.qty_planned)
 
     return { total, committed, remaining: Math.max(0, total - committed) }
   }
@@ -554,7 +568,7 @@ export class WorkOrderAutoCreateService {
   }> {
     const mo = await client.manufacturing_order.findUnique({
       where: { id: moId },
-      select: { id: true, routing_template_id: true, shop_type: true },
+      select: { id: true, routing_template_id: true, has_preshop_op: true },
     })
     if (!mo) throw new NotFoundException(`MO ${moId} not found`)
 
@@ -569,7 +583,7 @@ export class WorkOrderAutoCreateService {
     const qtyByLineId = new Map(marks.map((m) => [m.assembly_line_id, m.qty]))
     const uniqueLineIds = [...qtyByLineId.keys()]
     const lines = await client.mo_assembly_line.findMany({
-      where: { id: { in: uniqueLineIds }, mo_id: moId },
+      where: { id: { in: uniqueLineIds }, mo_id: moId, removed_at: null }, // a line the BOM dropped takes no WO (2026-11-26)
       include: { bom_assembly: { select: { id: true, assembly_mark: true, length_mm: true, surface_area_m2: true, width_mm: true, weight_kg: true } } },
     })
     const foundLineIds = new Set(lines.map((l) => l.id))

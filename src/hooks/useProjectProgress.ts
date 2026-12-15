@@ -4,9 +4,14 @@ import {
   getProgressOverview, getProgressZoneRows, getProgressBimMatch, getProgressProjectRows, getProgressProjectBimMatch,
   getProgressPositions, updateAssemblyProgress, bulkUpdateAssemblyProgress, deletePlaceholderAssembly,
   getDeletedPlaceholderAssemblies, restorePlaceholderAssembly,
-  getProgressHistory, getProgressHistoryBatch, rollbackProgressBatch,
+  getProgressHistory, getProgressHistoryBatch, getAssemblyProgressHistory, getProgressHistoryUsers, rollbackProgressBatch,
+  previewProgressImport, confirmProgressImport,
+  getProgressStages, previewProgressPreset, applyProgressPreset, getFabStageHistory,
+  getProgressPresets, createProgressPreset, updateProgressPreset, deleteProgressPreset, previewProgressPresetUpdate,
 } from '../api/projectProgress'
-import type { UpdateAssemblyProgressPayload, BulkUpdateAssemblyProgressPayload } from '../api/projectProgress'
+import type { ProgressHistoryFilters, UpdateAssemblyProgressPayload, BulkUpdateAssemblyProgressPayload, ProgressPresetInput } from '../api/projectProgress'
+import { useEffect, useSyncExternalStore } from 'react'
+import { setStageLabels, subscribeStageLabels, stageLabelsVersion } from '../lib/fabStageLabels'
 
 export function useProgressOverview(projectCode: string | undefined) {
   return useQuery({
@@ -74,6 +79,7 @@ export function useUpdateAssemblyProgress(projectCode: string | undefined) {
       qc.invalidateQueries({ queryKey: ['project-progress', 'zone', projectCode] })
       qc.invalidateQueries({ queryKey: ['project-progress', 'overview', projectCode] })
       qc.invalidateQueries({ queryKey: ['project-progress', 'project-rows', projectCode] })
+      qc.invalidateQueries({ queryKey: ['project-progress', 'history', projectCode] })
     },
     meta: { showGlobalErrorToast: true },
   })
@@ -141,11 +147,27 @@ export function useRestorePlaceholderAssembly(projectCode: string | undefined) {
   })
 }
 
-export function useProgressHistory(projectCode: string | undefined) {
+export function useProgressHistoryUsers(projectCode: string | undefined) {
   return useQuery({
-    queryKey: ['project-progress', 'history', projectCode],
-    queryFn: () => getProgressHistory(projectCode!),
+    queryKey: ['project-progress', 'history-users', projectCode],
+    queryFn: () => getProgressHistoryUsers(projectCode!),
     enabled: !!projectCode,
+  })
+}
+
+export function useProgressHistory(projectCode: string | undefined, filters?: ProgressHistoryFilters) {
+  return useQuery({
+    queryKey: ['project-progress', 'history', projectCode, 'list', filters ?? null],
+    queryFn: () => getProgressHistory(projectCode!, filters),
+    enabled: !!projectCode,
+  })
+}
+
+export function useAssemblyProgressHistory(projectCode: string | undefined, assemblyId: number | null, enabled: boolean, filters?: ProgressHistoryFilters) {
+  return useQuery({
+    queryKey: ['project-progress', 'history', projectCode, 'assembly', assemblyId, filters ?? null],
+    queryFn: () => getAssemblyProgressHistory(projectCode!, assemblyId!, filters),
+    enabled: !!projectCode && assemblyId != null && enabled,
   })
 }
 
@@ -170,5 +192,102 @@ export function useRollbackProgressBatch(projectCode: string | undefined) {
       qc.invalidateQueries({ queryKey: ['project-progress', 'project-rows', projectCode] })
       qc.invalidateQueries({ queryKey: ['project-progress', 'history', projectCode] })
     },
+  })
+}
+
+// No global error toast — a rejected file (wrong project, old export,
+// department not allowed) carries a specific message the import modal shows
+// inline instead.
+export function usePreviewProgressImport(projectCode: string | undefined) {
+  return useMutation({
+    mutationFn: (file: File) => previewProgressImport(projectCode!, file),
+  })
+}
+
+export function useConfirmProgressImport(projectCode: string | undefined) {
+  const qc = useQueryClient()
+  return useMutation({
+    mutationFn: (file: File) => confirmProgressImport(projectCode!, file),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ['project-progress', 'zone', projectCode] })
+      qc.invalidateQueries({ queryKey: ['project-progress', 'overview', projectCode] })
+      qc.invalidateQueries({ queryKey: ['project-progress', 'project-rows', projectCode] })
+      qc.invalidateQueries({ queryKey: ['project-progress', 'history', projectCode] })
+    },
+  })
+}
+
+// The project's phases and stages — also fills the label registry that forms,
+// the diff table, History and the import preview read stage / date names from,
+// and gives the forms each phase's `can_edit` for the signed-in user.
+export function useProgressStages(projectCode: string | undefined) {
+  const q = useQuery({ queryKey: ['progress-stages', projectCode], queryFn: () => getProgressStages(projectCode!), enabled: !!projectCode })
+  useEffect(() => { if (q.data) setStageLabels(q.data.phases) }, [q.data])
+  return q
+}
+
+// For any component that shows progress field names: re-renders once the
+// stage names arrive (the page loads them with useProgressStages).
+export function useStageLabels() {
+  useSyncExternalStore(subscribeStageLabels, stageLabelsVersion)
+}
+
+export function usePreviewFabPreset(projectCode: string | undefined) {
+  return useMutation({ mutationFn: (presetId: number) => previewProgressPreset(projectCode!, presetId) })
+}
+
+export function useApplyFabPreset(projectCode: string | undefined) {
+  const qc = useQueryClient()
+  return useMutation({
+    mutationFn: (presetId: number) => applyProgressPreset(projectCode!, presetId),
+    onSuccess: () => {
+      // Stage names, weights and every fab % change with the config.
+      qc.invalidateQueries({ queryKey: ['progress-stages', projectCode] })
+      qc.invalidateQueries({ queryKey: ['fab-stage-history', projectCode] })
+      qc.invalidateQueries({ queryKey: ['fab-presets'] })
+      qc.invalidateQueries({ queryKey: ['project-progress'] })
+    },
+    meta: { showGlobalErrorToast: true },
+  })
+}
+
+export function useFabStageHistory(projectCode: string | undefined) {
+  return useQuery({ queryKey: ['fab-stage-history', projectCode], queryFn: () => getFabStageHistory(projectCode!), enabled: !!projectCode })
+}
+
+// Progress-stage presets — shared by every project.
+export function useFabPresets() {
+  return useQuery({ queryKey: ['fab-presets'], queryFn: getProgressPresets })
+}
+
+export function useSaveFabPreset() {
+  const qc = useQueryClient()
+  return useMutation({
+    mutationFn: ({ id, body }: { id?: number; body: ProgressPresetInput }) => (id != null ? updateProgressPreset(id, body) : createProgressPreset(body)),
+    onSuccess: () => {
+      // Saving a preset updates every project using it — their stages, history and fab % too.
+      qc.invalidateQueries({ queryKey: ['fab-presets'] })
+      qc.invalidateQueries({ queryKey: ['progress-stages'] })
+      qc.invalidateQueries({ queryKey: ['fab-stage-history'] })
+      qc.invalidateQueries({ queryKey: ['project-progress'] })
+    },
+    meta: { showGlobalErrorToast: true },
+  })
+}
+
+export function usePreviewFabPresetUpdate() {
+  return useMutation({ mutationFn: ({ id, body }: { id: number; body: ProgressPresetInput }) => previewProgressPresetUpdate(id, body) })
+}
+
+export function useDeleteFabPreset() {
+  // Deleting a preset unlinks its projects — their "From preset …" line too.
+  const qc = useQueryClient()
+  return useMutation({
+    mutationFn: (id: number) => deleteProgressPreset(id),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ['fab-presets'] })
+      qc.invalidateQueries({ queryKey: ['progress-stages'] })
+    },
+    meta: { showGlobalErrorToast: true },
   })
 }

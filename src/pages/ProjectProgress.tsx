@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import { toast } from 'sonner'
-import { ArrowLeft, ChevronRight, Cuboid as CuboidIcon, Layers, Loader2, Download, History, Calendar, Info, Pencil, FileText } from 'lucide-react'
+import { ArrowLeft, ChevronRight, Cuboid as CuboidIcon, Layers, Loader2, Download, Upload, History, Calendar, Info, Pencil, FileText, ListOrdered } from 'lucide-react'
 import { BimViewport } from '../components/bim/BimViewport'
 import type { BimFocusRequest, BimSelection } from '../components/bim/BimViewport'
 import { ProgressAssemblyTable } from '../components/progress/ProgressAssemblyTable'
@@ -11,7 +11,8 @@ import { ProgressEditModal } from '../components/progress/ProgressEditModal'
 import { ProgressDrawingModal } from '../components/progress/ProgressDrawingModal'
 import { ScheduleTabBody } from '../components/progress/SchedulePlanVsActualCard'
 import { PlanDateBarChart } from '../components/progress/PlanDateBarChart'
-import { PHASE_META, PHASE_ORDER, PHASE_PCT_KEY, defaultPhaseColor } from '../components/progress/statusMeta'
+import { defaultPhaseColor, livePhaseList, phaseColorOf, rolledPct } from '../components/progress/statusMeta'
+import { PhasePctList, HeldKgNotes } from '../components/progress/PhasePctList'
 import { computeDelayInfo, delayTooltipParts, DELAY_STATUS_COLOR } from '../components/progress/delayStatus'
 import type { DelayInfo } from '../components/progress/delayStatus'
 import { useProject } from '../hooks/useProjects'
@@ -20,12 +21,14 @@ import { useIsCustomer } from '../hooks/useIsCustomer'
 import {
   useProgressBimMatch, useProgressOverview, useProgressZoneRows, useProgressProjectRows, useProgressProjectBimMatch,
   useProgressPositions, useUpdateAssemblyProgress, useBulkUpdateAssemblyProgress, useDeletePlaceholderAssembly,
-  useDeletedPlaceholderAssemblies, useRestorePlaceholderAssembly,
+  useDeletedPlaceholderAssemblies, useRestorePlaceholderAssembly, useProgressStages,
 } from '../hooks/useProjectProgress'
 import { useBimViewerToken } from '../hooks/useBim'
 import type { ProjectZoneDTO } from '../api/types'
 import { exportProgress } from '../api/projectProgress'
-import type { BimMatchResult, ProgressZoneRow, ProgressRollupTotals, PhaseKey, UpdateAssemblyProgressPayload, BulkUpdateAssemblyProgressPayload } from '../api/projectProgress'
+import { ProgressImportModal } from '../components/progress/ProgressImportModal'
+import { ProgressStagesModal } from '../components/progress/ProgressStagesModal'
+import type { BimMatchResult, ProgressZoneRow, ProgressRollupTotals, ProgressPhaseDef, UpdateAssemblyProgressPayload, BulkUpdateAssemblyProgressPayload } from '../api/projectProgress'
 import type { ProjectDTO } from '../api/types'
 import { uploadLabel } from '../lib/bom/markRev'
 
@@ -81,6 +84,18 @@ function DelayDot({ info }: { info: DelayInfo }) {
   )
 }
 
+// Zone row marker: N marks hold more kg than their BOM weight. Hover (ⓘ-style) explains it.
+function OverMarker({ count }: { count: number }) {
+  return (
+    <span
+      title={`${count} mark${count === 1 ? '' : 's'} with more kg entered than the BOM weight. Open the zone tab and use the red "over BOM weight" filter to see them.`}
+      style={{ marginLeft: 8, display: 'inline-flex', alignItems: 'center', gap: 3, fontSize: 10.5, fontWeight: 700, color: 'var(--color-ssi-600)', background: 'var(--color-ssi-50)', borderRadius: 999, padding: '1px 7px', cursor: 'help', verticalAlign: 'middle' }}
+    >
+      {count} over <Info size={10} aria-hidden />
+    </span>
+  )
+}
+
 type PositionsResult = NonNullable<ReturnType<typeof useProgressPositions>['data']>
 type PositionMarkRow = PositionsResult['groups'][number]['marks'][number]
 
@@ -112,15 +127,15 @@ const POSITION_AXIS_INDEX: Record<PositionAxis, number> = { x: 0, y: 1, z: 2 }
 // Position entries don't carry).
 function rollupPositionMarks(marks: PositionMarkRow[]) {
   const count = marks.reduce((s, m) => s + m.count, 0)
-  const tracked = marks.filter(m => m.status != null)
+  const tracked = marks.filter(m => m.status != null && m.phase_pct != null)
   const trackedCount = tracked.reduce((s, m) => s + m.count, 0)
-  const avg = (pick: (m: PositionMarkRow) => number | null) =>
-    trackedCount > 0 ? Math.round(tracked.reduce((s, m) => s + m.count * (pick(m) ?? 0), 0) / trackedCount) : null
-  return {
-    count, trackedCount,
-    fab_pct: avg(m => m.fab_pct), load_pct: avg(m => m.load_pct), erect_pct: avg(m => m.erect_pct),
-    payment_pct: avg(m => m.payment_pct),
+  // One count-weighted average per phase id (a null % — kg stage with no weight yet — counts as 0).
+  const phase_pct: Record<number, number> = {}
+  if (trackedCount > 0) {
+    const ids = new Set(tracked.flatMap(m => Object.keys(m.phase_pct!).map(Number)))
+    for (const id of ids) phase_pct[id] = Math.round(tracked.reduce((s, m) => s + m.count * (m.phase_pct![id] ?? 0), 0) / trackedCount)
   }
+  return { count, trackedCount, phase_pct }
 }
 
 interface PositionBucket {
@@ -128,10 +143,7 @@ interface PositionBucket {
   rawPositions: { position: string; marks: PositionMarkRow[] }[]
   count: number
   trackedCount: number
-  fab_pct: number | null
-  load_pct: number | null
-  erect_pct: number | null
-  payment_pct: number | null
+  phase_pct: Record<number, number>
 }
 
 // Re-keys the raw (position, mark) data by one segment of the "X/Y/Z" code
@@ -250,7 +262,9 @@ export function ProjectProgress() {
   // model_id is the single source of truth for which model the viewer loads.
   const { data: viewerToken } = useBimViewerToken(activeBimMatch?.model_id ?? null)
 
-  const [activePhase, setActivePhase] = useState<PhaseKey | null>(null)
+  const phases = useProgressStages(code).data?.phases ?? [] // phases + stage names, colours and order for every form/label on this page
+  const livePhases = useMemo(() => livePhaseList(phases), [phases])
+  const [activePhase, setActivePhase] = useState<number | null>(null)
   const [focusRequest, setFocusRequest] = useState<BimFocusRequest | null>(null)
   const [selectedAssemblyId, setSelectedAssemblyId] = useState<number | null>(null)
   // A plain click-through signal to the table: "open this row's edit panel
@@ -284,11 +298,11 @@ export function ProjectProgress() {
     for (const r of activeRows ?? []) {
       const match = matchByAssembly.get(r.assembly_id)
       if (!match) continue
-      const color = defaultPhaseColor(r)
+      const color = defaultPhaseColor(r, phases)
       for (const g of match.global_ids) map.set(g, color)
     }
     return map
-  }, [activeRows, matchByAssembly])
+  }, [activeRows, matchByAssembly, phases])
 
   // When a status pill is active: matching assemblies keep their real
   // status color, everything else goes gray — nothing hidden, unlike the
@@ -332,7 +346,7 @@ export function ProjectProgress() {
       for (const r of activeRows ?? []) {
         const match = matchByAssembly.get(r.assembly_id)
         if (!match) continue
-        const color = groupHighlightIds.has(r.assembly_id) ? defaultPhaseColor(r) : DIMMED_GRAY
+        const color = groupHighlightIds.has(r.assembly_id) ? defaultPhaseColor(r, phases) : DIMMED_GRAY
         for (const g of match.global_ids) map.set(g, color)
       }
       return map
@@ -345,18 +359,19 @@ export function ProjectProgress() {
       // Per-phase pass/shade (independent of the other 3 phases) — an
       // assembly that's fully erected still highlights under Fabrication,
       // unlike the old single-ladder exact-match this replaced.
-      const phase = r.phases[activePhase]
-      const color = phase.passed ? PHASE_META[activePhase][phase.shade] : DIMMED_GRAY
+      const state = r.phases?.[activePhase]
+      const ph = livePhases.find(p => p.id === activePhase)
+      const color = state?.passed && ph ? phaseColorOf(ph, state.shade) : DIMMED_GRAY
       for (const g of match.global_ids) map.set(g, color)
     }
     return map
-  }, [groupHighlightIds, activePhase, activeRows, matchByAssembly, statusColorMap])
+  }, [groupHighlightIds, activePhase, activeRows, matchByAssembly, statusColorMap, livePhases, phases])
 
   const phaseCounts = useMemo(() => {
-    const counts = Object.fromEntries(PHASE_ORDER.map(p => [p, 0])) as Record<PhaseKey, number>
-    for (const r of activeRows ?? []) for (const p of PHASE_ORDER) if (r.phases[p].passed) counts[p]++
+    const counts: Record<number, number> = Object.fromEntries(livePhases.map(p => [p.id, 0]))
+    for (const r of activeRows ?? []) for (const p of livePhases) if (r.phases?.[p.id]?.passed) counts[p.id]++
     return counts
-  }, [activeRows])
+  }, [activeRows, livePhases])
 
   // Which rollup backs each pill's dark/light completion badge — Overview's
   // spans the whole project, a zone tab's is scoped to that zone only, same
@@ -380,7 +395,7 @@ export function ProjectProgress() {
   // reacts to it and recolors the (still fully visible) model accordingly.
   // Clears any previewed Zone/Position group — the two isolates are
   // mutually exclusive, same reasoning as the highlightColorMap branch above.
-  const handlePhaseIsolate = (phase: PhaseKey) => {
+  const handlePhaseIsolate = (phase: number) => {
     setActiveGroup(null)
     setActivePhase(prev => (prev === phase ? null : phase))
   }
@@ -446,6 +461,8 @@ export function ProjectProgress() {
   // interceptor means a plain <a href> to the endpoint wouldn't carry auth,
   // so this fetches as a blob first, then triggers the browser download.
   const [exporting, setExporting] = useState(false)
+  const [importOpen, setImportOpen] = useState(false)
+  const [stagesOpen, setStagesOpen] = useState(false)
   const handleExport = async () => {
     if (!code) return
     setExporting(true)
@@ -457,6 +474,14 @@ export function ProjectProgress() {
       a.download = filename
       a.click()
       URL.revokeObjectURL(url)
+    } catch (err) {
+      // The request asks for a file, so an error body arrives as a Blob too.
+      const data = (err as { response?: { data?: unknown } }).response?.data
+      let message = 'Export failed'
+      if (data instanceof Blob) {
+        try { message = JSON.parse(await data.text()).message ?? message } catch { /* not JSON */ }
+      }
+      toast.error(message)
     } finally {
       setExporting(false)
     }
@@ -481,7 +506,7 @@ export function ProjectProgress() {
     <>
     <div className="flex flex-col" style={{ height: 'calc(100vh - 56px)', overflow: 'hidden' }}>
       {/* ── Header — matches BimViewer's page-chrome convention exactly ── */}
-      <div className="bg-white flex items-center justify-between border-b border-chrome-100 px-6" style={{ height: 56, flexShrink: 0 }}>
+      <div className="bg-white flex items-center justify-between border-b border-chrome-100 px-6 py-2" style={{ minHeight: 56, flexShrink: 0, gap: 12 }}>
         <div className="flex items-center gap-3">
           <button
             onClick={() => navigate('/projects')}
@@ -501,8 +526,9 @@ export function ProjectProgress() {
 
         {/* Meta pills — BIM/BOM version reflect whatever the 3D viewport is
             currently showing (moved out of an overlay on the viewport itself,
-            since the Forge viewer's own canvas painted over it). */}
-        <div className="flex items-center gap-2">
+            since the Forge viewer's own canvas painted over it). Wraps instead of
+            pushing History off-screen on narrow windows. */}
+        <div className="flex items-center gap-2 flex-wrap justify-end">
           {!customer && tab === 'overview' && (project.start_date || project.target_handover) && (
             <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, background: '#F5F5F5', borderRadius: 999, padding: '5px 12px', fontSize: 12, color: '#8E8E8E' }}>
               <Calendar size={12} /> <b style={{ fontFamily: 'IBM Plex Mono, ui-monospace, monospace', fontSize: 12.5, color: '#1A1A1A' }}>{formatDate(project.start_date)}</b>
@@ -527,16 +553,22 @@ export function ProjectProgress() {
               ("here's the whole-project number while I'm zoomed into one zone"). */}
           {overview && tab !== 'overview' && (
             <span style={{ display: 'inline-flex', alignItems: 'baseline', gap: 8, background: '#F5F5F5', borderRadius: 999, padding: '5px 14px', fontSize: 12, color: '#8E8E8E', fontFamily: 'IBM Plex Mono, ui-monospace, monospace' }}>
-              F <b style={{ fontSize: 12.5, color: '#1A1A1A' }}>{overview.total.fab_pct.toFixed(0)}%</b>
-              <span style={{ color: '#D0D0D0' }}>·</span>
-              M <b style={{ fontSize: 12.5, color: '#1A1A1A' }}>{overview.total.payment_pct.toFixed(0)}%</b>
-              <span style={{ color: '#D0D0D0' }}>·</span>
-              T <b style={{ fontSize: 12.5, color: '#1A1A1A' }}>{overview.total.load_pct}%</b>
-              <span style={{ color: '#D0D0D0' }}>·</span>
-              E <b style={{ fontSize: 12.5, color: '#1A1A1A' }}>{overview.total.erect_pct}%</b>
+              <PhasePctList phases={livePhases} pcts={Object.fromEntries(overview.total.phases.map(x => [x.phase_id, x.pct]))} />
             </span>
           )}
           {!customer && (<>
+          <button
+            onClick={() => setStagesOpen(true)}
+            title="This project's phases and stages — names, weights, input types and who edits"
+            style={{
+              whiteSpace: 'nowrap', display: 'inline-flex', alignItems: 'center', gap: 6, font: 'inherit', fontSize: 12.5, fontWeight: 600,
+              color: '#1A1A1A', background: 'white', border: '1px solid #E0E0E0', borderRadius: 8,
+              padding: '6px 12px', cursor: 'pointer',
+            }}
+          >
+            <ListOrdered size={13} />
+            Progress stages
+          </button>
           <button
             onClick={handleExport}
             disabled={exporting}
@@ -550,6 +582,20 @@ export function ProjectProgress() {
             {exporting ? <Loader2 size={13} className="animate-spin" /> : <Download size={13} />}
             Export
           </button>
+          {canUpdateProgress && (
+            <button
+              onClick={() => setImportOpen(true)}
+              title="Upload a progress Excel exported from this page — preview the changes before applying"
+              style={{
+                display: 'inline-flex', alignItems: 'center', gap: 6, font: 'inherit', fontSize: 12.5, fontWeight: 600,
+                color: '#1A1A1A', background: 'white', border: '1px solid #E0E0E0', borderRadius: 8,
+                padding: '6px 12px', cursor: 'pointer',
+              }}
+            >
+              <Upload size={13} />
+              Import
+            </button>
+          )}
           <button
             onClick={() => navigate(`/projects/${code}/progress/history`)}
             title="See every change made to progress data, with rollback"
@@ -605,6 +651,7 @@ export function ProjectProgress() {
           {tab === 'overview' ? (
             <OverviewPanel
               overview={overview}
+              phases={livePhases}
               zones={zones}
               view={view}
               onSetView={v => { setView(v); setActiveGroup(null) }}
@@ -619,6 +666,7 @@ export function ProjectProgress() {
           ) : (
             <ProgressAssemblyTable
               rows={zoneRows ?? []}
+              phases={phases}
               selectedAssemblyId={selectedAssemblyId}
               autoExpandRequest={autoExpandRequest}
               onViewIn3D={handleViewIn3D}
@@ -744,20 +792,19 @@ export function ProjectProgress() {
                   font/padding than the old 5-pill strip since this now
                   also has to fit comfortably at narrower widths. */}
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', flexWrap: 'wrap', gap: 4, flex: 1 }}>
-                {PHASE_ORDER.map(p => {
-                  const meta = PHASE_META[p]
-                  const active = activePhase === p
+                {livePhases.map(p => {
+                  const active = activePhase === p.id
                   // Badge reflects the phase's AGGREGATE rollup completion
                   // for the current scope (whole project on Overview, just
                   // this zone on a zone tab — see activeTotals), not any
                   // single item — dark only once it's 100%, light while
                   // still in progress.
-                  const pct = activeTotals ? activeTotals[PHASE_PCT_KEY[p]] : 0
-                  const badgeColor = meta[pct >= 100 ? 'dark' : 'light']
+                  const pct = rolledPct(activeTotals, p.id)
+                  const badgeColor = phaseColorOf(p, pct >= 100 ? 'dark' : 'light')
                   return (
                     <button
-                      key={p}
-                      onClick={() => handlePhaseIsolate(p)}
+                      key={p.id}
+                      onClick={() => handlePhaseIsolate(p.id)}
                       aria-pressed={active}
                       style={{
                         display: 'inline-flex', alignItems: 'center', gap: 5, flexShrink: 0,
@@ -770,8 +817,8 @@ export function ProjectProgress() {
                       }}
                     >
                       <span style={{ width: 6, height: 6, borderRadius: '50%', background: active ? 'white' : badgeColor, flexShrink: 0 }} />
-                      {meta.label}
-                      <span style={{ fontFamily: 'IBM Plex Mono, ui-monospace, monospace', fontSize: 9.5, opacity: 0.75 }}>{phaseCounts[p]}</span>
+                      {p.name}
+                      <span style={{ fontFamily: 'IBM Plex Mono, ui-monospace, monospace', fontSize: 9.5, opacity: 0.75 }}>{phaseCounts[p.id] ?? 0}</span>
                     </button>
                   )
                 })}
@@ -785,6 +832,7 @@ export function ProjectProgress() {
       {overviewEditOpen && selectedOverviewRow && !customer && (
         <ProgressEditModal
           row={selectedOverviewRow}
+          phases={phases}
           saving={updateMutation.isPending}
           onUpdate={handleUpdate}
           onClose={() => setOverviewEditOpen(false)}
@@ -796,6 +844,10 @@ export function ProjectProgress() {
           mark={selectedOverviewRow.mark}
           onClose={() => setOverviewDrawingOpen(false)}
         />
+      )}
+      {stagesOpen && <ProgressStagesModal projectCode={code!} onClose={() => setStagesOpen(false)} />}
+      {importOpen && (
+        <ProgressImportModal projectCode={code!} onClose={() => setImportOpen(false)} />
       )}
     </>
   )
@@ -829,10 +881,11 @@ function TabButton({ label, sub, active, onClick }: { label: string; sub?: strin
 // outer full-page wrapper of its own and the stat-card grid is 2-wide
 // instead of 4-wide to fit comfortably.
 function OverviewPanel({
-  overview, zones, view, onSetView, positionAxis, onSetPositionAxis,
+  overview, phases, zones, view, onSetView, positionAxis, onSetPositionAxis,
   activeGroup, onToggleGroup, positions, positionBuckets, customer,
 }: {
   overview: ReturnType<typeof useProgressOverview>['data']
+  phases: ProgressPhaseDef[] // live phases in order
   zones: ProjectZoneDTO[]
   view: 'zone' | 'position'
   onSetView: (view: 'zone' | 'position') => void
@@ -844,7 +897,7 @@ function OverviewPanel({
   positionBuckets: PositionBucket[]
   customer: boolean
 }) {
-  const [planTab, setPlanTab] = useState<'fab' | 'erection' | 'schedule'>('schedule')
+  const [planTab, setPlanTab] = useState<'schedule' | number>('schedule') // 'schedule' or a dated phase's id
   if (!overview) {
     return (
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', height: 200 }}>
@@ -861,13 +914,16 @@ function OverviewPanel({
   const byId = new Map(zones.map(z => [z.id, z]))
 
   const { total } = overview
+  // One plan tab per live phase with dates; a tab whose phase went away falls back to Schedule.
+  const datedPhases = phases.filter(p => p.has_dates)
+  const planPhase = datedPhases.find(p => p.id === planTab)
 
   // Aggregate delay status across every zone for the Assemblies card's
   // summary line — worst-first (any overdue zone dominates the headline).
   let overdueCount = 0, atRiskCount = 0, scheduledCount = 0
   for (const z of overview.zones) {
     const meta = byId.get(z.zone_id)
-    const info = computeDelayInfo(meta?.target_start, meta?.target_end, z.fab_pct * 0.5 + z.erect_pct * 0.5)
+    const info = z.combined_pct == null ? null : computeDelayInfo(meta?.target_start, meta?.target_end, z.combined_pct)
     if (info === null) continue
     scheduledCount++
     if (info.status === 'overdue') overdueCount++
@@ -883,7 +939,11 @@ function OverviewPanel({
           3D-viewport overlay — the overlay collided visually with the
           model itself. */}
       <div style={{ display: 'grid', gridTemplateColumns: `repeat(${customer ? 2 : 3}, 1fr)`, gap: 12, marginBottom: 12, flexShrink: 0 }}>
-        {!customer && <StatCard label="Total Weight" value={`${((total.total_weight_kg ?? 0) / 1000).toFixed(1)} t`} />}
+        {!customer && (
+          <StatCard label="Total Weight" value={`${((total.total_weight_kg ?? 0) / 1000).toFixed(1)} t`}>
+            <HeldKgNotes phases={phases} rollups={total.phases} />
+          </StatCard>
+        )}
         <StatCard label="Assemblies" value={total.assembly_count}>
           {!customer && scheduledCount > 0 && (
             <div style={{ fontSize: 11, marginTop: 4, display: 'flex', alignItems: 'center', gap: 5 }}>
@@ -919,7 +979,7 @@ function OverviewPanel({
                     <b style={{ color: DELAY_STATUS_COLOR.overdue }}>Overdue</b> — target end date has passed and the zone isn't 100% complete.
                   </div>
                   <div style={{ marginBottom: 10 }}>
-                    <b style={{ color: DELAY_STATUS_COLOR.at_risk }}>At risk</b> — zone window is still open, but combined progress (Fab + Erection) is more than 15 points behind the % of the window's time already elapsed.
+                    <b style={{ color: DELAY_STATUS_COLOR.at_risk }}>At risk</b> — zone window is still open, but combined progress (the phases with dates) is more than 15 points behind the % of the window's time already elapsed.
                   </div>
                   <div>
                     <b style={{ color: DELAY_STATUS_COLOR.on_track }}>On track</b> — combined progress is keeping pace (or ahead), 100% complete, or the window hasn't started yet.
@@ -937,7 +997,7 @@ function OverviewPanel({
         </StatCard>
       </div>
         {!customer && (
-        <StatCard label="" value="" accent="#C8202A" style={{ height: 240, marginBottom: 12, padding: '10px 16px 3px', display: 'flex', flexDirection: 'column' }}>
+        <StatCard label="" value="" accent="var(--color-ssi-600)" style={{ height: 240 + 62 * Math.max(0, datedPhases.length - 2), marginBottom: 12, padding: '10px 16px 3px', display: 'flex', flexDirection: 'column' }}>
           {/* Schedule/Fab/Erection — Payment progress is already
               visible elsewhere on this page (the isolate-by-status pills
               under the 3D panel, and the F/T/E columns in the zone table
@@ -965,24 +1025,24 @@ function OverviewPanel({
             <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
               <span style={{
                 display: 'inline-flex', width: 6, height: 6, borderRadius: '50%', flexShrink: 0,
-                background: planTab === 'fab' ? PHASE_META.fabrication.dark : planTab === 'erection' ? PHASE_META.erection.dark : '#8E8E8E',
+                background: planPhase ? phaseColorOf(planPhase, 'dark') : 'var(--color-chrome-400)',
               }} />
               <span style={{ fontSize: 10.5, fontWeight: 700, color: '#8E8E8E', textTransform: 'uppercase', letterSpacing: '0.03em' }}>
-                {planTab === 'fab' ? 'Fab Plan' : planTab === 'erection' ? 'Erection Plan' : 'Schedule'}
+                {planPhase ? `${planPhase.name} Plan` : 'Schedule'}
               </span>
             </div>
-            <div style={{ display: 'flex', gap: 3, background: '#F7F7F7', border: '1px solid #ECECEC', borderRadius: 8, padding: 3, flexShrink: 0 }}>
-              {(['schedule', 'fab', 'erection'] as const).map(t => (
+            <div style={{ display: 'flex', gap: 3, background: 'var(--color-chrome-50)', border: '1px solid var(--color-chrome-100)', borderRadius: 8, padding: 3, flexShrink: 0, maxWidth: '70%', overflowX: 'auto' }}>
+              {(['schedule', ...datedPhases.map(p => p.id)] as ('schedule' | number)[]).map(t => (
                 <button
                   key={t}
                   onClick={() => setPlanTab(t)}
                   style={{
-                    font: 'inherit', fontSize: 11.5, fontWeight: 700, textTransform: 'capitalize', letterSpacing: '0.02em',
+                    font: 'inherit', fontSize: 11.5, fontWeight: 700, letterSpacing: '0.02em', whiteSpace: 'nowrap',
                     padding: '5px 14px', borderRadius: 6, border: 'none', cursor: 'pointer', outline: 'none',
                     background: planTab === t ? '#C8202A' : 'transparent', color: planTab === t ? 'white' : '#8E8E8E',
                   }}
                 >
-                  {t}
+                  {t === 'schedule' ? 'Schedule' : phases.find(p => p.id === t)?.name}
                 </button>
               ))}
             </div>
@@ -992,10 +1052,10 @@ function OverviewPanel({
               fixed height; a second overflow:auto on this wrapper just
               nested two independent scrollbars for the same content. */}
           <div style={{ marginTop: 6, flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }}>
-            {planTab === 'schedule' ? (
-              <ScheduleTabBody schedule={overview.schedule_progress} />
+            {!planPhase ? (
+              <ScheduleTabBody schedule={overview.schedule_progress} phases={phases} />
             ) : (
-              <PlanDateBarChart rows={planTab === 'fab' ? total.fab_plan_breakdown : total.erection_plan_breakdown} />
+              <PlanDateBarChart rows={total.phases.find(x => x.phase_id === planTab)?.plan_breakdown ?? []} />
             )}
           </div>
         </StatCard>
@@ -1073,7 +1133,7 @@ function OverviewPanel({
                   const empty = z.assembly_count === 0
                   const active = activeGroup?.type === 'zone' && activeGroup.id === z.zone_id
                   const zoneMeta = byId.get(z.zone_id)
-                  const delayInfo = computeDelayInfo(zoneMeta?.target_start, zoneMeta?.target_end, z.fab_pct * 0.5 + z.erect_pct * 0.5)
+                  const delayInfo = z.combined_pct == null ? null : computeDelayInfo(zoneMeta?.target_start, zoneMeta?.target_end, z.combined_pct)
                   return (
                     <tr
                       key={z.zone_id}
@@ -1082,10 +1142,12 @@ function OverviewPanel({
                     >
                       <td style={{ ...tdStyle, fontWeight: 600, color: empty ? '#C2C2C2' : '#1A1A1A' }}>
                         {z.zone_label}
+                        {!customer && (z.kg_over_count ?? 0) > 0 && <OverMarker count={z.kg_over_count!} />}
                       </td>
                       <td style={{ ...tdStyle, ...mono, textAlign: 'right', color: empty ? '#D5D5D5' : '#1A1A1A', whiteSpace: 'nowrap' }}>{z.assembly_count}</td>
                       <td style={{ ...tdStyle, ...mono, fontSize: 12, color: empty ? '#D5D5D5' : '#1A1A1A', whiteSpace: 'nowrap' }}>
-                        F <b>{z.fab_pct.toFixed(0)}%</b> · T <b>{z.load_pct}%</b> · E <b>{z.erect_pct}%</b>
+                        <PhasePctList phases={phases} dim pcts={Object.fromEntries(z.phases.map(x => [x.phase_id, x.pct]))} />
+                        {!customer && <HeldKgNotes phases={phases} rollups={z.phases} />}
                       </td>
                       {!customer && (
                       <td style={{ ...tdStyle, ...mono, fontSize: 12, color: delayInfo ? DELAY_STATUS_COLOR[delayInfo.status] : '#ABABAB', whiteSpace: 'nowrap' }}>
@@ -1115,7 +1177,7 @@ function OverviewPanel({
             </div>
           ) : (
             <PositionRollupTable
-              positions={positions} positionBuckets={positionBuckets} positionAxis={positionAxis}
+              phases={phases} positions={positions} positionBuckets={positionBuckets} positionAxis={positionAxis}
               activeGroup={activeGroup} onToggleGroup={onToggleGroup} thStyle={thStyle} tdStyle={tdStyle} mono={mono}
             />
           )}
@@ -1131,8 +1193,9 @@ function OverviewPanel({
 // codes it contains (e.g. "1/A/EL.950") — just identifying where within the
 // bucket real pieces are, not which specific marks live there.
 function PositionRollupTable({
-  positions, positionBuckets, positionAxis, activeGroup, onToggleGroup, thStyle, tdStyle, mono,
+  phases, positions, positionBuckets, positionAxis, activeGroup, onToggleGroup, thStyle, tdStyle, mono,
 }: {
+  phases: ProgressPhaseDef[]
   positions: NonNullable<ReturnType<typeof useProgressPositions>['data']>
   positionBuckets: PositionBucket[]
   positionAxis: PositionAxis
@@ -1150,10 +1213,10 @@ function PositionRollupTable({
     )
   }
 
-  const progressCell = (roll: { count: number; trackedCount: number; fab_pct: number | null; load_pct: number | null; erect_pct: number | null; payment_pct: number | null }) =>
+  const progressCell = (roll: { count: number; trackedCount: number; phase_pct: Record<number, number> }) =>
     roll.trackedCount > 0 ? (
       <span style={{ ...mono, fontSize: 11 }}>
-        F <b>{roll.fab_pct}%</b> · T <b>{roll.load_pct}%</b> · E <b>{roll.erect_pct}%</b>
+        <PhasePctList phases={phases} dim pcts={roll.phase_pct} />
         {roll.count > roll.trackedCount && (
           <span style={{ color: '#C2C2C2' }}> · {roll.count - roll.trackedCount} untracked</span>
         )}

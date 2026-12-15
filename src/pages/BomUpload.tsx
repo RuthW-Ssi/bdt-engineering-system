@@ -10,13 +10,15 @@ import { useSubZones } from '../hooks/useSubZones'
 import { useUploadBomWithPreview, useZoneUploadMode } from '../hooks/useBomDispatches'
 import { useRenameStep } from '../hooks/useRenameStep'
 import { JunctionMismatchModal } from '../components/bom/JunctionMismatchModal'
+import { ManualPartsDialog } from '../components/bom/ManualPartsDialog'
 import { RenamePairDialog } from '../components/bom/RenamePairDialog'
 import { RevReviewDialog, type RenameChoice } from '../components/bom/RevReviewDialog'
 import { InfoTip } from '../components/bom/InfoTip'
 import { classifyFilename, REQUIRED_MAIN_TYPES, REQUIRED_ACC_TYPES, separateReadiness, sharedPartListNote } from '../lib/bom/filenameClassifier'
 import type { DocType } from '../lib/bom/filenameClassifier'
 import type { FileRejection } from '../components/bom/FileDropzone'
-import type { DispatchDetailDto, RevEdit } from '../api/dispatches'
+import type { DispatchDetailDto, KeepChoice, ManualPartInput, RevEdit } from '../api/dispatches'
+import { addNcFiles, ncNoPartOf } from '../lib/bom/ncFiles'
 import { usePermission } from '../hooks/usePermission'
 import { usePreshopCurrent, useSavePreshop } from '../hooks/useBomPreshop'
 import { PreshopEditor } from '../components/bom/preshop/PreshopEditor'
@@ -128,10 +130,13 @@ export function BomUpload() {
   const [mainFiles, setMainFiles] = useState<FileEntry[]>([])
   const [accFiles, setAccFiles] = useState<FileEntry[]>([])
   const [ncFiles, setNcFiles] = useState<File[]>([])
+  // BDT-D-03: NC files the server found no part for (NC_NO_PART) — listed until removed
+  const [ncBlock, setNcBlock] = useState<{ message: string; files: string[] } | null>(null)
   const [progress, setProgress] = useState<number | null>(null)
+  const [manualOpen, setManualOpen] = useState(false)
   // BOM Type (2026-11-23, wiki features/bom-preshop-upload-plan): Full shop =
   // the real BOM upload below; Pre-shop = Dispatch Note + Part List editor.
-  const [bomType, setBomType] = useState<'full' | 'preshop'>(() => (searchParams.get('type') === 'preshop' ? 'preshop' : 'full'))
+  const [chosenBomType, setBomType] = useState<'full' | 'preshop'>(() => (searchParams.get('type') === 'preshop' ? 'preshop' : 'full'))
 
   const { data: zonesData } = useProjectZones(activeProject?.id)
   const zones = zonesData ?? []
@@ -141,10 +146,18 @@ export function BomUpload() {
   const { data: zoneMode, isLoading: zoneModeLoading } = useZoneUploadMode(
     activeProject?.id ?? null,
     zoneId ? parseInt(zoneId) : null,
+    subZoneId ? parseInt(subZoneId) : null,
   )
 
-  const isModeLocked = !!zoneMode
-  const effectiveMode = isModeLocked ? zoneMode! : uploadMode
+  // One type per zone for its whole life, set by its first Full shop or pre-shop (2026-11-25, Tao)
+  const isModeLocked = !!zoneMode?.mode
+  const hasFullShop = !!zoneMode?.hasFullShop
+  // Opened from the BOM page's Update BOM: the project / zone / sub-zone stay fixed (2026-11-24, Tao)
+  const isUpdate = searchParams.get('update') === '1'
+  const lockedSelect = { background: '#F5F5F5', color: '#555', cursor: 'not-allowed' } as const
+  const effectiveMode = isModeLocked ? zoneMode!.mode! : uploadMode
+  // A zone with a real BOM takes Full shop only — the server refuses a pre-shop there too (2026-11-24, Tao)
+  const bomType: 'full' | 'preshop' = hasFullShop ? 'full' : chosenBomType
 
   const uploadFlow = useUploadBomWithPreview()
   const preshopScope = activeProject && zoneId
@@ -209,14 +222,14 @@ export function BomUpload() {
   const bomReady = effectiveMode === 'combined' ? hasAllCombined : separate.ready
   const canWrite = usePermission('boms', 'create')
   const canPair = usePermission('boms', 'update') // pairing renamed marks overwrites progress/paint
-  const canSubmit = canWrite && !!zoneId && bomReady && ncFiles.length >= 1 && !mainDnOrphan && !accDnOrphan
+  const canSubmit = canWrite && !!zoneId && bomReady && !mainDnOrphan && !accDnOrphan
     && !uploadFlow.uploadMutation.isPending && !uploadFlow.isPreviewing
 
   const handleSavePreshop = async (assemblies: PreshopAssembly[], overwrite = false) => {
     if (!preshopScope) return
     try {
       // base_revision: the revision this editor started from — the server refuses (409) if someone saved since
-      const res = await savePreshop.mutateAsync({ ...preshopScope, assemblies, base_revision: preshopCurrent.data?.revision ?? null, ...(overwrite && { overwrite: true }) })
+      const res = await savePreshop.mutateAsync({ ...preshopScope, assemblies, base_revision: preshopCurrent.data?.revision ?? null, upload_mode: effectiveMode, ...(overwrite && { overwrite: true }) })
       setConflict(null)
       toast.success(`Pre-shop saved (rev ${res.revision})`)
       // the BOM page remembers its own project — pass the one just saved so the new rev is on screen
@@ -234,6 +247,8 @@ export function BomUpload() {
   }
 
   const handleUploadError = (err: unknown) => {
+    const noPart = ncNoPartOf(err)
+    if (noPart) setNcBlock(noPart)
     const msg = (err as { response?: { data?: { message?: string } } })?.response?.data?.message
     toast.error(Array.isArray(msg) ? msg.join(', ') : (msg ?? 'BOM upload failed — please try again'))
     setProgress(null)
@@ -276,9 +291,11 @@ export function BomUpload() {
     }
   }
 
-  const handleConfirmUpload = async () => {
+  // Enter parts manually (2026-12-10): a 400 keeps the dialog open with its edits; blocked again → the modal is back
+  const handleSubmitManual = async (rows: ManualPartInput[]) => {
     try {
-      const res = await uploadFlow.confirm()
+      const res = await uploadFlow.submitManual(rows)
+      setManualOpen(false)
       if (res == null) return
       await handleUploadSuccess(res)
     } catch (err: unknown) {
@@ -286,9 +303,9 @@ export function BomUpload() {
     }
   }
 
-  const handleConfirmReview = async (revs: RevEdit[], renames: RenameChoice[]) => {
+  const handleConfirmReview = async (revs: RevEdit[], renames: RenameChoice[], keep: KeepChoice) => {
     try {
-      const res = await uploadFlow.confirmReview(revs, renames)
+      const res = await uploadFlow.confirmReview(revs, renames, keep)
       if (res == null) return
       await handleUploadSuccess(res)
     } catch (err: unknown) {
@@ -301,7 +318,7 @@ export function BomUpload() {
       <div style={{ display: 'flex', flexDirection: 'column', gap: 8, minWidth: 0 }}>
       <div>
         <label style={{ fontSize: 12, fontWeight: 600, color: '#555', display: 'block', marginBottom: 6 }}>
-          NC Files <span style={{ color: '#C8202A' }}>*</span>
+          NC Files
           <span style={{ fontSize: 11, fontWeight: 400, color: '#8E8E8E', marginLeft: 6 }}>
             .nc1 files from Tekla (canonical source for qty + dimensions)
           </span>
@@ -310,18 +327,26 @@ export function BomUpload() {
           maxFiles={1500}
           currentCount={ncFiles.length}
           acceptedFormats={NC_FORMATS}
-          hint=".nc1 · max 20 MB / file · up to 1500 files"
-          onFilesAdded={(accepted) => setNcFiles(prev => [...prev, ...accepted])}
+          hint=".nc1 · max 64 KB / file · up to 1500 files"
+          onFilesAdded={(accepted) => { setNcBlock(null); setNcFiles(prev => addNcFiles(prev, accepted)) }}
           disabled={false}
         />
       </div>
+
+      {ncBlock && (
+        <div role="alert" style={{ padding: '8px 12px', background: 'var(--color-ssi-50)', color: 'var(--color-ssi-800)', borderRadius: 6, fontSize: 12 }}>
+          <div>{ncBlock.message}</div>
+          <button type="button" onClick={() => { setNcFiles(prev => prev.filter(f => !ncBlock.files.includes(f.name))); setNcBlock(null) }}
+            style={{ marginTop: 6, fontSize: 12, fontWeight: 600, color: 'var(--color-ssi-800)', background: 'white', border: '1px solid var(--color-ssi-800)', borderRadius: 4, padding: '3px 10px', cursor: 'pointer' }}>Remove these files</button>
+        </div>
+      )}
 
       {ncFiles.length > 0 && (
         <div>
           <div className="flex items-center justify-between" style={{ marginBottom: 6 }}>
             <span style={{ fontSize: 11, fontWeight: 600, color: '#8E8E8E' }}>NC FILES ({ncFiles.length})</span>
             {/* remove every NC file at once (Tao 2026-11-23) */}
-            <button type="button" onClick={() => setNcFiles([])} style={{ fontSize: 11.5, color: '#C8202A', background: 'none', border: 'none', cursor: 'pointer', padding: 0 }}>Clear all</button>
+            <button type="button" onClick={() => { setNcBlock(null); setNcFiles([]) }} style={{ fontSize: 11.5, color: 'var(--color-ssi-600)', background: 'none', border: 'none', cursor: 'pointer', padding: 0 }}>Clear all</button>
           </div>
           <div style={{ maxHeight: 180, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 4, border: '1px solid #E0E0E0', borderRadius: 6, padding: '6px', background: '#FAFAFA' }}>
             {ncFiles.map((f, i) => (
@@ -347,7 +372,7 @@ export function BomUpload() {
         >
           <ArrowLeft size={16} />
         </button>
-        <span style={{ fontSize: 16, fontWeight: 600, color: '#1F1F1F' }}>Upload BOM</span>
+        <span style={{ fontSize: 16, fontWeight: 600, color: '#1F1F1F' }}>{isUpdate ? 'Update BOM' : 'Upload BOM'}</span>
       </div>
 
       {/* Form */}
@@ -359,7 +384,8 @@ export function BomUpload() {
             Project <span style={{ color: '#C8202A' }}>*</span>
           </label>
           <select
-            style={{ width: '100%', height: 36, padding: '0 10px', fontSize: 13, border: '1px solid #E0E0E0', borderRadius: 6, background: 'white' }}
+            disabled={isUpdate}
+            style={{ width: '100%', height: 36, padding: '0 10px', fontSize: 13, border: '1px solid #E0E0E0', borderRadius: 6, background: 'white', ...(isUpdate && lockedSelect) }}
             value={activeProject?.id ?? ''}
             onChange={e => {
               const project = projects.find(p => p.id === Number(e.target.value))
@@ -379,8 +405,8 @@ export function BomUpload() {
             Zone <span style={{ color: '#C8202A' }}>*</span>
           </label>
           <select
-            disabled={!activeProject}
-            style={{ width: '100%', height: 36, padding: '0 10px', fontSize: 13, border: `1px solid ${zoneId ? '#C8202A' : '#E0E0E0'}`, borderRadius: 6, background: activeProject ? 'white' : '#F5F5F5' }}
+            disabled={!activeProject || isUpdate}
+            style={{ width: '100%', height: 36, padding: '0 10px', fontSize: 13, border: `1px solid ${zoneId && !isUpdate ? '#C8202A' : '#E0E0E0'}`, borderRadius: 6, background: activeProject ? 'white' : '#F5F5F5', ...(isUpdate && lockedSelect) }}
             value={zoneId}
             onChange={e => handleZoneChange(e.target.value)}
           >
@@ -398,7 +424,7 @@ export function BomUpload() {
             </span>
           </label>
           <select
-            disabled={!zoneId || subZones.length === 0}
+            disabled={!zoneId || subZones.length === 0 || isUpdate}
             style={{ width: '100%', height: 36, padding: '0 10px', fontSize: 13, border: `1px solid ${subZoneId ? '#C8202A' : '#E0E0E0'}`, borderRadius: 6, background: zoneId && subZones.length > 0 ? 'white' : '#F5F5F5', opacity: !zoneId || subZones.length === 0 ? 0.5 : 1 }}
             value={subZoneId}
             onChange={e => setSubZoneId(e.target.value)}
@@ -414,7 +440,7 @@ export function BomUpload() {
           <div>
             <div style={{ fontSize: 12, fontWeight: 600, color: '#555', marginBottom: 8 }}>BOM Type</div>
             <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap' }}>
-              {([['full', 'Full shop (BOM)'], ['preshop', 'Pre-shop']] as const).map(([t, label]) => (
+              {([['full', 'Full shop (BOM)'], ['preshop', 'Pre-shop']] as const).filter(([t]) => t === 'full' || !hasFullShop).map(([t, label]) => (
                 <label key={t} style={{
                   display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer', padding: '8px 16px', borderRadius: 8, fontSize: 13,
                   border: `1px solid ${bomType === t ? '#C8202A' : '#E0E0E0'}`, background: bomType === t ? '#FEF2F2' : 'white', color: '#1F1F1F',
@@ -430,14 +456,14 @@ export function BomUpload() {
               </div>
             )}
           </div>
-        {/* Upload Mode Radio — Full shop only, beside BOM Type (2026-11-23) */}
-        {bomType === 'full' && !zoneModeLoading && (
+        {/* Upload Mode Radio — Full shop and pre-shop (2026-11-25), beside BOM Type */}
+        {!zoneModeLoading && (
           <div>
             <label style={{ fontSize: 12, fontWeight: 600, color: '#555', display: 'block', marginBottom: 8 }}>
               BOM Upload Mode
               {isModeLocked && (
                 <span style={{ fontSize: 11, fontWeight: 400, color: '#8E8E8E', marginLeft: 6 }}>
-                  (locked by previous version)
+                  (locked — this zone is already {effectiveMode === 'combined' ? 'Combined' : 'Separate MAIN + ACC'})
                 </span>
               )}
             </label>
@@ -496,11 +522,12 @@ export function BomUpload() {
                   </div>
                 )}
                 <PreshopEditor
-                  key={`${zoneId}-${subZoneId}-${preshopCurrent.data?.dispatch_id ?? 'new'}`}
+                  key={`${zoneId}-${subZoneId}-${effectiveMode}-${preshopCurrent.data?.dispatch_id ?? 'new'}`}
                   initial={preshopCurrent.data ? fromSaved(preshopCurrent.data.assemblies) : EMPTY_STATE}
                   onSave={handleSavePreshop}
                   saving={savePreshop.isPending}
                   canWrite={canWrite}
+                  uploadMode={effectiveMode}
                 />
                 <div>
                   <button onClick={() => navigate('/bom')} style={{ fontSize: 13, color: '#555', background: 'none', border: 'none', cursor: 'pointer' }}>Cancel</button>
@@ -602,12 +629,20 @@ export function BomUpload() {
         />
       )}
 
-      {uploadFlow.pendingMismatch && (
+      {uploadFlow.pendingMismatch && !manualOpen && (
         <JunctionMismatchModal
           mismatch={uploadFlow.pendingMismatch}
-          onCancel={uploadFlow.cancel}
-          onConfirm={handleConfirmUpload}
-          isUploading={uploadFlow.uploadMutation.isPending}
+          onCancel={() => { uploadFlow.cancel(); setProgress(null) }}
+          onEnterManually={() => setManualOpen(true)}
+        />
+      )}
+
+      {uploadFlow.pendingMismatch && manualOpen && (
+        <ManualPartsDialog
+          rows={uploadFlow.pendingMismatch.manual_prefill}
+          isBusy={uploadFlow.isPreviewing || uploadFlow.uploadMutation.isPending}
+          onCancel={() => { setManualOpen(false); uploadFlow.cancel(); setProgress(null) }}
+          onContinue={handleSubmitManual}
         />
       )}
 

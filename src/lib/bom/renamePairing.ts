@@ -1,5 +1,5 @@
 import type { DisappearedMarkDto, RenameCandidatesDto, RenameDataSetDto, RenameKind, RenameOptionDto, RenamePairInput } from '../../api/dispatches'
-import { FIELD_LABEL } from '../../components/progress/ProgressDiffTable'
+import { fieldLabel } from '../fabStageLabels'
 
 // The pairing dialog's choices (2026-10-21, [[bom-mark-rename-plan]]). Not
 // picked = a new mark; pairs are 1 : 1; when both names already have data the
@@ -33,7 +33,7 @@ export function buildRenamePayload(c: RenameCandidatesDto, sel: Selections): { r
 export function dataSetChips(d: RenameDataSetDto | null): string[] {
   if (!d) return []
   return [
-    ...d.progress.map(p => `${FIELD_LABEL[p.field] ?? p.field} ${p.value}`),
+    ...d.progress.map(p => `${fieldLabel(p.field)} ${p.value}`),
     ...d.paint.map(p => `สี ${p.paint_type} ${p.material ?? '—'} ×${p.layers}`),
   ]
 }

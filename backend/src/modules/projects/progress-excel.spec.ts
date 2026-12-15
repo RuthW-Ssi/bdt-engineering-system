@@ -1,80 +1,91 @@
-import { PROGRESS_EXPORT_COLUMNS, sanitizeSheetNames, META_SHEET_NAME, computeColumnGroups, HEADER_ROWS, DATA_START_ROW } from './progress-excel'
+import {
+  buildProgressColumns, computeColumnGroups, configSignature, responsibleLabel, sanitizeSheetNames, computedValue, phaseFractionsOf,
+  zoneTotalWeightKg, isEditableColumn,
+} from './progress-excel'
+import { phase, stage, standardConfig } from './progress-test-fixtures'
 
-describe('PROGRESS_EXPORT_COLUMNS', () => {
-  it('has exactly 32 columns in the documented order', () => {
-    expect(PROGRESS_EXPORT_COLUMNS).toHaveLength(32)
-    expect(PROGRESS_EXPORT_COLUMNS[0].header).toBe('ลำดับ')
-    const markIdx = PROGRESS_EXPORT_COLUMNS.findIndex(c => c.kind === 'mark')
-    expect(PROGRESS_EXPORT_COLUMNS[markIdx].header).toBe('Number')
-    const paymentIdx = PROGRESS_EXPORT_COLUMNS.findIndex(c => c.field === 'payment_status')
-    expect(PROGRESS_EXPORT_COLUMNS[paymentIdx].header).toBe('สถานะการเบิกเงิน')
-    expect(PROGRESS_EXPORT_COLUMNS[paymentIdx].kind).toBe('status')
-    const erectionDateIdx = PROGRESS_EXPORT_COLUMNS.findIndex(c => c.field === 'erection_actual_finish_date')
-    expect(PROGRESS_EXPORT_COLUMNS[erectionDateIdx].header).toBe('Actual Erection')
+describe('responsibleLabel — row 3 of each phase block', () => {
+  const g = (departments: string[]) => ({ key: 'phase:1', label: 'P', departments, legacy: null })
+  it('lists the phase departments then BCD, no person names', () => {
+    expect(responsibleLabel(g(['BDP']))).toBe('Editable by: BDP, BCD')
+    expect(responsibleLabel(g([]))).toBe('Editable by: BCD')
+    expect(responsibleLabel(g(['BSC', 'BTC']))).toBe('Editable by: BSC, BTC, BCD')
   })
-
-  it('every editable/reference column carries a field name; index/zone/mark/computed do not', () => {
-    for (const col of PROGRESS_EXPORT_COLUMNS) {
-      if (col.kind === 'index' || col.kind === 'zone' || col.kind === 'mark' || col.kind === 'computed') {
-        expect(col.field).toBeUndefined()
-      } else {
-        expect(col.field).toBeDefined()
-      }
-    }
-  })
-
-  it('every fab_stage column belongs to the fabrication group', () => {
-    const fabCols = PROGRESS_EXPORT_COLUMNS.filter(c => c.kind === 'fab_stage')
-    expect(fabCols).toHaveLength(10)
-    for (const col of fabCols) expect(col.group).toBe('fabrication')
+  it('never repeats BCD', () => {
+    expect(responsibleLabel(g(['BCD', 'BDP']))).toBe('Editable by: BDP, BCD')
   })
 })
 
-describe('computeColumnGroups', () => {
-  it('finds the 4 contiguous group blocks at their documented column spans', () => {
-    const groups = computeColumnGroups()
-    expect(groups).toEqual([
-      { group: 'fabrication', label: 'Fabrication', startCol: 11, endCol: 20 },
-      { group: 'transport', label: 'Transport', startCol: 23, endCol: 26 },
-      { group: 'payment', label: 'การเบิกเงินค่าสินค้า', startCol: 27, endCol: 27 },
-      { group: 'erection', label: 'Erection', startCol: 28, endCol: 32 },
+describe('buildProgressColumns', () => {
+  const cols = buildProgressColumns(standardConfig())
+
+  it('starts with the ten fixed columns, then one block per active phase in order', () => {
+    expect(cols.slice(0, 10).map(c => c.kind)).toEqual(['index', 'zone', 'readonly', 'mark', 'readonly', 'readonly', 'readonly', 'readonly', 'readonly', 'readonly'])
+    expect(computeColumnGroups(cols).map(g => g.label)).toEqual(['Fabrication', 'Material Payment', 'Transportation', 'Erection'])
+  })
+
+  it('each stage is a column of its input type, keyed stage:<id>; dates are phase:<id>:plan|actual', () => {
+    expect(cols.filter(c => c.stageId != null).map(c => [c.field, c.kind])).toEqual([
+      ['stage:1', 'pct'], ['stage:2', 'pct'], ['stage:3', 'kg'], ['stage:4', 'pcs'], ['stage:5', 'pcs'],
     ])
+    expect(cols.filter(c => c.kind === 'date').map(c => c.field)).toEqual(['phase:1:plan', 'phase:1:actual', 'phase:3:plan', 'phase:3:actual', 'phase:4:plan', 'phase:4:actual'])
+  })
+
+  it('a phase without dates has no date columns; computed and readonly columns are not editable', () => {
+    expect(cols.filter(c => c.phaseId === 2 && c.kind === 'date')).toHaveLength(0)
+    expect(cols.filter(isEditableColumn).every(c => ['pct', 'pcs', 'kg', 'date', 'status'].includes(c.kind))).toBe(true)
+    expect(cols.find(c => c.kind === 'computed')).toBeDefined()
+  })
+
+  it('skips hidden phases and hidden stages; a status stage carries its value list', () => {
+    const config = [
+      phase(1, [stage(1, { weight: 100 }), stage(2, { weight: 0, active: false })]),
+      phase(2, [stage(3)], { active: false }),
+      phase(3, [stage(4, { input_type: 'status', status_values: ['Open', 'Done'], status_done: 'Done' })]),
+    ]
+    const c = buildProgressColumns(config)
+    expect(c.filter(x => x.stageId != null).map(x => x.stageId)).toEqual([1, 4])
+    expect(c.find(x => x.stageId === 4)).toMatchObject({ kind: 'status', statusValues: ['Open', 'Done'] })
+  })
+
+  it('configSignature changes when a phase or stage changes, not when a weight does', () => {
+    const base = configSignature(standardConfig())
+    const changed = standardConfig()
+    changed[0].stages[0].input_type = 'pcs'
+    expect(configSignature(changed)).not.toBe(base)
+    const reweighted = standardConfig()
+    reweighted[0].stages[0].weight = 50
+    expect(configSignature(reweighted)).toBe(base)
   })
 })
 
-describe('header row layout', () => {
-  it('reserves 4 header rows, data starting at row 5', () => {
-    expect(HEADER_ROWS).toBe(4)
-    expect(DATA_START_ROW).toBe(5)
+describe('computed columns', () => {
+  const config = standardConfig()
+  const cols = buildProgressColumns(config)
+  const computed = (phaseId: number) => cols.find(c => c.kind === 'computed' && c.phaseId === phaseId)!
+
+  it('Fabrication % = Σ weight × fraction, rounded to a whole number', () => {
+    const fr = phaseFractionsOf(config, { 'stage:1': 100, 'stage:2': 50 }, { qty: 1, weightKg: 100 })
+    expect(computedValue(computed(1), { qty: 1, weight_kg: 100 }, fr, 100)).toBe(80)
+  })
+
+  it('a kg phase on a mark with no weight is blank (waits for the BOM weight)', () => {
+    const fr = phaseFractionsOf(config, { 'stage:3': 50 }, { qty: 1, weightKg: null })
+    expect(fr.get(2)).toBeNull()
+    expect(computedValue(computed(2), { qty: 1, weight_kg: null }, fr, 0)).toBeNull()
+  })
+
+  it('a mark with no progress at all is blank, not 0', () => {
+    expect(computedValue(computed(1), { qty: 1, weight_kg: 100 }, null, 100)).toBeNull()
+  })
+
+  it('zone total weight = Σ weight × qty', () => {
+    expect(zoneTotalWeightKg([{ weight_kg: 10, qty: 3 }, { weight_kg: null, qty: 2 }, { weight_kg: 5, qty: null }])).toBe(35)
   })
 })
 
 describe('sanitizeSheetNames', () => {
-  it('passes clean names through unchanged', () => {
-    expect(sanitizeSheetNames(['Zone-A', 'Zone-B'])).toEqual(['Zone-A', 'Zone-B'])
-  })
-
-  it('strips characters Excel forbids in sheet names', () => {
-    expect(sanitizeSheetNames(['Zone: 1/2*3?'])).toEqual(['Zone 123'])
-  })
-
-  it('truncates to 31 characters (Excel sheet name limit)', () => {
-    const long = 'A'.repeat(50)
-    const [result] = sanitizeSheetNames([long])
-    expect(result.length).toBe(31)
-  })
-
-  it('dedupes names that collide after sanitize/truncate with a numeric suffix', () => {
-    expect(sanitizeSheetNames(['Zone A', 'Zone A', 'Zone A'])).toEqual(['Zone A', 'Zone A~1', 'Zone A~2'])
-  })
-
-  it('blank/whitespace-only zone labels fall back to a non-empty name', () => {
-    expect(sanitizeSheetNames(['   '])).toEqual(['Zone'])
-  })
-})
-
-describe('META_SHEET_NAME', () => {
-  it('is the literal "_meta" (import validates against this exact name)', () => {
-    expect(META_SHEET_NAME).toBe('_meta')
+  it('strips forbidden characters, truncates to 31 and dedupes', () => {
+    expect(sanitizeSheetNames(['A:B/C', 'Zone', 'Zone', 'x'.repeat(40)])).toEqual(['ABC', 'Zone', 'Zone~1', 'x'.repeat(31)])
   })
 })

@@ -66,6 +66,50 @@ describe('parseNcDetail — plates', () => {
     expect(d.areaM2).toBeCloseTo(0.06 - (Math.PI * 0.05 ** 2) / 2, 6)
   })
 
+  // 2026-12-01 (CPP-ST-001 fix): coordinates and r have 2 decimals, so on an exact half circle half the chord can be
+  // a little longer than |r| (worst case ~0.012 mm). Within ARC_TOL_MM (0.015) it is read as a half circle.
+  // notch(x) = a 300 x 200 plate with a -50 half circle on the top edge from (200, 200) to (x, 200)
+  const notch = (x: string) => ['AK', '  v       0.00u      0.00       0.00', '        300.00      0.00       0.00', '        300.00    200.00       0.00',
+    '        200.00    200.00     -50.00', `        ${x}    200.00       0.00`, '          0.00    200.00       0.00', '          0.00      0.00       0.00'].join('\n')
+
+  it('a half circle whose half chord is 0.002 mm longer than |r| (2-decimal rounding) is still a half circle', () => {
+    const d = parseNcDetail('X-p4.nc1', nc({ blocks: notch('99.996') }))
+    expect(d.areaM2).toBeCloseTo(0.06 - (Math.PI * 0.05 ** 2) / 2, 6)
+    expect(d.cutLengthMm).toBeCloseTo(899.996 + Math.PI * 50, 2) // 300 + 200 + 100 + 99.996 + 200 straight, + π x 50
+  })
+
+  it('edge of the tolerance: half chord 0.014 mm longer than |r| is a half circle, 0.016 mm is a straight line', () => {
+    const arc = parseNcDetail('X-p6.nc1', nc({ blocks: notch('99.972') })) // chord 100.028, half 50.014
+    expect(arc.areaM2).toBeCloseTo(0.06 - (Math.PI * 0.05 ** 2) / 2, 6)
+    expect(arc.cutLengthMm).toBeCloseTo(899.972 + Math.PI * 50, 2)
+    const straight = parseNcDetail('X-p7.nc1', nc({ blocks: notch('99.968') })) // chord 100.032, half 50.016
+    expect(straight.areaM2).toBeCloseTo(0.06, 6)
+    expect(straight.cutLengthMm).toBeCloseTo(1000, 2)
+  })
+
+  it('a gap well beyond rounding (half chord 0.05 mm longer than |r|) stays a straight line, as before', () => {
+    const d = parseNcDetail('X-p5.nc1', nc({ blocks: notch(' 99.90') }))
+    expect(d.areaM2).toBeCloseTo(0.06, 6)
+    expect(d.cutLengthMm).toBeCloseTo(1000, 2)
+  })
+
+  // Synthetic plate shaped like the real case QA found (CPP-ST-001): a concave half circle r = -75 on a 37° chord,
+  // centre (159.75, 205), end points rounded to 2 decimals: half chord 75.0042 > 75. Shoelace of the 6 points =
+  // 63,932.635 mm², straight perimeter 1,146.845 mm, chord 150.008 mm. Before the fix it was read as a straight line:
+  // 5.019 kg instead of 4.325 kg (+16 %), and the cut short by π x 75 - 150.008 mm.
+  it('a slanted half circle in 2-decimal coordinates is cut away (area, weight, cut length)', () => {
+    const ak = ['AK',
+      '  v       0.00u      0.00       0.00', '        300.00       0.00       0.00', '        300.00     320.00       0.00',
+      '        219.65     250.14     -75.00', '         99.85     159.86       0.00', '          0.00     170.00       0.00',
+      '          0.00       0.00       0.00'].join('\n')
+    const bo = ['BO', '  v      50.00s     50.00      22.00', '  v     250.00s     50.00      22.00', '  v     275.00s    150.00      22.00', '  v     280.00s    250.00      22.00'].join('\n')
+    const d = parseNcDetail('X-px7.nc1', nc({ mark: 'X-px7', length: 300, height: 320, blocks: `${ak}\n${bo}` }))
+    expect(d.areaM2).toBeCloseTo((63932.635 - (Math.PI * 75 ** 2) / 2) / 1e6, 6) // 0.055097
+    expect(d.pieceWeightKg).toBeCloseTo(4.325, 3)
+    expect(d.cutLengthMm).toBeCloseTo(1146.845 - 150.008 + Math.PI * 75 + 4 * Math.PI * 22, 1) // 1508.92
+    expect(d.holes).toEqual([{ diameter_mm: 22, count: 4 }])
+  })
+
   it('returns nulls (no throw) for a plate file without a contour', () => {
     const d = parseNcDetail('X-p1.nc1', nc({}))
     expect(d.areaM2).toBeNull()

@@ -95,6 +95,7 @@ export class MoAllocationService {
           },
         },
         mo: { status: { in: ALLOCATING_STATUSES } },
+        removed_at: null, // dropped by the BOM (2026-11-26) — holds nothing
         ...(excludeMoId ? { mo_id: { not: excludeMoId } } : {}),
       },
     })
@@ -119,6 +120,7 @@ export class MoAllocationService {
           },
         },
         mo: { status: { in: ALLOCATING_STATUSES } },
+        removed_at: null, // dropped by the BOM (2026-11-26) — holds nothing
       },
       include: { mo: { select: { mo_code: true } } },
       orderBy: { mo_id: 'asc' },
@@ -133,7 +135,7 @@ export class MoAllocationService {
    */
   async allocationMap(): Promise<Map<number, number>> {
     const lines = await this.prisma.mo_assembly_line.findMany({
-      where: { mo: { status: { in: ALLOCATING_STATUSES } } },
+      where: { mo: { status: { in: ALLOCATING_STATUSES } }, removed_at: null },
       select: {
         qty: true,
         bom_assembly: { select: { assembly_mark: true, dispatch_id: true, dispatch: { select: SCOPE } } },
@@ -167,7 +169,7 @@ export class MoAllocationService {
    */
   async allocationBreakdownMap(): Promise<Map<number, AllocationEntry[]>> {
     const lines = await this.prisma.mo_assembly_line.findMany({
-      where: { mo: { status: { in: ALLOCATING_STATUSES } } },
+      where: { mo: { status: { in: ALLOCATING_STATUSES } }, removed_at: null },
       include: {
         mo: { select: { mo_code: true } },
         bom_assembly: { select: { assembly_mark: true, dispatch_id: true, dispatch: { select: SCOPE } } },
