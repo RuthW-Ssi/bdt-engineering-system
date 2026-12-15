@@ -2,13 +2,14 @@ import { apiClient } from './client'
 
 // Project costing level 1 (UAP2026 PJ 1.1.12) — see backend/src/modules/costs.
 export type CostKind = 'ESTIMATE' | 'BUDGET' | 'ACTUAL'
+export type BatchKind = CostKind | 'OUTPUT'
 export type BatchStatus = 'STAGED' | 'POSTED' | 'REVERTED'
 
 export interface CostElement { id: number; code: string; name: string; category: string; is_erection: boolean }
 
 export interface CostBatch {
   id: number
-  kind: CostKind
+  kind: BatchKind
   file_name: string
   status: BatchStatus
   row_count: number
@@ -18,7 +19,7 @@ export interface CostBatch {
   posted_at: string | null
   reverted_at: string | null
 }
-export interface CostRowError { row: number; message: string }
+export interface CostRowError { row: number; message: string; level?: 'warn' }
 export interface StagedBatch extends CostBatch {
   errors: CostRowError[]
   duplicate_of: { id: number; status: BatchStatus } | null
@@ -46,13 +47,37 @@ export interface ProjectCostDetail {
   actual_by_zone: { zone_id: number | null; code: string | null; label: string | null; actual: number }[]
   actual_by_period: { period: string; actual: number }[]
   batches: CostBatch[]
+  output: ProjectOutput
 }
+
+/** Level 2 draft: production output + actual cost spread over lots by the basis process weight. */
+export interface ProjectOutput {
+  basis: string
+  processes: string[]
+  by_period: { period: string; actual: number; kg_by_process: Record<string, number>; basis_kg: number; thb_per_kg: number | null }[]
+  by_lot: { lot: string; basis_kg: number; allocated: number }[]
+  unallocated: number
+  total_basis_kg: number
+  thb_per_kg: number | null
+}
+
+export interface ProjectAlias { id: number; alias: string; project: { project_code: string; name: string } }
 
 export const getCostElements = () => apiClient.get<CostElement[]>('/costs/elements').then(r => r.data)
 export const getCostBatches = () => apiClient.get<CostBatch[]>('/costs/imports').then(r => r.data)
 export const getProjectCosts = () => apiClient.get<ProjectCostRow[]>('/costs/projects').then(r => r.data)
-export const getProjectCost = (code: string) =>
-  apiClient.get<ProjectCostDetail>(`/costs/projects/${encodeURIComponent(code)}`).then(r => r.data)
+export const getProjectCost = (code: string, basis?: string) =>
+  apiClient.get<ProjectCostDetail>(`/costs/projects/${encodeURIComponent(code)}`, { params: basis ? { basis } : undefined }).then(r => r.data)
+
+export function uploadOutputFile(file: File): Promise<StagedBatch> {
+  const form = new FormData()
+  form.append('file', file)
+  return apiClient.post('/costs/output-imports', form, { headers: { 'Content-Type': 'multipart/form-data' } }).then(r => r.data)
+}
+export const getAliases = () => apiClient.get<ProjectAlias[]>('/costs/aliases').then(r => r.data)
+export const addAlias = (alias: string, project_code: string) =>
+  apiClient.post<ProjectAlias>('/costs/aliases', { alias, project_code }).then(r => r.data)
+export const removeAlias = (id: number) => apiClient.delete(`/costs/aliases/${id}`).then(r => r.data)
 
 export function uploadCostFile(kind: CostKind, file: File): Promise<StagedBatch> {
   const form = new FormData()
