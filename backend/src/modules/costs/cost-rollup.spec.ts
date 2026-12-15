@@ -1,0 +1,34 @@
+import { rollup } from './cost-rollup'
+
+const d = (s: string) => new Date(s)
+
+describe('rollup', () => {
+  const batches = [
+    { id: 1, kind: 'BUDGET', posted_at: d('2026-11-01') },
+    { id: 2, kind: 'BUDGET', posted_at: d('2026-12-01') }, // re-upload: replaces batch 1 for project 10
+    { id: 3, kind: 'ACTUAL', posted_at: d('2026-11-30') },
+    { id: 4, kind: 'ACTUAL', posted_at: d('2026-12-31') },
+    { id: 5, kind: 'ESTIMATE', posted_at: d('2026-10-01') },
+  ]
+  const groups = [
+    { batch_id: 1, project_id: 10, element_id: 100, amount: 999 },
+    { batch_id: 1, project_id: 20, element_id: 100, amount: 50 }, // batch 2 has no project 20 → batch 1 still counts
+    { batch_id: 2, project_id: 10, element_id: 100, amount: 500 },
+    { batch_id: 3, project_id: 10, element_id: 100, amount: 120 },
+    { batch_id: 4, project_id: 10, element_id: 100, amount: 80 },
+    { batch_id: 4, project_id: 10, element_id: 200, amount: -10 },
+    { batch_id: 5, project_id: 10, element_id: 100, amount: 450 },
+  ]
+
+  it('latest budget per project wins, actuals add up', () => {
+    const t = rollup(groups, batches)
+    expect(t.get(10)!.get(100)).toEqual({ ESTIMATE: 450, BUDGET: 500, ACTUAL: 200 })
+    expect(t.get(10)!.get(200)).toEqual({ ESTIMATE: 0, BUDGET: 0, ACTUAL: -10 })
+    expect(t.get(20)!.get(100)).toEqual({ ESTIMATE: 0, BUDGET: 50, ACTUAL: 0 })
+  })
+
+  it('ignores lines whose batch is not in the posted list', () => {
+    const t = rollup([{ batch_id: 99, project_id: 10, element_id: 100, amount: 1 }], batches)
+    expect(t.size).toBe(0)
+  })
+})
