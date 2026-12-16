@@ -65,9 +65,12 @@ def skip(step, name, reason):
 
 F225, FCC = 'PR-PO-0X225-2026-12-16.xlsx', 'PR-PO-CC811-Bangpakong-2026-12-16.xlsx'
 
+AUTH = {}  # one login per run (login is rate-limited to 5/min); cleanup reuses it
+
 def main():
     r = requests.post(f'{B}/auth/login', json={'login': 'admin', 'password': 'BdtDev2026!'}); r.raise_for_status()
     H = {'Authorization': 'Bearer ' + r.json()['access_token']}
+    AUTH.update(H)
 
     def upload(fname, project, token=True):
         with open(os.path.join(args.dir, fname), 'rb') as f:
@@ -159,16 +162,19 @@ def cleanup(H):
 try:
     try:
         main()
+    except Exception as e:
+        print(f'ERROR: run aborted: {e!r}')
+        raise
     finally:
-        r = requests.post(f'{B}/auth/login', json={'login': 'admin', 'password': 'BdtDev2026!'})
-        if r.ok: cleanup({'Authorization': 'Bearer ' + r.json()['access_token']})
+        if AUTH: cleanup(AUTH)
+        elif created: print(f'WARNING: no token, batches {created} NOT cleaned up — revert them by hand')
 finally:
     json.dump(results, open(args.out, 'w'), indent=1, ensure_ascii=False)
     bad = [x for x in results if x['pass'] is False]
     sk = [x for x in results if x['pass'] is None]
     ok = len(results) - len(bad) - len(sk)
     print(f"\n{ok} PASS, {len(sk)} SKIP (not passes), {len(bad)} FAIL")
-    if sk or not results: print('NOTE: skipped checks were NOT verified — report them as skipped')
+    if sk or not results: print('NOTE: skipped checks were NOT verified — report them as skipped. Local bdt_dev usually has no 0X204, so the CC811/62102 end-to-end checks SKIP; that path is covered only by the real-file Jest spec.')
     if bad or not ok: sys.exit(1)
 ```
 
