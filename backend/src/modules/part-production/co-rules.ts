@@ -7,7 +7,8 @@ export const CO_STATUSES: CoStatus[] = ['DRAFT', 'RESERVED', 'ISSUED', 'CUT']
 
 export const PLATE_STATUS = { AVAILABLE: 'AVAILABLE', RESERVED: 'RESERVED', ISSUED: 'ISSUED', CONSUMED: 'CONSUMED', WITHDRAWN: 'WITHDRAWN' } as const
 
-export const LOCATION = { WAREHOUSE: 'WH/Plate', STAGING: 'PP/Staging' } as const
+// Location codes live in locations.ts (P2); re-exported here so P1 imports keep working.
+export { LOCATION } from './locations'
 
 export const coCode = (id: number) => `CO-${String(id).padStart(6, '0')}`
 export const plateCode = (id: number) => `BP-${String(id).padStart(6, '0')}`

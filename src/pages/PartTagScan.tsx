@@ -2,14 +2,10 @@ import { useState } from 'react'
 import { useParams } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { ppKitsApi } from '../api/pp-kits'
+import { ppStockApi } from '../api/pp-stock'
 import { usePermission } from '../hooks/usePermission'
-import { defaultSortQty, sortQtyError } from '../components/partProduction/kitLabels'
+import { apiErrorText, defaultSortQty, sortQtyError } from '../components/partProduction/kitLabels'
 
-function errorText(err: unknown): string {
-  const data = (err as { response?: { data?: { message?: string | string[] } } })?.response?.data
-  const msg = Array.isArray(data?.message) ? data?.message.join(', ') : data?.message
-  return msg || 'Could not save. Try again.'
-}
 
 // Phone-friendly: reached by scanning the QR on a part label. The tag carries only its id; login is required.
 export function PartTagScan() {
@@ -20,9 +16,11 @@ export function PartTagScan() {
   const tag = useQuery({ queryKey: ['pp-tag', tagId], queryFn: () => ppKitsApi.getTag(tagId), enabled: Number.isInteger(tagId) && tagId > 0 })
   const [typed, setTyped] = useState<string | null>(null)
   const [saved, setSaved] = useState(false)
+  const [loc, setLoc] = useState<string | null>(null)
+  const locations = useQuery({ queryKey: ['pp-locations', 'KIT'], queryFn: () => ppStockApi.listLocations({ kind: 'KIT', active: true }) })
 
   const save = useMutation({
-    mutationFn: (n: number) => ppKitsApi.sortTag(tagId, n),
+    mutationFn: (v: { n: number; loc?: string }) => (v.loc ? ppKitsApi.sortTag(tagId, v.n, v.loc) : ppKitsApi.sortTag(tagId, v.n)),
     onSuccess: () => { setSaved(true); qc.invalidateQueries({ queryKey: ['pp-tag', tagId] }); qc.invalidateQueries({ queryKey: ['pp-kits'] }) },
   })
 
@@ -30,9 +28,10 @@ export function PartTagScan() {
   if (tag.isError || !tag.data) return <div className="p-4 text-base text-red-600">Tag not found.</div>
   const t = tag.data
   const notCut = !t.can_sort
-  const value = typed ?? String(defaultSortQty(t.qty, t.qty_sorted))
+  const issued = t.qty_issued ?? 0
+  const value = typed ?? String(Math.max(defaultSortQty(t.qty, t.qty_sorted), issued))
   const n = Number(value)
-  const err = value === '' ? 'Enter a number' : sortQtyError(n, t.qty)
+  const err = value === '' ? 'Enter a number' : sortQtyError(n, t.qty, issued)
 
   return (
     <div className="mx-auto max-w-md p-4 space-y-4">
@@ -44,6 +43,8 @@ export function PartTagScan() {
         <dt className="text-gray-500">Plate</dt><dd>{t.plate ? `${t.plate.code} ${t.plate.heat_no ?? t.plate.production_lot ?? ''}` : '-'}</dd>
         <dt className="text-gray-500">Qty on tag</dt><dd>{t.qty}</dd>
         <dt className="text-gray-500">Sorted so far</dt><dd>{t.qty_sorted}</dd>
+        <dt className="text-gray-500">Issued to kits</dt><dd>{issued}</dd>
+        <dt className="text-gray-500">Location</dt><dd>{t.kit_location ?? '-'}</dd>
       </dl>
 
       <section className="text-base">
@@ -63,11 +64,18 @@ export function PartTagScan() {
         <span className="block mb-1">Sorted qty</span>
         <input type="number" inputMode="numeric" min={0} max={t.qty} className="w-full rounded border px-3 py-3 text-xl" value={value} disabled={notCut || !canSort} onChange={e => { setTyped(e.target.value); setSaved(false) }} />
       </label>
+      <label className="block text-base">
+        <span className="block mb-1">Kit location</span>
+        <select aria-label="Kit location" className="w-full rounded border px-3 py-3 text-base" value={loc ?? t.kit_location ?? ''} disabled={notCut || !canSort} onChange={e => { setLoc(e.target.value); setSaved(false) }}>
+          <option value="">Default</option>
+          {(locations.data ?? []).map(l => <option key={l.code} value={l.code}>{l.code} {l.name}</option>)}
+        </select>
+      </label>
       {!notCut && err && <div className="text-sm text-red-600">{err}</div>}
-      {save.isError && <div role="alert" className="text-base text-red-600">{errorText(save.error)}</div>}
+      {save.isError && <div role="alert" className="text-base text-red-600">{apiErrorText(save.error)}</div>}
       {saved && <div className="text-base text-green-700">Saved.</div>}
 
-      <button type="button" className="w-full rounded bg-blue-600 py-4 text-lg font-semibold text-white disabled:opacity-40" disabled={notCut || !canSort || !!err || save.isPending} onClick={() => save.mutate(n)}>
+      <button type="button" className="w-full rounded bg-blue-600 py-4 text-lg font-semibold text-white disabled:opacity-40" disabled={notCut || !canSort || !!err || save.isPending} onClick={() => save.mutate({ n, loc: loc || undefined })}>
         {save.isPending ? 'Saving...' : 'Confirm sorted'}
       </button>
       {!canSort && <div className="text-sm text-gray-500">You do not have permission to confirm sorting.</div>}

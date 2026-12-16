@@ -11,6 +11,13 @@ function makePrisma() {
     pp_cutting_order: { findMany: jest.fn(async () => []), findUnique: jest.fn() },
     pp_plate: { findMany: jest.fn(async () => []) },
     cutting_plan_change: { createMany: jest.fn(async ({ data }: any) => ({ count: data.length })) },
+    // P2 tables (empty by default)
+    pp_part_role: { findMany: jest.fn(async () => []) },
+    pp_kit_issue: { groupBy: jest.fn(async () => []) },
+    pp_bu_piece: { groupBy: jest.fn(async () => []) },
+    pp_project_setting: { findUnique: jest.fn(async () => null) },
+    pp_location: { findUnique: jest.fn() },
+    pp_stock_move: { createMany: jest.fn(async ({ data }: any) => ({ count: data.length })) },
   }
   prisma.$transaction = jest.fn(async (fn: any) => fn(prisma))
   return prisma
@@ -49,9 +56,9 @@ describe('KitService', () => {
       ])
     })
 
-    it('reads only ACTIVE BOM_UPLOAD rows of the project and keeps only tags of that project', async () => {
+    it('reads only ACTIVE BOM_UPLOAD / PRE_SHOP rows of the project and keeps only tags of that project', async () => {
       const r = await svc.listKits({ project_id: 1 })
-      expect(prisma.bom_assembly.findMany.mock.calls[0][0].where).toEqual({ status: 'ACTIVE', dispatch: { project_id: 1, source: 'BOM_UPLOAD' } })
+      expect(prisma.bom_assembly.findMany.mock.calls[0][0].where).toEqual({ status: 'ACTIVE', dispatch: { project_id: 1, source: { in: ['BOM_UPLOAD', 'PRE_SHOP'] } } })
       expect(r.assemblies.map(a => [a.mark, a.cut, a.sorted, a.status])).toEqual([['K1', 2, 2, 'COMPLETE'], ['K2', 2, 1, 'CUT']])
       expect(r.unmatched.map(u => [u.tag_id, u.reason, u.co_code])).toEqual([[4, 'NOT_IN_BOM', 'CO-000104']])
       expect(r.counts).toMatchObject({ COMPLETE: 1, CUT: 1, PARTIAL: 0 })

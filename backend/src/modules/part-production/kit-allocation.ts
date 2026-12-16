@@ -1,5 +1,6 @@
 import { markKey, PLATE_PROFILE } from '../cutting-plan-plate-test/nc-plate'
 import { effectiveQty } from '../projects/progress-shared'
+import { isBuRole, PartRole } from './bu-role-suggest'
 
 // Kit completeness per assembly (plan §3), plate parts only. Pure: no I/O, same input → same output.
 //
@@ -13,6 +14,16 @@ import { effectiveQty } from '../projects/progress-shared'
 // pieces first, then cut-not-sorted, then — only to say where the missing pieces stand — pieces still on ISSUED,
 // RESERVED and DRAFT (waiting for a plate) Cutting Orders; whatever is left is not nested on any Cutting Order.
 // Zone / status filters are applied by the caller AFTER allocation, so filtering never changes a kit's numbers.
+//
+// P2 (plan p2-dev-plan.md §3 Kit status): each assembly also gets two stage kits, `kits.bu` (WEB/FLANGE plates, built
+// into a BU piece) and `kits.fit` (the other plates + one IN_STOCK BU piece per set when the assembly has a BU kit).
+// Pieces already issued to a kit belong to that assembly: the free pool of a mark is Σ(qty_sorted − qty_issued) and
+// each line's open demand is demand − issued; the P1 numbers (sorted / cut) count issued pieces as sorted.
+// Effective BU sets issued = issued − SCRAPPED BU pieces (a scrapped piece's plates must be issued again).
+// Kit issues and BU pieces are stored per (zone, assembly mark), so the caller passes the mark's zone totals on every
+// ACTIVE row of that mark. A zone can hold the same mark ACTIVE more than once (sub-zones / slots: 56 such groups in prod,
+// 2026-12): the totals are split over those rows in erection order, each row up to its own qty, the rest on the last
+// row — so the mark's sets are counted once, never once per row.
 
 export const KIT_STATUSES = ['NO_PLATE_PARTS', 'NOT_STARTED', 'PARTIAL', 'CUT', 'COMPLETE'] as const
 export type KitStatus = (typeof KIT_STATUSES)[number]
@@ -33,7 +44,10 @@ export interface KitAssemblyInput {
   name: string | null
   qty: unknown // bom_assembly.qty (Decimal | number | null)
   zone: KitZone
-  parts: { part_mark: string; profile: string | null; qty: unknown }[] // bom_assembly_part.qty per set
+  parts: { part_mark: string; profile: string | null; qty: unknown; role?: PartRole | null }[] // bom_assembly_part.qty per set; role = confirmed pp_part_role (none = FIT)
+  /** P2: non-void kit issues of this assembly (sets) and its BU pieces by status. Missing = nothing issued yet. */
+  issued?: { bu: number; fit: number }
+  bu_pieces?: { in_process: number; in_stock: number; issued: number; scrapped: number }
 }
 export interface KitTagInput {
   tag_id: number
@@ -42,6 +56,7 @@ export interface KitTagInput {
   mark: string | null // cutting_plan_order_part.drawing_part_no_version_no
   qty: number
   qty_sorted: number
+  qty_issued?: number // P2: pieces of qty_sorted already issued to kits (0..qty_sorted)
 }
 export interface KitBomPart { part_mark: string; profile: string | null } // every ACTIVE BOM part of the project
 
@@ -72,6 +87,32 @@ export interface KitAssembly {
   lines_cut: number
   lines_sorted: number
   lines: KitLine[]
+  kits: { bu: StageKit; fit: StageKit }
+}
+
+export const STAGES = ['BU', 'FIT'] as const
+export type KitStage = (typeof STAGES)[number]
+export const STAGE_KIT_STATUSES = ['NA', 'NOT_STARTED', 'PARTIAL', 'CUT', 'READY', 'ISSUED_PARTIAL', 'ISSUED'] as const
+export type StageKitStatus = (typeof STAGE_KIT_STATUSES)[number]
+export interface StageKitLine {
+  key: string
+  mark: string
+  role: PartRole
+  qty_per_set: number
+  demand: number
+  issued: number // pieces issued to this assembly's kits of the stage (effective sets × qty per set)
+  open: number // demand − issued
+  sorted: number // free sorted pieces allocated to the open demand
+  cut: number // free cut pieces (incl. sorted) allocated to the open demand
+}
+export interface StageKit {
+  status: StageKitStatus
+  sets_total: number
+  sets_issued: number // BU: issued − scrapped BU pieces
+  sets_ready: number // sets that can be issued now (no partial kits)
+  lines: StageKitLine[]
+  /** FIT only, when the assembly has a BU kit: BU pieces IN_STOCK (each FIT set takes one). */
+  bu_in_stock?: number
 }
 export interface UnmatchedTag extends KitTagInput { reason: UnmatchedReason }
 export interface MarkSurplus { key: string; mark: string; demand: number; cut: number; sorted: number; surplus: number }
@@ -110,7 +151,7 @@ export function allocateKits(assemblies: KitAssemblyInput[], tags: KitTagInput[]
   // Plate demand lines per assembly (same key twice in one assembly → one line, per-set qty added up).
   const prepared = [...assemblies].sort(erectionOrder).map(a => {
     const qty = effectiveQty(a.qty)
-    const byKey = new Map<string, { key: string; mark: string; profile: string | null; qty_per_set: number }>()
+    const byKey = new Map<string, { key: string; mark: string; profile: string | null; qty_per_set: number; role: PartRole }>()
     for (const p of a.parts) {
       if (!isPlate(p.profile)) continue
       const mark = p.part_mark.trim()
@@ -118,7 +159,7 @@ export function allocateKits(assemblies: KitAssemblyInput[], tags: KitTagInput[]
       if (!key) continue
       const had = byKey.get(key)
       if (had) had.qty_per_set += qtyNum(p.qty)
-      else byKey.set(key, { key, mark, profile: p.profile?.trim() || null, qty_per_set: qtyNum(p.qty) })
+      else byKey.set(key, { key, mark, profile: p.profile?.trim() || null, qty_per_set: qtyNum(p.qty), role: isBuRole(p.role) ? p.role! : 'FIT' })
     }
     return { a, qty, lines: [...byKey.values()] }
   })
@@ -146,7 +187,7 @@ export function allocateKits(assemblies: KitAssemblyInput[], tags: KitTagInput[]
     const qty = Math.max(0, t.qty)
     if (t.co_status === 'CUT') {
       const sorted = Math.min(qty, Math.max(0, t.qty_sorted))
-      pool.sorted += sorted
+      pool.sorted += sorted - Math.min(sorted, Math.max(0, t.qty_issued ?? 0)) // free sorted only; issued pieces belong to their kit
       pool.cutUnsorted += qty - sorted
       pool.cut += qty
       pool.sortedTotal += sorted
@@ -163,18 +204,46 @@ export function allocateKits(assemblies: KitAssemblyInput[], tags: KitTagInput[]
     return n
   }
 
+  // Same (zone, mark) rows: how many, and what of the zone totals is still to hand out (see header).
+  const groupKey = (a: KitAssemblyInput) => `${a.zone.id}|${markKey(a.mark)}`
+  const groupRows = new Map<string, number>()
+  for (const { a } of prepared) groupRows.set(groupKey(a), (groupRows.get(groupKey(a)) ?? 0) + 1)
+  const groupLeft = new Map<string, { bu: number; fit: number; inStock: number; rows: number }>()
+
   const demandByKey = new Map<string, number>()
   const out: KitAssembly[] = prepared.map(({ a, qty, lines }) => {
+    const hasBu = lines.some(l => isBuRole(l.role))
+    const pieces = a.bu_pieces ?? { in_process: 0, in_stock: 0, issued: 0, scrapped: 0 }
+    const gk = groupKey(a)
+    let grp = groupLeft.get(gk)
+    if (!grp) {
+      grp = { bu: Math.max(0, (a.issued?.bu ?? 0) - pieces.scrapped), fit: a.issued?.fit ?? 0, inStock: pieces.in_stock, rows: groupRows.get(gk)! }
+      groupLeft.set(gk, grp)
+    }
+    const last = --grp.rows === 0
+    const share = (have: number, cap: number) => (last ? have : Math.min(have, cap))
+    const bu = share(grp.bu, qty); grp.bu -= bu
+    const fit = share(grp.fit, qty); grp.fit -= fit
+    const inStock = share(grp.inStock, Math.max(0, qty - fit)); grp.inStock -= inStock
+    const setsIssued: Record<KitStage, number> = { BU: hasBu ? bu : 0, FIT: fit }
+    const stageLines: Record<KitStage, StageKitLine[]> = { BU: [], FIT: [] }
     const kitLines: KitLine[] = lines.map(l => {
       const demand = l.qty_per_set * qty
       demandByKey.set(l.key, (demandByKey.get(l.key) ?? 0) + demand)
       const pool = pools.get(l.key)
-      let left = demand
-      const sorted = take(pool, 'sorted', left); left -= sorted
+      const stage: KitStage = isBuRole(l.role) ? 'BU' : 'FIT'
+      const issuedPieces = Math.min(demand, setsIssued[stage] * l.qty_per_set)
+      let left = demand - issuedPieces
+      const freeSorted = take(pool, 'sorted', left); left -= freeSorted
+      const sorted = issuedPieces + freeSorted
       const unsorted = take(pool, 'cutUnsorted', left); left -= unsorted
       const issued = take(pool, 'issued', left); left -= issued
       const reserved = take(pool, 'reserved', left); left -= reserved
       const waiting = take(pool, 'draft', left); left -= waiting
+      stageLines[stage].push({
+        key: l.key, mark: l.mark, role: l.role, qty_per_set: l.qty_per_set, demand, issued: issuedPieces,
+        open: demand - issuedPieces, sorted: freeSorted, cut: freeSorted + unsorted,
+      })
       return {
         key: l.key, mark: l.mark, profile: l.profile, qty_per_set: l.qty_per_set, demand,
         sorted, cut: sorted + unsorted, issued, reserved, waiting_plate: waiting, not_nested: left,
@@ -190,6 +259,10 @@ export function allocateKits(assemblies: KitAssemblyInput[], tags: KitTagInput[]
       lines_cut: kitLines.filter(l => l.demand > 0 && l.cut >= l.demand).length,
       lines_sorted: kitLines.filter(l => l.demand > 0 && l.sorted >= l.demand).length,
       lines: kitLines,
+      kits: {
+        bu: stageKit(stageLines.BU, qty, setsIssued.BU, null),
+        fit: stageKit(stageLines.FIT, qty, setsIssued.FIT, hasBu ? inStock : null),
+      },
     }
   })
 
@@ -201,6 +274,35 @@ export function allocateKits(assemblies: KitAssemblyInput[], tags: KitTagInput[]
   }
   surplus.sort((x, y) => natural(x.mark, y.mark))
   return { assemblies: out, unmatched, surplus }
+}
+
+/** One stage kit. `buInStock` = null when the assembly has no BU kit (FIT needs no BU piece). Plate lines only;
+ *  a FIT kit with no plate lines still exists when there is a BU kit (it carries the BU piece). */
+export function stageKit(lines: StageKitLine[], qty: number, setsIssued: number, buInStock: number | null): StageKit {
+  lines.sort((x, y) => natural(x.mark, y.mark))
+  const need = lines.filter(l => l.demand > 0)
+  if (!need.length && buInStock == null) return { status: 'NA', sets_total: 0, sets_issued: 0, sets_ready: 0, lines }
+  const setsTotal = qty
+  const issued = Math.min(setsTotal, setsIssued)
+  const remaining = setsTotal - issued
+  let ready = remaining
+  for (const l of need) ready = Math.min(ready, l.qty_per_set > 0 ? Math.floor(l.sorted / l.qty_per_set) : remaining)
+  if (buInStock != null) ready = Math.min(ready, buInStock)
+  ready = Math.max(0, ready)
+  const open = need.filter(l => l.open > 0)
+  const buShort = buInStock != null && buInStock < remaining
+  let status: StageKitStatus
+  if (remaining === 0) status = 'ISSUED'
+  else if (issued > 0) status = 'ISSUED_PARTIAL'
+  else if (ready >= remaining) status = 'READY'
+  else if (open.length && open.every(l => l.cut >= l.open)) status = buShort ? 'PARTIAL' : 'CUT'
+  else if (!need.length) status = buInStock ? 'PARTIAL' : 'NOT_STARTED' // Kit-FIT = BU piece only
+  else if (!open.length) status = 'PARTIAL' // plates all there, waiting for BU pieces
+  else if (open.every(l => l.cut === 0)) status = 'NOT_STARTED'
+  else status = 'PARTIAL'
+  const out: StageKit = { status, sets_total: setsTotal, sets_issued: issued, sets_ready: ready, lines }
+  if (buInStock != null) out.bu_in_stock = buInStock
+  return out
 }
 
 /** Project of a cutting-plan order row: the curated project_code, else the parsed order number without its "-n" suffix

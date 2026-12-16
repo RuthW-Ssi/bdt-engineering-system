@@ -31,6 +31,9 @@ INSERT INTO e2e_co SELECT DISTINCT c.entity_id FROM cutting_plan_change c
 DELETE FROM cutting_plan_change WHERE (entity = 'PP_CO' AND entity_id IN (SELECT id FROM e2e_co))
   OR (entity = 'PP_PLATE' AND entity_id IN (SELECT id FROM e2e_plate))
   OR (entity = 'PP_TAG' AND entity_id IN (SELECT t.id FROM pp_part_tag t WHERE t.co_id IN (SELECT id FROM e2e_co)));
+-- P2 stock-move ledger references plates/tags (table exists from P2 on)
+DELETE FROM pp_stock_move WHERE plate_id IN (SELECT id FROM e2e_plate)
+  OR tag_id IN (SELECT t.id FROM pp_part_tag t WHERE t.co_id IN (SELECT id FROM e2e_co));
 -- remnants (children) before parents; COs hold plates, remnants hold COs
 DELETE FROM pp_plate WHERE id IN (SELECT id FROM e2e_plate) AND parent_plate_id IS NOT NULL;
 DELETE FROM pp_cutting_order WHERE id IN (SELECT id FROM e2e_co);

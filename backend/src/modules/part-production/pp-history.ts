@@ -2,7 +2,18 @@ import { Prisma } from '@prisma/client'
 
 // Part Production history rows go to the existing cutting_plan_change table (no new history table).
 // Always written with the caller's transaction client, so a change and its history commit or roll back together.
-export const PP_ENTITY = { PLATE: 'PP_PLATE', CO: 'PP_CO', TAG: 'PP_TAG' } as const
+export const PP_ENTITY = {
+  PLATE: 'PP_PLATE',
+  CO: 'PP_CO',
+  TAG: 'PP_TAG',
+  // P2
+  KIT_ISSUE: 'PP_KIT_ISSUE',
+  BU: 'PP_BU',
+  ROLE: 'PP_ROLE',
+  SETTING: 'PP_SETTING',
+  LOCATION: 'PP_LOCATION',
+  WO_GATE: 'PP_WO_GATE', // WO release kit-gate override (entity_id = work_order.id)
+} as const
 export type PpEntity = (typeof PP_ENTITY)[keyof typeof PP_ENTITY]
 
 export interface PpChange {

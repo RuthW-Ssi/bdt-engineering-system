@@ -31,8 +31,10 @@ function makePrisma(existing: unknown[] = [], updateCount = 1) {
       findUnique: jest.fn(),
     },
     cutting_plan_change: { createMany: jest.fn().mockResolvedValue({ count: 1 }) },
+    pp_stock_move: { createMany: jest.fn().mockResolvedValue({ count: 1 }) },
   }
   const prisma: any = {
+    pp_location: { findMany: jest.fn().mockResolvedValue([{ code: 'WH/Plate' }, { code: 'WH/Rack-B' }]) },
     pp_plate: { findMany: jest.fn().mockResolvedValue(existing), findUnique: tx.pp_plate.findUnique, count: jest.fn(), updateMany: tx.pp_plate.updateMany },
     cutting_plan_change: tx.cutting_plan_change,
     $transaction: jest.fn((fn: (t: unknown) => unknown) => fn(tx)),
@@ -68,6 +70,26 @@ describe('PlatesService.importPlates', () => {
     expect(res).toMatchObject({ ok: true, import_id: 9, created_count: 2 })
     expect(tx.pp_plate.create.mock.calls[0][0].data).toMatchObject({ source_plate_no: 'N1', status: 'AVAILABLE', location: 'WH/Plate', create_uid: 7, import_id: 9 })
     expect(tx.cutting_plan_change.createMany).toHaveBeenCalledTimes(2)
+  })
+
+  it('unknown or deactivated location = a row error listing the valid codes, nothing written (not a 500)', async () => {
+    const { prisma, tx } = makePrisma([])
+    const bad = r('N1', { 13: 'WH/Nowhere' })
+    const dry = await new PlatesService(prisma).importPlates(book([bad]), true, 1)
+    expect(dry.ok).toBe(false)
+    expect(dry.errors).toEqual([{ row: 2, message: expect.stringContaining('WH/Nowhere') }])
+    expect(dry.errors[0].message).toContain('WH/Plate, WH/Rack-B')
+    await expect(new PlatesService(prisma).importPlates(book([bad]), false, 1)).rejects.toBeInstanceOf(BadRequestException)
+    expect(prisma.pp_location.findMany.mock.calls[0][0].where).toMatchObject({ kind: 'PLATE_WH', active: true })
+    expect(tx.pp_plate.create).not.toHaveBeenCalled()
+  })
+
+  it('writes one move per created plate and per changed location, in the import transaction', async () => {
+    const { prisma, tx } = makePrisma([dbPlate()])
+    await new PlatesService(prisma).importPlates(book([r('A1', { 13: 'WH/Rack-B' }), r('N1', { 13: 'WH/Rack-B' })]), false, 4)
+    const moves = tx.pp_stock_move.createMany.mock.calls[0][0].data
+    expect(moves.map((m: any) => `${m.plate_id}:${m.from_location}>${m.to_location}`)).toEqual(['5:WH/Plate>WH/Rack-B', '100:null>WH/Rack-B'])
+    expect(moves[0]).toMatchObject({ ref_type: 'PP_IMPORT', ref_id: 9, move_uid: 4 })
   })
 
   it('all-or-nothing: any row error rejects the file with no write', async () => {
