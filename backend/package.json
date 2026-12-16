@@ -22,6 +22,7 @@
     "prisma:seed": "ts-node prisma/seed.ts",
     "seed:equipment": "ts-node prisma/seed-equipment-resources.ts",
     "seed:mo": "ts-node prisma/seed-mo.ts",
+    "seed:capacity-rates": "ts-node prisma/seed-capacity-rates.ts",
     "seed:wo": "ts-node prisma/seed-wo.ts",
     "import:odoo": "ts-node prisma/import-odoo-data.ts",
     "import:0x202": "ts-node prisma/import-0x202.ts",
