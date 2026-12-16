@@ -47,6 +47,7 @@ import { DocumentsModule } from './modules/documents/documents.module'
 import { CostsModule } from './modules/costs/costs.module'
 import { PartProductionModule } from './modules/part-production/part-production.module'
 import { MachineCapabilityModule } from './modules/machine-capability/machine-capability.module'
+import { CapacityPlanningModule } from './modules/capacity-planning/capacity-planning.module'
 
 @Module({
   imports: [
@@ -97,6 +98,7 @@ import { MachineCapabilityModule } from './modules/machine-capability/machine-ca
     CostsModule,
     PartProductionModule,
     MachineCapabilityModule, // S30-CAP CNC capability check
+    CapacityPlanningModule, // S31-CP Capacity Planning
   ],
   // Customer users: default-deny + project scoping + weight/date stripping
   providers: [

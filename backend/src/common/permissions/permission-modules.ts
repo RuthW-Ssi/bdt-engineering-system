@@ -25,6 +25,7 @@ export const ALL_MODULES = [
   'costs', // project costing (UAP2026 1.1.12, 2026-12-15) — gated: cost data is sensitive
   'part-production', // Part Production P1 (2026-12-17): plate stock, Cutting Orders, part tags, kits — gated; cut/sort need update
   'machine-capability', // CNC capability check (2026-12-19): create = record test, update = QC/criteria/config, delete = void/override — gated
+  'capacity-planning', // Capacity Planning (2026-12-20): create = scenario/copy/import/line, update = edit/auto-suggest/vendors, delete = delete DRAFT, approve, archive — money fields also need costs:view
 ] as const
 
 export type ModuleKey = (typeof ALL_MODULES)[number]
