@@ -30,7 +30,7 @@ export function ProjectCost() {
         <span style={{ fontSize: 13, color: '#8E8E8E' }}>· ต้นทุนโครงการ</span>
       </div>
 
-      <div style={{ flex: 1, overflowY: 'auto', padding: '16px 24px', background: '#F5F5F5', display: 'grid', gap: 16, alignContent: 'start' }}>
+      <div style={{ flex: 1, overflowY: 'auto', padding: '16px 24px', background: '#F5F5F5', display: 'grid', gap: 16, alignContent: 'start', gridAutoRows: 'max-content' }}>
         <CoverageBanner s={s} />
         <CostKpis s={s} />
         <div className="flex" style={{ gap: 12, flexWrap: 'wrap' }}>
