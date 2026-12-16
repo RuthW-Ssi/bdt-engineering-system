@@ -88,6 +88,8 @@ export function parsePlateWorkbook(buffer: Buffer): { rows: ParsedPlateRow[]; er
       if (text[k].length > max) errs.push(`${k} ยาวเกิน ${max} ตัวอักษร`)
     }
     for (const k of ['source_plate_no', 'grade']) if (!text[k]) errs.push(`${k} ต้องไม่ว่าง`)
+    // Plate numbers are stored upper-case: the DB lookup and the unique index are case-sensitive.
+    text.source_plate_no = text.source_plate_no.toUpperCase()
 
     const sourceType = str(cell(r, 'source_type')).toUpperCase()
     if (!sourceType) errs.push('source_type ต้องไม่ว่าง')
@@ -113,7 +115,7 @@ export function parsePlateWorkbook(buffer: Buffer): { rows: ParsedPlateRow[]; er
     if (sourceType === 'COIL_CUT' && !text.coil_no) errs.push('coil_no ต้องระบุเมื่อ source_type = COIL_CUT')
 
     if (text.source_plate_no) {
-      const key = text.source_plate_no.toUpperCase()
+      const key = text.source_plate_no
       const first = seen.get(key)
       if (first !== undefined) errs.push(`source_plate_no ซ้ำกับแถว ${first}`)
       else seen.set(key, row)

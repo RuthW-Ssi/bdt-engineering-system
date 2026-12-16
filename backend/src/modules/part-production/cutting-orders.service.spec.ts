@@ -198,7 +198,9 @@ describe('CuttingOrdersService', () => {
     it('the conditional updates carry the status conditions', async () => {
       const { prisma, svc } = seed()
       await svc.reserve(7, 45, { plate_id: 2 })
-      expect(prisma.pp_plate.updateMany.mock.calls[0][0].where).toEqual({ id: 2, status: 'AVAILABLE' })
+      expect(prisma.pp_plate.updateMany.mock.calls[0][0].where).toEqual({
+        id: 2, status: 'AVAILABLE', thick_mm: D(12), grade: 'SS400', width_mm: D(1524), length_mm: D(6096), // the values the fit check used
+      })
       expect(prisma.pp_cutting_order.updateMany.mock.calls[0][0].where).toEqual({ id: 45, status: 'DRAFT', plate_id: null })
     })
     it('thickness mismatch → 400 even with an override reason', async () => {

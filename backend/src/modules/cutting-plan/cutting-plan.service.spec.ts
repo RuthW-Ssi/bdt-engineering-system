@@ -1,3 +1,4 @@
+import { Prisma } from '@prisma/client'
 import { BadRequestException, ConflictException, NotFoundException } from '@nestjs/common'
 import { CuttingPlanService, MAX_PLATES, MAX_TXT_BYTES, storageFolder } from './cutting-plan.service'
 import { CuttingPlanReportErrors } from './cutting-plan-api.client'
@@ -516,6 +517,12 @@ describe('CuttingPlanService', () => {
       const result = await service.remove(1)
       expect(prisma.cutting_plan_upload.delete).toHaveBeenCalledWith({ where: { id: 1 } })
       expect(result).toEqual({ deleted: true })
+    })
+
+    it('a Cutting Order created after the count (FK P2003 on delete) → 409, files kept', async () => {
+      prisma.cutting_plan_upload.delete.mockRejectedValueOnce(new Prisma.PrismaClientKnownRequestError('fk', { code: 'P2003', clientVersion: '6' }))
+      await expect(service.remove(1)).rejects.toThrow(ConflictException)
+      expect(storage.delete).not.toHaveBeenCalled()
     })
 
     it('refuses (409) while Part Production Cutting Orders exist for a nesting of the upload', async () => {

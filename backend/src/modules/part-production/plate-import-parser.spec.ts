@@ -16,6 +16,13 @@ describe('parsePlateWorkbook', () => {
     expect(rows[0]).toMatchObject({ row: 2, source_plate_no: 'SC-PL-000871', thick_mm: 12, weight_kg: 1400.2, coil_no: null, location: 'WH/Plate' })
   })
 
+  it('upper-cases and trims source_plate_no; case-insensitive duplicates in the file are rejected', () => {
+    const { rows } = parsePlateWorkbook(book([row({ 0: '  sc-pl-1 ' })]))
+    expect(rows[0].source_plate_no).toBe('SC-PL-1')
+    const dup = parsePlateWorkbook(book([row({ 0: 'sc-pl-1' }), row({ 0: 'SC-PL-1' })]))
+    expect(dup.errors[0].message).toContain('ซ้ำ')
+  })
+
   it('computes weight when blank', () => {
     const { rows } = parsePlateWorkbook(book([row({ 6: '' })]))
     expect(rows[0].weight_kg).toBe(computePlateWeightKg(12, 2438, 6096))

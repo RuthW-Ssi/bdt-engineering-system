@@ -510,7 +510,15 @@ export class CuttingPlanService {
       throw new ConflictException(`This cutting plan has ${cutOrders} Cutting Order(s) in Part Production. Delete them first.`)
     }
     // child rows (nesting/order_part/plate_usage/remnant/file) cascade on upload_id — see schema.prisma
-    await this.prisma.cutting_plan_upload.delete({ where: { id } })
+    try {
+      await this.prisma.cutting_plan_upload.delete({ where: { id } })
+    } catch (e) {
+      // a Cutting Order was created after the count above — same answer as the guard
+      if (e instanceof Prisma.PrismaClientKnownRequestError && e.code === 'P2003') {
+        throw new ConflictException('This cutting plan has Cutting Order(s) in Part Production. Delete them first.')
+      }
+      throw e
+    }
     await this.deleteObjects(upload.files.map(f => f.file_key))
     return { deleted: true }
   }

@@ -159,7 +159,11 @@ export class CuttingOrdersService {
 
     try {
       await this.prisma.$transaction(async tx => {
-        const p = await tx.pp_plate.updateMany({ where: { id: plate.id, status: PLATE_STATUS.AVAILABLE }, data: { status: PLATE_STATUS.RESERVED, write_uid: uid } })
+        const p = await tx.pp_plate.updateMany({ where: {
+            id: plate.id, status: PLATE_STATUS.AVAILABLE, // the values the fit check used — a concurrent edit gives 409
+            thick_mm: plate.thick_mm, grade: plate.grade, width_mm: plate.width_mm, length_mm: plate.length_mm,
+          },
+          data: { status: PLATE_STATUS.RESERVED, write_uid: uid } })
         if (p.count === 0) throw new ConflictException(`Plate ${plateCode(plate.id)} was just taken by someone else`)
         const c = await tx.pp_cutting_order.updateMany({
           where: { id, status: CO_STATUS.DRAFT, plate_id: null },

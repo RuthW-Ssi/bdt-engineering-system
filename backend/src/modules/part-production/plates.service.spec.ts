@@ -52,6 +52,16 @@ describe('PlatesService.importPlates', () => {
     expect(tx.pp_plate.create).not.toHaveBeenCalled()
   })
 
+  it('a lower-case re-import matches the stored upper-case plate (update, not create)', async () => {
+    const { prisma, tx } = makePrisma([dbPlate({ source_plate_no: 'SC-PL-1' })])
+    const res = await new PlatesService(prisma).importPlates(book([r('sc-pl-1', { 3: 14 })]), false, 1)
+    expect(prisma.pp_plate.findMany.mock.calls[0][0].where).toEqual({ source_plate_no: { in: ['SC-PL-1'] } })
+    expect(res).toMatchObject({ created_count: 0, updated_count: 1 })
+    expect(tx.pp_plate.create).not.toHaveBeenCalled()
+    const same = await new PlatesService(makePrisma([dbPlate({ source_plate_no: 'SC-PL-1', status: 'RESERVED' })]).prisma).importPlates(book([r('sc-pl-1')]), true, 1)
+    expect(same).toMatchObject({ created_count: 0, skipped_count: 1 })
+  })
+
   it('creates new plates AVAILABLE with history in the same transaction', async () => {
     const { prisma, tx } = makePrisma([])
     const res = await new PlatesService(prisma).importPlates(book([r('N1'), r('N2')]), false, 7)
