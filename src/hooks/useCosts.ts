@@ -1,7 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
-  addAlias, getAliases, getCostBatches, getProjectCost, getProjectCosts, postCostBatch, removeAlias, revertCostBatch,
-  uploadCostFile, uploadOutputFile, uploadUsageFiles, type BatchKind,
+  addAlias, approveCostRate, freezeV1, getAliases, getCostRates, getProjectVersions, importCostRates, unfreezeV1, getCostBatches, getProjectCost, getProjectCosts, postCostBatch, removeAlias, revertCostBatch,
+  uploadCostFile, uploadMaterialProgress, uploadOracleBudget, uploadOutputFile, uploadUsageFiles, type BatchKind, type PurchaseSource,
 } from '../api/costs'
 
 export const useProjectCosts = () => useQuery({ queryKey: ['costs', 'projects'], queryFn: getProjectCosts })
@@ -13,8 +13,11 @@ export const useCostAliases = () => useQuery({ queryKey: ['costs', 'aliases'], q
 export function useUploadCostFile() {
   const qc = useQueryClient()
   return useMutation({
-    mutationFn: ({ kind, files }: { kind: BatchKind; files: File[] }) =>
-      kind === 'USAGE' ? uploadUsageFiles(files) : kind === 'OUTPUT' ? uploadOutputFile(files[0]) : uploadCostFile(kind, files[0]),
+    mutationFn: ({ kind, files, projectCode, source }: { kind: BatchKind; files: File[]; projectCode?: string; source?: PurchaseSource }) =>
+      kind === 'USAGE' ? uploadUsageFiles(files)
+        : kind === 'OUTPUT' ? uploadOutputFile(files[0])
+          : kind === 'PURCHASE' ? (source === 'MATERIAL_PROGRESS' ? uploadMaterialProgress : uploadOracleBudget)(projectCode ?? '', files[0])
+            : uploadCostFile(kind, files[0]),
     onSuccess: () => qc.invalidateQueries({ queryKey: ['costs', 'batches'] }),
   })
 }
@@ -34,3 +37,22 @@ export function useAddAlias() {
   })
 }
 export const useRemoveAlias = () => useBatchAction(removeAlias)
+
+export const useProjectVersions = (code: string, planLoss?: number) =>
+  useQuery({ queryKey: ['costs', 'versions', code, planLoss ?? ''], queryFn: () => getProjectVersions(code, planLoss), enabled: !!code })
+
+export function useFreezeV1(code: string) {
+  const qc = useQueryClient()
+  return useMutation({ mutationFn: (note?: string) => freezeV1(code, note), onSuccess: () => qc.invalidateQueries({ queryKey: ['costs'] }) })
+}
+export function useUnfreezeV1(code: string) {
+  const qc = useQueryClient()
+  return useMutation({ mutationFn: (note: string) => unfreezeV1(code, note), onSuccess: () => qc.invalidateQueries({ queryKey: ['costs'] }) })
+}
+
+export const useCostRates = () => useQuery({ queryKey: ['costs', 'rates'], queryFn: getCostRates })
+export function useImportRates() {
+  const qc = useQueryClient()
+  return useMutation({ mutationFn: (file: File) => importCostRates(file), onSuccess: () => qc.invalidateQueries({ queryKey: ['costs'] }) })
+}
+export const useApproveRate = () => useBatchAction(approveCostRate)

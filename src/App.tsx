@@ -11,6 +11,7 @@ import { ProjectProgress } from './pages/ProjectProgress'
 import { ProjectProgressHistory } from './pages/ProjectProgressHistory'
 import { CostOverview } from './pages/CostOverview'
 import { ProjectCost } from './pages/ProjectCost'
+import { CostDashboards } from './pages/CostDashboards'
 import { ZoneList } from './pages/ZoneList'
 import { RoutingList } from './pages/RoutingList'
 import { RoutingBuilder } from './pages/RoutingBuilder'
@@ -39,6 +40,17 @@ import { WoDetail } from './pages/WoDetail'
 import { CuttingPlanList } from './pages/CuttingPlanList'
 import { CuttingPlanDetail } from './pages/CuttingPlanDetail'
 import { CuttingPlanPlate } from './pages/CuttingPlanPlate'
+import { PlateStock } from './pages/PlateStock'
+import { CuttingOrderList } from './pages/CuttingOrderList'
+import { CuttingOrderDetail } from './pages/CuttingOrderDetail'
+import { PartTagPrint } from './pages/PartTagPrint'
+import { KitStatus } from './pages/KitStatus'
+import { StockLocations } from './pages/StockLocations'
+import { Traceability } from './pages/Traceability'
+import { PartTagScan } from './pages/PartTagScan'
+import { KitIssueDetail } from './pages/KitIssueDetail'
+import { BuildUpBoard } from './pages/BuildUpBoard'
+import { BuPieceScan } from './pages/BuPieceScan'
 import { BimViewer } from './pages/BimViewer'
 import { DrawingList } from './pages/DrawingList'
 import { UsersPage } from './pages/UsersPage'
@@ -100,6 +112,13 @@ export default function App() {
               <Route path="/m/documents" element={<MobileDocumentList />} />
             </Route>
           </Route>
+          {/* Part Production P1: a part tag's QR opens this page, usually on a phone — so it sits outside both
+              viewport gates (DesktopViewportGate would bounce a phone to /m/projects) and outside the Sidebar
+              shell; login still required, `next` brings the user back here after sign-in. */}
+          <Route path="/part-production/tags/:id" element={<ProtectedRoute viewModules={['part-production']}><PartTagScan /></ProtectedRoute>} />
+          {/* P2: BU piece QR and Kit-FIT label QR open on a phone too — same placement as the tag route. */}
+          <Route path="/part-production/bu/:id" element={<ProtectedRoute viewModules={['part-production']}><BuPieceScan /></ProtectedRoute>} />
+          <Route path="/part-production/kit-issues/:id" element={<ProtectedRoute viewModules={['part-production']}><KitIssueDetail /></ProtectedRoute>} />
           <Route
             element={
               <ProtectedRoute>
@@ -115,6 +134,8 @@ export default function App() {
             <Route path="/projects/:code/progress/history" element={<ProtectedRoute viewModules={['project-tracking']}><ProjectProgressHistory /></ProtectedRoute>} />
             <Route path="/costs" element={<ProtectedRoute viewModules={['costs']}><CostOverview /></ProtectedRoute>} />
             <Route path="/costs/:code" element={<ProtectedRoute viewModules={['costs']}><ProjectCost /></ProtectedRoute>} />
+            <Route path="/dashboards" element={<Navigate to="/dashboards/d1" replace />} />
+            <Route path="/dashboards/:board" element={<ProtectedRoute viewModules={['costs']}><CostDashboards /></ProtectedRoute>} />
             <Route path="/zones" element={<ProtectedRoute viewModules={['project-zones', 'sub-zones']}><ZoneList /></ProtectedRoute>} />
             <Route path="/engineer-products" element={<ProtectedRoute viewModules={['products']}><ProductList /></ProtectedRoute>} />
             <Route path="/engineer-products/:code" element={<ProtectedRoute viewModules={['products']}><ProductDetail /></ProtectedRoute>} />
@@ -172,6 +193,15 @@ export default function App() {
             <Route path="/cutting-plan" element={<ProtectedRoute viewModules={['cutting-plan']}><CuttingPlanList /></ProtectedRoute>} />
             <Route path="/cutting-plan/:id" element={<ProtectedRoute viewModules={['cutting-plan']}><CuttingPlanDetail /></ProtectedRoute>} />
             <Route path="/cutting-plan/:id/plate/:plate" element={<ProtectedRoute viewModules={['cutting-plan']}><CuttingPlanPlate /></ProtectedRoute>} />
+            {/* Part Production P1 */}
+            <Route path="/part-production/plates" element={<ProtectedRoute viewModules={['part-production']}><PlateStock /></ProtectedRoute>} />
+            <Route path="/part-production/cutting-orders" element={<ProtectedRoute viewModules={['part-production']}><CuttingOrderList /></ProtectedRoute>} />
+            <Route path="/part-production/cutting-orders/:id" element={<ProtectedRoute viewModules={['part-production']}><CuttingOrderDetail /></ProtectedRoute>} />
+            <Route path="/part-production/cutting-orders/:id/tags/print" element={<ProtectedRoute viewModules={['part-production']}><PartTagPrint /></ProtectedRoute>} />
+            <Route path="/part-production/kits" element={<ProtectedRoute viewModules={['part-production']}><KitStatus /></ProtectedRoute>} />
+            <Route path="/part-production/buildup" element={<ProtectedRoute viewModules={['part-production']}><BuildUpBoard /></ProtectedRoute>} />
+            <Route path="/part-production/stock" element={<ProtectedRoute viewModules={['part-production']}><StockLocations /></ProtectedRoute>} />
+            <Route path="/part-production/trace" element={<ProtectedRoute viewModules={['part-production']}><Traceability /></ProtectedRoute>} />
           </Route>
         </Routes>
       </BrowserRouter>

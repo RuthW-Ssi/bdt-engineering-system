@@ -4,7 +4,7 @@ import {
   LayoutDashboard, FolderOpen, Package, GitBranch,
   Workflow, FileWarning, ShieldCheck, BarChart3,
   ChevronLeft, ChevronRight, ChevronDown, Boxes, MapPin, Users, BookOpen, Puzzle, Activity, Cog,
-  ClipboardList, Scissors, Cuboid, UserCog, FileText, CalendarClock, LifeBuoy, Wallet } from 'lucide-react'
+  ClipboardList, Scissors, Cuboid, UserCog, FileText, CalendarClock, LifeBuoy, Wallet, Layers, PackageCheck, Hammer, Warehouse, Route } from 'lucide-react'
 import { useAuth } from '../../context/AuthContext'
 import { canViewAny, customerCanOpen, isCustomer } from '../../lib/moduleAccess'
 
@@ -12,6 +12,8 @@ export interface NavItem {
   label: string
   icon: React.ReactNode
   path: string
+  // Pathname prefix that keeps this item highlighted (defaults to path).
+  activePrefix?: string
   badge?: number
   // Modules that gate this item's visibility (OR semantics) — omit only
   // for pages with no backend module at all (placeholders like ECO/QC).
@@ -38,6 +40,7 @@ export const SECTIONS: { title: string; items: NavItem[] }[] = [
       { label: 'Customers', icon: <Users size={18} />, path: '/customers', viewModules: ['customers'] },
       { label: 'Projects', icon: <FolderOpen size={18} />, path: '/projects', viewModules: ['projects'] },
       { label: 'Project Cost', icon: <Wallet size={18} />, path: '/costs', viewModules: ['costs'] },
+      { label: 'Cost Dashboards', icon: <BarChart3 size={18} />, path: '/dashboards/d1', activePrefix: '/dashboards', viewModules: ['costs'] },
       { label: 'Zones', icon: <MapPin size={18} />, path: '/zones', viewModules: ['project-zones', 'sub-zones'] },
     ],
   },
@@ -71,6 +74,17 @@ export const SECTIONS: { title: string; items: NavItem[] }[] = [
       { label: 'Order', icon: <ClipboardList size={18} />, path: '/order', viewModules: ['orders'] },
       { label: 'Production Schedule', icon: <CalendarClock size={18} />, path: '/production-schedule', viewModules: ['orders'] },
       { label: 'Machine & Resources', icon: <Cog size={18} />, path: '/resources', viewModules: ['machines'] },
+    ],
+  },
+  {
+    title: 'Part Production',
+    items: [
+      { label: 'Plate Stock', icon: <Layers size={18} />, path: '/part-production/plates', viewModules: ['part-production'] },
+      { label: 'Cutting Orders', icon: <Scissors size={18} />, path: '/part-production/cutting-orders', viewModules: ['part-production'] },
+      { label: 'Kit Status', icon: <PackageCheck size={18} />, path: '/part-production/kits', viewModules: ['part-production'] },
+      { label: 'Build-up', icon: <Hammer size={18} />, path: '/part-production/buildup', viewModules: ['part-production'] },
+      { label: 'Stock & Locations', icon: <Warehouse size={18} />, path: '/part-production/stock', viewModules: ['part-production'] },
+      { label: 'Traceability', icon: <Route size={18} />, path: '/part-production/trace', viewModules: ['part-production'] },
     ],
   },
   {
@@ -179,7 +193,7 @@ export function Sidebar({ mobileOpen, onClose, collapsed, onToggleCollapse }: Pr
               {section.items.map((item) => {
                 const hasChildren = !!item.children?.length
                 const childActive = isChildActive(item)
-                const parentActive = !hasChildren && location.pathname.startsWith(item.path)
+                const parentActive = !hasChildren && (item.activePrefix ? location.pathname.startsWith(item.activePrefix) : location.pathname === item.path || location.pathname.startsWith(`${item.path}/`))
                 const active = parentActive || childActive
                 const groupOpen = openGroups[item.path] ?? false
 

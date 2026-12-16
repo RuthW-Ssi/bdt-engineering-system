@@ -1,5 +1,5 @@
 import { ArrayMinSize, IsArray, IsEnum, IsInt, IsISO8601, IsNumber, IsOptional, IsPositive, IsString, MaxLength, Min, MinLength, ValidateNested } from 'class-validator'
-import { Type } from 'class-transformer'
+import { Transform, Type } from 'class-transformer'
 import { WoTimeliness } from '@prisma/client'
 import { MarkQcBreakdownDto } from './mark-qc-breakdown.dto'
 
@@ -20,6 +20,17 @@ export class WoNoteDto {
   @IsOptional()
   @IsString()
   notes?: string
+}
+
+/** release — optional note + kit gate override (Part Production P2). The override reason is only used when the
+ *  project's kit gate is BLOCK and the kit is short; WorkOrdersService → KitGateService checks part-production:delete. */
+export class WoReleaseDto extends WoNoteDto {
+  @IsOptional()
+  @Transform(({ value }) => (typeof value === 'string' ? value.trim() : value))
+  @IsString()
+  @MinLength(10)
+  @MaxLength(500)
+  kit_override_reason?: string
 }
 
 /** One mark's QC breakdown when cancelling the whole WO — only required (enforced

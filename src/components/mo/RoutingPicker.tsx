@@ -8,7 +8,7 @@ import { RoutingDetailModal } from './RoutingDetailModal'
 
 // Every active routing (2026-10-07: MO type replaced the mark prefix, so
 // routings are no longer suggested by prefix — the user picks any of them).
-// PRE_SHOP MOs get op 000 "Build-up(Pre-Shop)" in front of the chosen routing.
+// PRE_SHOP MOs get the 5 build-up steps (op 000-004) in front of the chosen routing.
 export function RoutingPicker({ value, onChange, preshop }: { value: number | null; onChange: (id: number, name: string) => void; preshop: boolean }) {
   const [q, setQ] = useState('')
   const [detailId, setDetailId] = useState<number | null>(null)
@@ -26,7 +26,7 @@ export function RoutingPicker({ value, onChange, preshop }: { value: number | nu
       {preshop && (
         <div className="flex items-start gap-1.5" style={{ fontSize: 11.5, color: '#41566F', background: '#EEF2F6', borderRadius: 6, padding: '7px 9px', marginBottom: 10 }}>
           <Info size={13} style={{ flexShrink: 0, marginTop: 1 }} />
-          <span>Pre-shop: ระบบเพิ่ม <strong>Op 000 · Build-up(Pre-Shop)</strong> ไว้หน้าสุดของ routing ที่เลือก</span>
+          <span>Pre-shop: ระบบเพิ่ม <strong>Build-up 5 ขั้น (Op 000–004: Tack W+F · SAW · Flange straightening · End cut · QC)</strong> ไว้หน้าสุดของ routing ที่เลือก</span>
         </div>
       )}
       <div style={{ position: 'relative', marginBottom: 10 }}>

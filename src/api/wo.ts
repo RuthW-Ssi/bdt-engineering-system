@@ -1,4 +1,5 @@
 import { apiClient } from './client'
+import type { KitGateRelease } from './pp-trace'
 import type { MarkPrefix } from './mo'
 import type { TeamRef } from './laborSkills'
 
@@ -350,8 +351,8 @@ export async function getWoEvents(id: number): Promise<WoEvent[]> {
 export async function woTransition(
   id: number,
   action: WoAction,
-  body?: { reason?: string; notes?: string },
-): Promise<WoDetail> {
+  body?: { reason?: string; notes?: string; kit_override_reason?: string },
+): Promise<WoDetail & { kit_gate?: KitGateRelease }> {
   return (await apiClient.post(`/wo/${id}/${action}`, body ?? {})).data
 }
 

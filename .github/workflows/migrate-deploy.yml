@@ -1,15 +1,30 @@
 name: Prisma Migrate Deploy
 
+# Which database each branch migrates (2026-12-16):
+#   dev     -> QA database   (Supabase project bdt-qa, secret SUPABASE_QA_DIRECT_URL)
+#   staging -> PRODUCTION    (Supabase project bdt-engineer-system, secret SUPABASE_STAGING_DIRECT_URL;
+#                             the name is historical - the live web app runs on the staging branch)
+# The dev job only runs once the repository variable QA_ENABLED is 'true' (set after the QA secrets exist).
+# Setup: docs/runbooks/qa-environment.md
+
 on:
   push:
-    branches: [staging]
+    branches: [staging, dev]
     paths:
       - 'backend/prisma/migrations/**'
       - 'backend/prisma/schema.prisma'
+      - 'backend/scripts/migrate-fresh-db.sh'
+      - '.github/workflows/migrate-deploy.yml'
+
+# One migration run per database at a time.
+concurrency:
+  group: migrate-${{ github.ref_name }}
+  cancel-in-progress: false
 
 jobs:
   migrate:
-    name: Deploy migrations to Supabase (Free PG 16)
+    name: Deploy migrations (${{ github.ref_name == 'dev' && 'QA' || 'production' }})
+    if: github.ref_name == 'staging' || vars.QA_ENABLED == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
 
@@ -31,10 +46,32 @@ jobs:
         run: pnpm install --frozen-lockfile
         working-directory: backend
 
+      # Picks the database by branch in shell, never with `a && secret || other`: an empty QA secret
+      # would silently fall through to the production URL.
+      - name: Select target database
+        env:
+          BRANCH: ${{ github.ref_name }}
+          QA_URL: ${{ secrets.SUPABASE_QA_DIRECT_URL }}
+          PROD_URL: ${{ secrets.SUPABASE_STAGING_DIRECT_URL }}
+          PROD_REF: eebubyfkzeqhzwzqrqfz
+        run: |
+          case "$BRANCH" in
+            dev)     URL="$QA_URL";   NAME=QA ;;
+            staging) URL="$PROD_URL"; NAME=production ;;
+            *) echo "::error::no database for branch $BRANCH"; exit 1 ;;
+          esac
+          if [ -z "$URL" ]; then
+            echo "::error::secret for the $NAME database is not set"; exit 1
+          fi
+          if [ "$BRANCH" = dev ] && echo "$URL" | grep -q "$PROD_REF"; then
+            echo "::error::SUPABASE_QA_DIRECT_URL points at the production project - refusing"; exit 1
+          fi
+          echo "::add-mask::$URL"
+          { echo "DATABASE_URL=$URL"; echo "DIRECT_URL=$URL"; } >> "$GITHUB_ENV"
+          echo "Target database: $NAME"
+
       - name: Check for destructive migrations (IS8)
         env:
-          DATABASE_URL: ${{ secrets.SUPABASE_STAGING_DIRECT_URL }}
-          DIRECT_URL: ${{ secrets.SUPABASE_STAGING_DIRECT_URL }}
           COMMIT_MSG: ${{ github.event.head_commit.message }}
         run: |
           cd backend
@@ -53,18 +90,19 @@ jobs:
             echo "Migration check passed — no destructive operations."
           fi
 
+      # QA starts empty: migrate-fresh-db.sh (PR #316) builds it from migrations, then deploys normally.
       - name: Deploy migrations
         env:
-          DATABASE_URL: ${{ secrets.SUPABASE_STAGING_DIRECT_URL }}
-          DIRECT_URL: ${{ secrets.SUPABASE_STAGING_DIRECT_URL }}
+          BRANCH: ${{ github.ref_name }}
         run: |
           cd backend
-          npx prisma migrate deploy
+          if [ "$BRANCH" = dev ]; then
+            bash scripts/migrate-fresh-db.sh
+          else
+            npx prisma migrate deploy
+          fi
 
       - name: Smoke verify
-        env:
-          DATABASE_URL: ${{ secrets.SUPABASE_STAGING_DIRECT_URL }}
-          DIRECT_URL: ${{ secrets.SUPABASE_STAGING_DIRECT_URL }}
         run: |
           cd backend
           STATUS=$(npx prisma migrate status 2>&1)

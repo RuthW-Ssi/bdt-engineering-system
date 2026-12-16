@@ -3,6 +3,7 @@ import { useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import { WoHistoryTimeline } from '../components/wo/WoHistoryTimeline'
 import { AlertTriangle, ArrowLeft, Loader2, Cpu, Wrench, FlaskConical, Users } from 'lucide-react'
 import { toast } from 'sonner'
+import { isAxiosError } from 'axios'
 import {
   useWo, useWoEvents, useWoSchedule, useBomVersionStatus,
   useWoTransition, useWoDone, useWoCancel, useRemoveWoMark, useAcceptNewVersion, useWoCancelSiblings, useUpdateWoActuals,
@@ -13,6 +14,8 @@ import { WoStatusPill } from '../components/wo/WoStatusPill'
 import { WoMarksTable } from '../components/wo/WoMarksTable'
 import { QcBreakdownFields, qcBreakdownValid, EMPTY_QC_BREAKDOWN, type QcBreakdown } from '../components/wo/QcBreakdownFields'
 import { WoVisualTab } from '../components/wo/WoVisualTab'
+import { KitGatePanel } from '../components/wo/KitGatePanel'
+import type { KitGateConflict, KitGateRelease } from '../api/pp-trace'
 import type {
   WoAction, WoStatus, WoDetail as WoDetailT, WoMark, WoEvent, SourceRoutingOp,
   MarkDispositionInput, MarkProgressBody,
@@ -127,6 +130,9 @@ export function WoDetail() {
   const [modalError, setModalError] = useState<string | null>(null)
 
   const [actionError, setActionError] = useState<string | null>(null)
+  // Kit gate (Part Production P2): the 409 KIT_GATE body of a refused release, and the kit_gate block of a WARN release.
+  const [gateConflict, setGateConflict] = useState<KitGateConflict | null>(null)
+  const [gateReleased, setGateReleased] = useState<KitGateRelease | null>(null)
   // Actual dates + On Plan/Delayed are typed by the user, never auto-filled
   // (2026-10-01): nothing is sent until the modal's Confirm; 'complete'
   // sends no marks (progress is already saved per mark, 2026-10-05);
@@ -181,9 +187,22 @@ export function WoDetail() {
       return
     }
     setActionError(null)
+    releaseOrAct(a.action)
+  }
+
+  function releaseOrAct(action: ActionDef['action'], kitOverrideReason?: string) {
+    setGateConflict(null)
+    setGateReleased(null)
     simpleTransition.mutate(
-      { action: a.action },
-      { onError: err => setActionError(getErrorMessage(err, 'Failed to update the work order.')) },
+      { action, body: kitOverrideReason ? { kit_override_reason: kitOverrideReason } : undefined },
+      {
+        onSuccess: r => { if (action === 'release') setGateReleased(r.kit_gate ?? null) },
+        onError: err => {
+          const data = isAxiosError(err) ? err.response?.data : undefined
+          if (action === 'release' && isAxiosError(err) && err.response?.status === 409 && data?.code === 'KIT_GATE') setGateConflict(data as KitGateConflict)
+          else setActionError(getErrorMessage(err, 'Failed to update the work order.'))
+        },
+      },
     )
   }
 
@@ -279,6 +298,15 @@ export function WoDetail() {
       {actionError && (
         <div style={{ background: '#FCEBEB', color: '#C8202A', fontSize: 13, padding: '8px 24px', flexShrink: 0 }}>{actionError}</div>
       )}
+
+      <KitGatePanel
+        woId={woId}
+        previewEnabled={wo.status === 'NOT_STARTED'}
+        conflict={gateConflict}
+        released={gateReleased}
+        overriding={simpleTransition.isPending}
+        onOverride={reason => releaseOrAct('release', reason)}
+      />
 
       {printedRev != null && Number(printedRev) < (wo.manufacturing_order.revision ?? 0) && (
         <div className="flex items-center gap-2 border-b border-molten-100 bg-molten-50 text-molten-600" style={{ fontSize: 13, fontWeight: 600, padding: '9px 24px', flexShrink: 0 }}>
