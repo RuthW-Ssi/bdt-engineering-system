@@ -12,6 +12,8 @@ export interface NavItem {
   label: string
   icon: React.ReactNode
   path: string
+  // Pathname prefix that keeps this item highlighted (defaults to path).
+  activePrefix?: string
   badge?: number
   // Modules that gate this item's visibility (OR semantics) — omit only
   // for pages with no backend module at all (placeholders like ECO/QC).
@@ -38,6 +40,7 @@ export const SECTIONS: { title: string; items: NavItem[] }[] = [
       { label: 'Customers', icon: <Users size={18} />, path: '/customers', viewModules: ['customers'] },
       { label: 'Projects', icon: <FolderOpen size={18} />, path: '/projects', viewModules: ['projects'] },
       { label: 'Project Cost', icon: <Wallet size={18} />, path: '/costs', viewModules: ['costs'] },
+      { label: 'Cost Dashboards', icon: <BarChart3 size={18} />, path: '/dashboards/d1', activePrefix: '/dashboards', viewModules: ['costs'] },
       { label: 'Zones', icon: <MapPin size={18} />, path: '/zones', viewModules: ['project-zones', 'sub-zones'] },
     ],
   },
@@ -187,7 +190,7 @@ export function Sidebar({ mobileOpen, onClose, collapsed, onToggleCollapse }: Pr
               {section.items.map((item) => {
                 const hasChildren = !!item.children?.length
                 const childActive = isChildActive(item)
-                const parentActive = !hasChildren && location.pathname.startsWith(item.path)
+                const parentActive = !hasChildren && (item.activePrefix ? location.pathname.startsWith(item.activePrefix) : location.pathname === item.path || location.pathname.startsWith(`${item.path}/`))
                 const active = parentActive || childActive
                 const groupOpen = openGroups[item.path] ?? false
 

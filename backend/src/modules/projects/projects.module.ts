@@ -19,6 +19,6 @@ import { MailModule } from '../mail/mail.module'
     ProjectsService, ProjectProgressService, ProgressChangeLogService,
     ProgressExportService, ProgressImportService, ProgressHistoryService, ProgressPlaceholderService, ProgressStagesService, ProgressPresetsService,
   ],
-  exports: [ProjectsService, ProgressPlaceholderService],
+  exports: [ProjectsService, ProgressPlaceholderService, ProjectProgressService],
 })
 export class ProjectsModule {}

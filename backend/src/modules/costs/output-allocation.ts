@@ -7,18 +7,20 @@ import { round2 } from './cost-rollup'
 export interface OutputLine { period: string; lot: string; process: string; pcs: number; kg: number }
 export const DEFAULT_BASIS = 'fit up'
 
+/** Lower-cased basis key: explicit `basis`, else Fit up & Weld, else (no fit-up line) the heaviest process. */
+export function basisOf(lines: OutputLine[], basis?: string): string {
+  const key = (basis ?? '').trim().toLowerCase()
+  if (key) return key
+  // A project without Fit up & Weld (e.g. cut-only) falls back to its heaviest process.
+  if (!lines.length || lines.some(l => l.process.toLowerCase().includes(DEFAULT_BASIS))) return DEFAULT_BASIS
+  const kg = new Map<string, number>()
+  for (const l of lines) kg.set(l.process, (kg.get(l.process) ?? 0) + l.kg)
+  return [...kg].sort((a, b) => b[1] - a[1])[0][0].toLowerCase()
+}
+
 export function allocateByOutput(lines: OutputLine[], actualByPeriod: { period: string; actual: number }[], basis?: string) {
   const processes = [...new Set(lines.map(l => l.process))].sort()
-  let key = (basis ?? '').trim().toLowerCase()
-  if (!key) {
-    // Default: Fit up & Weld; a project without it (e.g. cut-only) falls back to its heaviest process.
-    key = DEFAULT_BASIS
-    if (lines.length && !processes.some(p => p.toLowerCase().includes(key))) {
-      const kg = new Map<string, number>()
-      for (const l of lines) kg.set(l.process, (kg.get(l.process) ?? 0) + l.kg)
-      key = [...kg].sort((a, b) => b[1] - a[1])[0][0].toLowerCase()
-    }
-  }
+  const key = basisOf(lines, basis)
   const isBasis = (p: string) => p.toLowerCase().includes(key)
   const actual = new Map(actualByPeriod.map(a => [a.period, a.actual]))
   const periods = [...new Set([...actual.keys(), ...lines.map(l => l.period)])].sort()
