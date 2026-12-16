@@ -102,6 +102,11 @@ model res_users {
 
   // Sprint 27: User Module Permissions
   module_permissions user_module_permission[]
+
+  // Part Production P1
+  pp_plate_imports_created  pp_plate_import[]  @relation("pp_plate_import_create")
+  pp_plates_created         pp_plate[]         @relation("pp_plate_create")
+  pp_cutting_orders_created pp_cutting_order[] @relation("pp_cutting_order_create")
 }
 
 // Sprint 27: per-user, per-module permission — single source of truth for
@@ -2371,9 +2376,10 @@ model cutting_plan_nesting {
   certificate   String?  @db.VarChar(100)
   cut_length_mm Decimal? @db.Decimal(12, 1)
 
-  order_parts  cutting_plan_order_part[]
-  plate_usages cutting_plan_plate_usage[]
-  remnants     cutting_plan_remnant[]
+  order_parts       cutting_plan_order_part[]
+  plate_usages      cutting_plan_plate_usage[]
+  remnants          cutting_plan_remnant[]
+  pp_cutting_orders pp_cutting_order[] // Part Production P1
 
   @@index([upload_id])
   @@index([cuttingplan_number])
@@ -2445,6 +2451,8 @@ model cutting_plan_order_part {
   length_mm                  Decimal? @db.Decimal(10, 2)
   width_mm                   Decimal? @db.Decimal(10, 2)
   weight_kg                  Decimal? @db.Decimal(12, 3)
+
+  pp_part_tags pp_part_tag[] // Part Production P1
 
   @@index([upload_id])
   @@index([nesting_id])
@@ -2869,4 +2877,110 @@ model project_alias {
   project     project  @relation(fields: [project_id], references: [id], onDelete: Cascade)
   create_uid  Int
   create_date DateTime @default(now()) @db.Timestamptz
+}
+
+// ── Part Production P1 (2026-12-17) ─────────────────────────────────────────
+// Individual plate stock, Cutting Orders (one per physical plate of a nesting), part QR tags.
+// Statuses are varchar with CHECK constraints in migration 20261217100000_part_production_p1.
+// Kit status is computed on read (no table). History goes to cutting_plan_change (PP_PLATE/PP_CO/PP_TAG).
+
+// One Excel import of plates from supply chain.
+model pp_plate_import {
+  id            Int       @id @default(autoincrement())
+  file_name     String    @db.VarChar(255)
+  checksum      String    @db.VarChar(64) // sha256 of the file
+  row_count     Int       @default(0)
+  created_count Int       @default(0)
+  updated_count Int       @default(0)
+  skipped_count Int       @default(0)
+  create_uid    Int
+  create_user   res_users @relation("pp_plate_import_create", fields: [create_uid], references: [id])
+  create_date   DateTime  @default(now()) @db.Timestamptz
+
+  plates pp_plate[]
+}
+
+// One physical plate (imported, purchased or an internal remnant). Code BP-000123 is derived from id.
+// ponytail: traceability (heat/coil/lot/cert) is inline; extract a material_lot table when lots are shared across plates.
+model pp_plate {
+  id              Int               @id @default(autoincrement())
+  source_plate_no String?           @unique @db.VarChar(60) // supplier plate no; null for internal remnants
+  source_type     String            @db.VarChar(12) // MILL_PLATE | COIL_CUT | REMNANT | PURCHASED
+  grade           String            @db.VarChar(30)
+  thick_mm        Decimal           @db.Decimal(10, 2)
+  width_mm        Decimal           @db.Decimal(10, 2)
+  length_mm       Decimal           @db.Decimal(10, 2)
+  weight_kg       Decimal           @db.Decimal(12, 3) // thk × W × L × 7.85e-6 when blank
+  heat_no         String?           @db.VarChar(60) // heat_no OR production_lot required (CHECK)
+  coil_no         String?           @db.VarChar(60)
+  production_lot  String?           @db.VarChar(60)
+  slab_heat_no    String?           @db.VarChar(60) // reserved
+  grn_ref         String?           @db.VarChar(60)
+  mill_cert_no    String?           @db.VarChar(100)
+  supplier        String?           @db.VarChar(120)
+  location        String            @default("WH/Plate") @db.VarChar(40) // P2: locations table
+  status          String            @default("AVAILABLE") @db.VarChar(12) // AVAILABLE | RESERVED | ISSUED | CONSUMED | WITHDRAWN
+  parent_plate_id Int?
+  parent_plate    pp_plate?         @relation("pp_plate_parent", fields: [parent_plate_id], references: [id], onDelete: Restrict)
+  child_plates    pp_plate[]        @relation("pp_plate_parent")
+  source_co_id    Int? // the CO whose cut produced this remnant
+  source_co       pp_cutting_order? @relation("pp_plate_source_co", fields: [source_co_id], references: [id], onDelete: Restrict)
+  import_id       Int?
+  import          pp_plate_import?  @relation(fields: [import_id], references: [id], onDelete: SetNull)
+  remark          String?           @db.VarChar(255)
+  create_uid      Int
+  create_user     res_users         @relation("pp_plate_create", fields: [create_uid], references: [id])
+  create_date     DateTime          @default(now()) @db.Timestamptz
+  write_uid       Int?
+  write_date      DateTime          @updatedAt @db.Timestamptz
+
+  cutting_order pp_cutting_order? @relation("pp_co_plate")
+
+  @@index([status, grade, thick_mm])
+  @@index([heat_no])
+  @@index([parent_plate_id])
+}
+
+// One physical plate's worth of a nesting (nesting.count = n → seq 1..n). Code CO-000045 is derived from id.
+model pp_cutting_order {
+  id              Int                  @id @default(autoincrement())
+  nesting_id      Int
+  nesting         cutting_plan_nesting @relation(fields: [nesting_id], references: [id], onDelete: Restrict)
+  seq             Int                  @default(1)
+  status          String               @default("DRAFT") @db.VarChar(10) // DRAFT | RESERVED | ISSUED | CUT; CHECK (status = DRAFT) = (plate_id IS NULL)
+  plate_id        Int?                 @unique
+  plate           pp_plate?            @relation("pp_co_plate", fields: [plate_id], references: [id], onDelete: Restrict)
+  override_reason String?              @db.VarChar(200) // grade/size fit override (never thickness)
+  reserved_uid    Int?
+  reserved_at     DateTime?            @db.Timestamptz
+  issued_uid      Int?
+  issued_at       DateTime?            @db.Timestamptz
+  cut_uid         Int?
+  cut_at          DateTime?            @db.Timestamptz
+  create_uid      Int
+  create_user     res_users            @relation("pp_cutting_order_create", fields: [create_uid], references: [id])
+  create_date     DateTime             @default(now()) @db.Timestamptz
+  write_date      DateTime             @updatedAt @db.Timestamptz
+
+  remnants pp_plate[]    @relation("pp_plate_source_co")
+  tags     pp_part_tag[]
+
+  @@unique([nesting_id, seq])
+  @@index([status])
+}
+
+// One QR tag per Cutting Order × part mark (order_part), qty = nested per plate.
+model pp_part_tag {
+  id            Int                     @id @default(autoincrement())
+  co_id         Int
+  co            pp_cutting_order        @relation(fields: [co_id], references: [id], onDelete: Cascade)
+  order_part_id Int
+  order_part    cutting_plan_order_part @relation(fields: [order_part_id], references: [id], onDelete: Restrict)
+  qty           Int
+  qty_sorted    Int                     @default(0) // CHECK 0..qty
+  sorted_uid    Int?
+  sorted_at     DateTime?               @db.Timestamptz
+
+  @@unique([co_id, order_part_id])
+  @@index([order_part_id])
 }

@@ -1,0 +1,310 @@
+import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common'
+import { Prisma } from '@prisma/client'
+import { PrismaService } from '../../prisma/prisma.service'
+import { logPpChanges, PP_ENTITY, PpChange } from './pp-history'
+import {
+  CO_STATUS, coCode, defaultRemnants, fitCheck, LOCATION, PLATE_STATUS, plateCode, plateWeightKg, remnantSizeError,
+  reserveDecision, RemnantSize, tagQty, THICK_TOL_MM, transitionError,
+} from './co-rules'
+import { CutCuttingOrderDto, GenerateCuttingOrdersDto, QueryCuttingOrdersDto, ReserveCuttingOrderDto } from './dto/cutting-order.dto'
+
+// Cutting Orders (plan §3): one CO per physical plate of a PLATE nesting. Every state change is a conditional
+// updateMany inside one transaction with its history rows; a count of 0 means someone else changed it first → 409.
+
+const PAGE_SIZE = 50
+const CANDIDATE_LIMIT = 100
+
+const NESTING_SELECT = {
+  id: true, upload_id: true, cuttingplan_number: true, nc_file: true, quality: true, thick_mm: true, width_mm: true,
+  length_mm: true, count: true, weight_kg: true, nesting_percent: true,
+} satisfies Prisma.cutting_plan_nestingSelect
+
+const PLATE_SELECT = {
+  id: true, source_plate_no: true, source_type: true, grade: true, thick_mm: true, width_mm: true, length_mm: true,
+  weight_kg: true, heat_no: true, coil_no: true, production_lot: true, slab_heat_no: true, grn_ref: true, mill_cert_no: true, supplier: true,
+  location: true, status: true, parent_plate_id: true, source_co_id: true,
+} satisfies Prisma.pp_plateSelect
+
+const withCode = <T extends { id: number }>(co: T) => ({ code: coCode(co.id), ...co })
+const plateOut = <T extends { id: number }>(p: T) => ({ code: plateCode(p.id), ...p })
+const plateOrNull = <T extends { id: number }>(p: T | null) => (p ? plateOut(p) : null)
+
+@Injectable()
+export class CuttingOrdersService {
+  constructor(private readonly prisma: PrismaService) {}
+
+  async list(q: QueryCuttingOrdersDto) {
+    const where: Prisma.pp_cutting_orderWhereInput = {
+      ...(q.status ? { status: q.status } : {}),
+      ...(q.upload_id || q.project_id
+        ? { nesting: { upload: { ...(q.upload_id ? { id: q.upload_id } : {}), ...(q.project_id ? { project_id: q.project_id } : {}) } } }
+        : {}),
+    }
+    const page = q.page ?? 1
+    const [total, rows] = await Promise.all([
+      this.prisma.pp_cutting_order.count({ where }),
+      this.prisma.pp_cutting_order.findMany({
+        where,
+        orderBy: [{ nesting_id: 'asc' }, { seq: 'asc' }],
+        skip: (page - 1) * PAGE_SIZE,
+        take: PAGE_SIZE,
+        include: {
+          nesting: { select: { ...NESTING_SELECT, upload: { select: { id: true, project: { select: { id: true, project_code: true } }, zone: { select: { id: true, code: true } } } } } },
+          plate: { select: PLATE_SELECT },
+          _count: { select: { tags: true } },
+        },
+      }),
+    ])
+    return { total, page, page_size: PAGE_SIZE, items: rows.map(r => ({ ...withCode(r), plate: plateOrNull(r.plate) })) }
+  }
+
+  async detail(id: number) {
+    const co = await this.prisma.pp_cutting_order.findUnique({
+      where: { id },
+      include: {
+        nesting: {
+          select: {
+            ...NESTING_SELECT,
+            upload: { select: { id: true, file_id: true, project: { select: { id: true, project_code: true } }, zone: { select: { id: true, code: true } } } },
+            remnants: { select: { id: true, plate_number: true, length_mm: true, width_mm: true, count: true } },
+          },
+        },
+        plate: { select: PLATE_SELECT },
+        remnants: { select: PLATE_SELECT, orderBy: { id: 'asc' } },
+        tags: {
+          orderBy: { id: 'asc' },
+          include: { order_part: { select: { id: true, drawing_part_no_version_no: true, tag_part: true, order_number: true, project_code: true, nested: true, length_mm: true, width_mm: true, weight_kg: true } } },
+        },
+      },
+    })
+    if (!co) throw new NotFoundException(`Cutting Order ${id} not found`)
+    const history = await this.prisma.cutting_plan_change.findMany({
+      where: { entity: PP_ENTITY.CO, entity_id: id },
+      orderBy: { id: 'asc' },
+      select: { id: true, field: true, old_value: true, new_value: true, changed_at: true, changed_by: { select: { id: true, login: true, name: true } } },
+    })
+    // planned_remnants: what Cut done creates when no body is sent (one row per physical remnant of this plate) — the cut dialog prefill.
+    return {
+      ...withCode(co), plate: plateOrNull(co.plate), remnants: co.remnants.map(r => plateOut(r)),
+      planned_remnants: defaultRemnants(co.nesting.remnants, co.nesting.count), history,
+    }
+  }
+
+  /** Idempotent: creates the missing COs (count ?? 1 per nesting) and their tags; existing COs are left alone. */
+  async generate(uid: number, dto: GenerateCuttingOrdersDto) {
+    const upload = await this.prisma.cutting_plan_upload.findUnique({ where: { id: dto.upload_id }, select: { id: true, plan_type: true } })
+    if (!upload) throw new NotFoundException(`Cutting plan upload ${dto.upload_id} not found`)
+    if (upload.plan_type !== 'PLATE') throw new BadRequestException('Cutting Orders are made from PLATE cutting plans only')
+    const nestings = await this.prisma.cutting_plan_nesting.findMany({
+      where: { upload_id: upload.id, ...(dto.nesting_ids ? { id: { in: dto.nesting_ids } } : {}) },
+      select: { id: true, count: true, order_parts: { select: { id: true, nested: true } } },
+      orderBy: { id: 'asc' },
+    })
+    if (dto.nesting_ids) {
+      const found = new Set(nestings.map(n => n.id))
+      const missing = dto.nesting_ids.filter(i => !found.has(i))
+      if (missing.length) throw new BadRequestException(`Nesting(s) ${missing.join(', ')} are not in upload ${upload.id}`)
+    }
+    const wanted = nestings.flatMap(n => Array.from({ length: Math.max(1, n.count ?? 1) }, (_, i) => ({ nesting_id: n.id, seq: i + 1, create_uid: uid })))
+    const partsOf = new Map(nestings.map(n => [n.id, n.order_parts]))
+
+    return this.prisma.$transaction(async tx => {
+      // skipDuplicates on (nesting_id, seq): a second or concurrent generate only creates what is missing
+      const created = wanted.length
+        ? await tx.pp_cutting_order.createManyAndReturn({ data: wanted, skipDuplicates: true, select: { id: true, nesting_id: true, seq: true } })
+        : []
+      const tags = created.flatMap(co => (partsOf.get(co.nesting_id) ?? [])
+        .filter(p => tagQty(p.nested) > 0)
+        .map(p => ({ co_id: co.id, order_part_id: p.id, qty: tagQty(p.nested) })))
+      const tagRes = tags.length ? await tx.pp_part_tag.createMany({ data: tags, skipDuplicates: true }) : { count: 0 }
+      await logPpChanges(tx, uid, created.map(co => ({ entity: PP_ENTITY.CO, entityId: co.id, field: 'created', newValue: `nesting ${co.nesting_id} seq ${co.seq}` })))
+      return { created: created.length, existing: wanted.length - created.length, tags_created: tagRes.count, created_ids: created.map(c => c.id) }
+    })
+  }
+
+  /** AVAILABLE plates of the nesting's thickness, each with its fit problems; fitting first, remnants before new plates, smallest first. */
+  async candidates(id: number) {
+    const co = await this.prisma.pp_cutting_order.findUnique({ where: { id }, include: { nesting: { select: NESTING_SELECT } } })
+    if (!co) throw new NotFoundException(`Cutting Order ${id} not found`)
+    const t = co.nesting.thick_mm == null ? null : Number(co.nesting.thick_mm)
+    const plates = t === null ? [] : await this.prisma.pp_plate.findMany({
+      where: { status: PLATE_STATUS.AVAILABLE, thick_mm: { gte: t - THICK_TOL_MM, lte: t + THICK_TOL_MM } }, // no thickness → no candidate
+      select: PLATE_SELECT,
+    })
+    const area = (p: { width_mm: Prisma.Decimal; length_mm: Prisma.Decimal }) => Number(p.width_mm) * Number(p.length_mm)
+    const items = plates
+      .map(p => ({ ...plateOut(p), problems: fitCheck(p, co.nesting) }))
+      .sort((a, b) => Number(a.problems.length > 0) - Number(b.problems.length > 0)
+        || Number(a.source_type !== 'REMNANT') - Number(b.source_type !== 'REMNANT')
+        || area(a) - area(b) || a.id - b.id)
+      .slice(0, CANDIDATE_LIMIT)
+    return { co_id: id, thick_mm: t, items }
+  }
+
+  async reserve(uid: number, id: number, dto: ReserveCuttingOrderDto) {
+    const co = await this.prisma.pp_cutting_order.findUnique({ where: { id }, include: { nesting: { select: NESTING_SELECT } } })
+    if (!co) throw new NotFoundException(`Cutting Order ${id} not found`)
+    const err = transitionError('reserve', co.status)
+    if (err) throw new ConflictException(err)
+    const plate = await this.prisma.pp_plate.findUnique({ where: { id: dto.plate_id }, select: PLATE_SELECT })
+    if (!plate) throw new NotFoundException(`Plate ${dto.plate_id} not found`)
+    if (plate.status !== PLATE_STATUS.AVAILABLE) throw new ConflictException(`Plate ${plateCode(plate.id)} is ${plate.status}, not AVAILABLE`)
+    const problems = fitCheck(plate, co.nesting)
+    const decision = reserveDecision(problems, dto.override_reason)
+    if (!decision.ok) {
+      // FIT_MISMATCH = only grade/size problems: the client may retry with an override reason. Thickness never gets the code.
+      const overridable = problems.every(p => p.overridable)
+      throw new BadRequestException({ message: decision.message, ...(overridable ? { code: 'FIT_MISMATCH' } : {}), problems })
+    }
+
+    try {
+      await this.prisma.$transaction(async tx => {
+        const p = await tx.pp_plate.updateMany({ where: {
+            id: plate.id, status: PLATE_STATUS.AVAILABLE, // the values the fit check used — a concurrent edit gives 409
+            thick_mm: plate.thick_mm, grade: plate.grade, width_mm: plate.width_mm, length_mm: plate.length_mm,
+          },
+          data: { status: PLATE_STATUS.RESERVED, write_uid: uid } })
+        if (p.count === 0) throw new ConflictException(`Plate ${plateCode(plate.id)} was just taken by someone else`)
+        const c = await tx.pp_cutting_order.updateMany({
+          where: { id, status: CO_STATUS.DRAFT, plate_id: null },
+          data: { status: CO_STATUS.RESERVED, plate_id: plate.id, override_reason: decision.override, reserved_uid: uid, reserved_at: new Date() },
+        })
+        if (c.count === 0) throw new ConflictException(`${coCode(id)} was just changed by someone else`)
+        const changes: PpChange[] = [
+          { entity: PP_ENTITY.CO, entityId: id, field: 'status', oldValue: CO_STATUS.DRAFT, newValue: CO_STATUS.RESERVED },
+          { entity: PP_ENTITY.CO, entityId: id, field: 'plate_id', oldValue: null, newValue: plate.id },
+          { entity: PP_ENTITY.PLATE, entityId: plate.id, field: 'status', oldValue: PLATE_STATUS.AVAILABLE, newValue: PLATE_STATUS.RESERVED },
+        ]
+        if (decision.override) changes.push({ entity: PP_ENTITY.CO, entityId: id, field: 'override_reason', oldValue: null, newValue: decision.override })
+        await logPpChanges(tx, uid, changes)
+      })
+    } catch (e) {
+      // backstop: plate_id is UNIQUE — two COs cannot hold one plate even if both conditional updates passed
+      if (e instanceof Prisma.PrismaClientKnownRequestError && e.code === 'P2002') throw new ConflictException(`Plate ${plateCode(plate.id)} is already on another Cutting Order`)
+      throw e
+    }
+    return this.detail(id)
+  }
+
+  /** RESERVED/ISSUED → DRAFT; the plate goes back to AVAILABLE at WH/Plate. */
+  async release(uid: number, id: number) {
+    const co = await this.prisma.pp_cutting_order.findUnique({ where: { id }, select: { id: true, status: true, plate_id: true, plate: { select: { status: true, location: true } } } })
+    if (!co) throw new NotFoundException(`Cutting Order ${id} not found`)
+    const err = transitionError('release', co.status)
+    if (err) throw new ConflictException(err)
+    const plateId = co.plate_id!
+    const plateFrom = co.status === CO_STATUS.ISSUED ? PLATE_STATUS.ISSUED : PLATE_STATUS.RESERVED
+    await this.prisma.$transaction(async tx => {
+      const c = await tx.pp_cutting_order.updateMany({
+        where: { id, status: co.status, plate_id: plateId },
+        data: { status: CO_STATUS.DRAFT, plate_id: null, override_reason: null, reserved_uid: null, reserved_at: null, issued_uid: null, issued_at: null },
+      })
+      if (c.count === 0) throw new ConflictException(`${coCode(id)} was just changed by someone else`)
+      const p = await tx.pp_plate.updateMany({ where: { id: plateId, status: plateFrom }, data: { status: PLATE_STATUS.AVAILABLE, location: LOCATION.WAREHOUSE, write_uid: uid } })
+      if (p.count === 0) throw new ConflictException(`Plate ${plateCode(plateId)} is not ${plateFrom} any more`)
+      const changes: PpChange[] = [
+        { entity: PP_ENTITY.CO, entityId: id, field: 'status', oldValue: co.status, newValue: CO_STATUS.DRAFT },
+        { entity: PP_ENTITY.CO, entityId: id, field: 'plate_id', oldValue: plateId, newValue: null },
+        { entity: PP_ENTITY.PLATE, entityId: plateId, field: 'status', oldValue: plateFrom, newValue: PLATE_STATUS.AVAILABLE },
+      ]
+      if (co.plate && co.plate.location !== LOCATION.WAREHOUSE) changes.push({ entity: PP_ENTITY.PLATE, entityId: plateId, field: 'location', oldValue: co.plate.location, newValue: LOCATION.WAREHOUSE })
+      await logPpChanges(tx, uid, changes)
+    })
+    return this.detail(id)
+  }
+
+  /** RESERVED → ISSUED; the plate moves to PP/Staging. */
+  async issue(uid: number, id: number) {
+    const co = await this.prisma.pp_cutting_order.findUnique({ where: { id }, select: { id: true, status: true, plate_id: true, plate: { select: { location: true } } } })
+    if (!co) throw new NotFoundException(`Cutting Order ${id} not found`)
+    const err = transitionError('issue', co.status)
+    if (err) throw new ConflictException(err)
+    const plateId = co.plate_id!
+    await this.prisma.$transaction(async tx => {
+      const c = await tx.pp_cutting_order.updateMany({ where: { id, status: CO_STATUS.RESERVED, plate_id: plateId }, data: { status: CO_STATUS.ISSUED, issued_uid: uid, issued_at: new Date() } })
+      if (c.count === 0) throw new ConflictException(`${coCode(id)} was just changed by someone else`)
+      const p = await tx.pp_plate.updateMany({ where: { id: plateId, status: PLATE_STATUS.RESERVED }, data: { status: PLATE_STATUS.ISSUED, location: LOCATION.STAGING, write_uid: uid } })
+      if (p.count === 0) throw new ConflictException(`Plate ${plateCode(plateId)} is not RESERVED any more`)
+      await logPpChanges(tx, uid, [
+        { entity: PP_ENTITY.CO, entityId: id, field: 'status', oldValue: CO_STATUS.RESERVED, newValue: CO_STATUS.ISSUED },
+        { entity: PP_ENTITY.PLATE, entityId: plateId, field: 'status', oldValue: PLATE_STATUS.RESERVED, newValue: PLATE_STATUS.ISSUED },
+        { entity: PP_ENTITY.PLATE, entityId: plateId, field: 'location', oldValue: co.plate?.location ?? null, newValue: LOCATION.STAGING },
+      ])
+    })
+    return this.detail(id)
+  }
+
+  /**
+   * Cut done (ISSUED → CUT), once per plate: the plate is CONSUMED and its remnants become new AVAILABLE plates at WH/Plate
+   * that copy grade, thickness and every traceability field. A second call on a CUT order changes nothing (already: true).
+   */
+  async cut(uid: number, id: number, dto: CutCuttingOrderDto) {
+    if (dto.no_remnant && dto.remnants?.length) throw new BadRequestException('Send either remnants or no_remnant, not both')
+    const co = await this.prisma.pp_cutting_order.findUnique({
+      where: { id },
+      include: {
+        plate: true,
+        nesting: { select: { count: true, remnants: { select: { length_mm: true, width_mm: true, count: true }, orderBy: { id: 'asc' } } } },
+      },
+    })
+    if (!co) throw new NotFoundException(`Cutting Order ${id} not found`)
+    if (co.status === CO_STATUS.CUT) return { already: true, ...(await this.detail(id)) }
+    const err = transitionError('cut', co.status)
+    if (err) throw new ConflictException(err)
+    const plate = co.plate!
+    const sizes: RemnantSize[] = dto.no_remnant ? [] : dto.remnants ?? defaultRemnants(co.nesting.remnants, co.nesting.count)
+    const sizeErr = remnantSizeError(plate, sizes)
+    if (sizeErr) throw new BadRequestException(dto.remnants ? sizeErr : `${sizeErr} (planned remnant — send the real remnants or no_remnant)`)
+
+    const done = await this.prisma.$transaction(async tx => {
+      const c = await tx.pp_cutting_order.updateMany({ where: { id, status: CO_STATUS.ISSUED, plate_id: plate.id }, data: { status: CO_STATUS.CUT, cut_uid: uid, cut_at: new Date() } })
+      if (c.count === 0) return false // someone else moved it first — decided below, outside the transaction
+      const p = await tx.pp_plate.updateMany({ where: { id: plate.id, status: PLATE_STATUS.ISSUED }, data: { status: PLATE_STATUS.CONSUMED, write_uid: uid } })
+      if (p.count === 0) throw new ConflictException(`Plate ${plateCode(plate.id)} is not ISSUED any more`)
+      const changes: PpChange[] = [
+        { entity: PP_ENTITY.CO, entityId: id, field: 'status', oldValue: CO_STATUS.ISSUED, newValue: CO_STATUS.CUT },
+        { entity: PP_ENTITY.PLATE, entityId: plate.id, field: 'status', oldValue: PLATE_STATUS.ISSUED, newValue: PLATE_STATUS.CONSUMED },
+      ]
+      const thick = Number(plate.thick_mm)
+      for (const r of sizes) {
+        const rem = await tx.pp_plate.create({
+          data: {
+            source_type: 'REMNANT', grade: plate.grade, thick_mm: plate.thick_mm, width_mm: r.width_mm, length_mm: r.length_mm,
+            weight_kg: plateWeightKg(thick, r.width_mm, r.length_mm),
+            heat_no: plate.heat_no, coil_no: plate.coil_no, production_lot: plate.production_lot, slab_heat_no: plate.slab_heat_no,
+            grn_ref: plate.grn_ref, mill_cert_no: plate.mill_cert_no, supplier: plate.supplier,
+            location: LOCATION.WAREHOUSE, status: PLATE_STATUS.AVAILABLE,
+            parent_plate_id: plate.id, source_co_id: id,
+            remark: `Remnant of ${plateCode(plate.id)} from ${coCode(id)}`,
+            create_uid: uid, write_uid: uid,
+          },
+          select: { id: true },
+        })
+        changes.push({ entity: PP_ENTITY.PLATE, entityId: rem.id, field: 'created', newValue: `REMNANT ${r.width_mm} x ${r.length_mm} of ${plateCode(plate.id)} (${coCode(id)})` })
+      }
+      if (dto.remnants || dto.no_remnant) changes.push({ entity: PP_ENTITY.CO, entityId: id, field: 'remnants', newValue: dto.no_remnant ? 'none' : sizes })
+      await logPpChanges(tx, uid, changes)
+      return true
+    })
+    if (!done) {
+      const now = await this.prisma.pp_cutting_order.findUnique({ where: { id }, select: { status: true } })
+      if (now?.status === CO_STATUS.CUT) return { already: true, ...(await this.detail(id)) }
+      throw new ConflictException(`${coCode(id)} was just changed by someone else`)
+    }
+    return { already: false, ...(await this.detail(id)) }
+  }
+
+  /** DRAFT only; its tags go with it (cascade). */
+  async remove(uid: number, id: number) {
+    const co = await this.prisma.pp_cutting_order.findUnique({ where: { id }, select: { id: true, status: true, nesting_id: true, seq: true } })
+    if (!co) throw new NotFoundException(`Cutting Order ${id} not found`)
+    const err = transitionError('delete', co.status)
+    if (err) throw new ConflictException(err)
+    await this.prisma.$transaction(async tx => {
+      const d = await tx.pp_cutting_order.deleteMany({ where: { id, status: CO_STATUS.DRAFT } })
+      if (d.count === 0) throw new ConflictException(`${coCode(id)} was just changed by someone else`)
+      await logPpChanges(tx, uid, { entity: PP_ENTITY.CO, entityId: id, field: 'deleted', oldValue: `nesting ${co.nesting_id} seq ${co.seq}` })
+    })
+    return { deleted: true, id }
+  }
+}

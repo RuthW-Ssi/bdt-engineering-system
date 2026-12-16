@@ -4,7 +4,7 @@ import {
   LayoutDashboard, FolderOpen, Package, GitBranch,
   Workflow, FileWarning, ShieldCheck, BarChart3,
   ChevronLeft, ChevronRight, ChevronDown, Boxes, MapPin, Users, BookOpen, Puzzle, Activity, Cog,
-  ClipboardList, Scissors, Cuboid, UserCog, FileText, CalendarClock, LifeBuoy, Wallet } from 'lucide-react'
+  ClipboardList, Scissors, Cuboid, UserCog, FileText, CalendarClock, LifeBuoy, Wallet, Layers, PackageCheck } from 'lucide-react'
 import { useAuth } from '../../context/AuthContext'
 import { canViewAny, customerCanOpen, isCustomer } from '../../lib/moduleAccess'
 
@@ -71,6 +71,14 @@ export const SECTIONS: { title: string; items: NavItem[] }[] = [
       { label: 'Order', icon: <ClipboardList size={18} />, path: '/order', viewModules: ['orders'] },
       { label: 'Production Schedule', icon: <CalendarClock size={18} />, path: '/production-schedule', viewModules: ['orders'] },
       { label: 'Machine & Resources', icon: <Cog size={18} />, path: '/resources', viewModules: ['machines'] },
+    ],
+  },
+  {
+    title: 'Part Production',
+    items: [
+      { label: 'Plate Stock', icon: <Layers size={18} />, path: '/part-production/plates', viewModules: ['part-production'] },
+      { label: 'Cutting Orders', icon: <Scissors size={18} />, path: '/part-production/cutting-orders', viewModules: ['part-production'] },
+      { label: 'Kit Status', icon: <PackageCheck size={18} />, path: '/part-production/kits', viewModules: ['part-production'] },
     ],
   },
   {

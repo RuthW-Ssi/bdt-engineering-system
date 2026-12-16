@@ -1,4 +1,4 @@
-import { BadRequestException, Injectable, InternalServerErrorException, Logger, NotFoundException } from '@nestjs/common'
+import { BadRequestException, ConflictException, Injectable, InternalServerErrorException, Logger, NotFoundException } from '@nestjs/common'
 import { Prisma } from '@prisma/client'
 import * as crypto from 'crypto'
 import { PrismaService } from '../../prisma/prisma.service'
@@ -503,8 +503,22 @@ export class CuttingPlanService {
   async remove(id: number) {
     const upload = await this.prisma.cutting_plan_upload.findUnique({ where: { id }, include: { files: { select: { file_key: true } } } })
     if (!upload) throw new NotFoundException(`Cutting plan upload ${id} not found`)
+    // Part Production P1: Cutting Orders hold plates and tags against this upload's nestings — the FK is
+    // Restrict, so say why here instead of failing on the cascade.
+    const cutOrders = await this.prisma.pp_cutting_order.count({ where: { nesting: { upload_id: id } } })
+    if (cutOrders > 0) {
+      throw new ConflictException(`This cutting plan has ${cutOrders} Cutting Order(s) in Part Production. Delete them first.`)
+    }
     // child rows (nesting/order_part/plate_usage/remnant/file) cascade on upload_id — see schema.prisma
-    await this.prisma.cutting_plan_upload.delete({ where: { id } })
+    try {
+      await this.prisma.cutting_plan_upload.delete({ where: { id } })
+    } catch (e) {
+      // a Cutting Order was created after the count above — same answer as the guard
+      if (e instanceof Prisma.PrismaClientKnownRequestError && e.code === 'P2003') {
+        throw new ConflictException('This cutting plan has Cutting Order(s) in Part Production. Delete them first.')
+      }
+      throw e
+    }
     await this.deleteObjects(upload.files.map(f => f.file_key))
     return { deleted: true }
   }
