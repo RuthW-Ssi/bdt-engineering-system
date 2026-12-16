@@ -120,7 +120,7 @@ export interface PartTagDTO {
   width_mm: number | null
   weight_kg: number | null
   co: {
-    id: number; code: string; status: CoStatus; seq: number; cut_at: string | null
+    id: number; code: string; status: CoStatus; seq: number; cut_at: string | null; qc_100?: boolean; qc_100_done_at?: string | null
     nesting_id: number; cuttingplan_number: string; upload_id: number; grade: string | null; thick_mm: number | null
   }
   plate: { id: number; code: string; grade: string; thick_mm: number | null; heat_no: string | null; production_lot: string | null } | null

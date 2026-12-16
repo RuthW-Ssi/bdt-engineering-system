@@ -91,6 +91,18 @@ describe('PermissionGuard', () => {
     await expect(guard.canActivate(makeContext({ sub: 2, role: 'BTE' }))).rejects.toThrow(ForbiddenException)
   })
 
+  it('machine-capability (CNC capability check) is gated: not always-view, not customer; delete (override) needs can_delete', async () => {
+    expect(ALL_MODULES).toContain('machine-capability')
+    expect(ALWAYS_VIEW_MODULES).not.toContain('machine-capability')
+    expect(CUSTOMER_VIEW_MODULES).not.toContain('machine-capability')
+    await expect(new PermissionGuard(makeReflector({ module: 'machine-capability', action: 'view' }), makePrisma(null)).canActivate(makeContext({ sub: 2, role: 'BTE' }))).rejects.toThrow(ForbiddenException)
+    const guard = new PermissionGuard(
+      makeReflector({ module: 'machine-capability', action: 'delete' }),
+      makePrisma({ can_view: true, can_create: true, can_update: true, can_delete: false }),
+    )
+    await expect(guard.canActivate(makeContext({ sub: 2, role: 'BTE' }))).rejects.toThrow(ForbiddenException)
+  })
+
   it('part-production update (cut / sort) needs can_update, view alone is not enough', async () => {
     const guard = new PermissionGuard(
       makeReflector({ module: 'part-production', action: 'update' }),

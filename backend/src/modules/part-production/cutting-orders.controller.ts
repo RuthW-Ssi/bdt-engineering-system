@@ -6,7 +6,7 @@ import { RequiresPermission } from '../../common/decorators/permission.decorator
 import { CurrentUser } from '../../common/decorators/current-user.decorator'
 import type { JwtPayload } from '../auth/auth.service'
 import { CuttingOrdersService } from './cutting-orders.service'
-import { CutCuttingOrderDto, GenerateCuttingOrdersDto, QueryCuttingOrdersDto, ReserveCuttingOrderDto } from './dto/cutting-order.dto'
+import { CutCuttingOrderDto, GenerateCuttingOrdersDto, IssueCuttingOrderDto, QueryCuttingOrdersDto, ReserveCuttingOrderDto } from './dto/cutting-order.dto'
 
 // Part Production P1 — Cutting Orders (WP3). /cutting-orders/:id/tags/labels lives with the tag labels (WP4).
 @ApiTags('part-production')
@@ -58,11 +58,27 @@ export class CuttingOrdersController {
     return this.svc.release(user.sub, id)
   }
 
+  @Get('cutting-orders/:id/machines')
+  @RequiresPermission('part-production', 'view')
+  @ApiOperation({ summary: 'CNC capability: machines for the nesting technology, each with its release decision (OK / WARN / BLOCK)' })
+  machines(@CurrentUser() user: JwtPayload, @Param('id', ParseIntPipe) id: number) {
+    return this.svc.machines(id, user)
+  }
+
   @Post('cutting-orders/:id/issue')
   @HttpCode(200)
   @RequiresPermission('part-production', 'update')
-  issue(@CurrentUser() user: JwtPayload, @Param('id', ParseIntPipe) id: number) {
-    return this.svc.issue(user.sub, id)
+  @ApiOperation({ summary: 'RESERVED → ISSUED · capability gate: 400 MACHINE_REQUIRED, 409 CAPABILITY_BLOCK unless capability_override_reason + machine-capability:delete (→ qc_100)' })
+  issue(@CurrentUser() user: JwtPayload, @Param('id', ParseIntPipe) id: number, @Body() dto: IssueCuttingOrderDto) {
+    return this.svc.issue(user.sub, id, dto ?? {}, user)
+  }
+
+  @Post('cutting-orders/:id/qc100-done')
+  @HttpCode(200)
+  @RequiresPermission('machine-capability', 'update')
+  @ApiOperation({ summary: 'Close the 100% QC an overridden capability BLOCK put on the order' })
+  qc100Done(@CurrentUser() user: JwtPayload, @Param('id', ParseIntPipe) id: number) {
+    return this.svc.qc100Done(user.sub, id)
   }
 
   @Post('cutting-orders/:id/cut')

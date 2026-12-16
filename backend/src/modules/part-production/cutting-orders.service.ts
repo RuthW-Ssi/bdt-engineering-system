@@ -7,7 +7,10 @@ import {
   CO_STATUS, coCode, defaultRemnants, fitCheck, LOCATION, PLATE_STATUS, plateCode, plateWeightKg, remnantSizeError,
   reserveDecision, RemnantSize, tagQty, THICK_TOL_MM, transitionError,
 } from './co-rules'
-import { CutCuttingOrderDto, GenerateCuttingOrdersDto, QueryCuttingOrdersDto, ReserveCuttingOrderDto } from './dto/cutting-order.dto'
+import { CutCuttingOrderDto, GenerateCuttingOrdersDto, IssueCuttingOrderDto, QueryCuttingOrdersDto, ReserveCuttingOrderDto } from './dto/cutting-order.dto'
+import { CapabilityService } from '../machine-capability/capability.service'
+import { normTechnology } from '../machine-capability/capability-rules'
+import type { JwtPayload } from '../auth/auth.service'
 
 // Cutting Orders (plan §3): one CO per physical plate of a PLATE nesting. Every state change is a conditional
 // updateMany inside one transaction with its history rows; a count of 0 means someone else changed it first → 409.
@@ -17,7 +20,7 @@ const CANDIDATE_LIMIT = 100
 
 const NESTING_SELECT = {
   id: true, upload_id: true, cuttingplan_number: true, nc_file: true, quality: true, thick_mm: true, width_mm: true,
-  length_mm: true, count: true, weight_kg: true, nesting_percent: true,
+  length_mm: true, count: true, weight_kg: true, nesting_percent: true, technology: true,
 } satisfies Prisma.cutting_plan_nestingSelect
 
 const PLATE_SELECT = {
@@ -26,13 +29,15 @@ const PLATE_SELECT = {
   location: true, status: true, parent_plate_id: true, source_co_id: true,
 } satisfies Prisma.pp_plateSelect
 
+const MACHINE_SELECT = { id: true, code: true, name: true } satisfies Prisma.equipment_resourceSelect
+
 const withCode = <T extends { id: number }>(co: T) => ({ code: coCode(co.id), ...co })
 const plateOut = <T extends { id: number }>(p: T) => ({ code: plateCode(p.id), ...p })
 const plateOrNull = <T extends { id: number }>(p: T | null) => (p ? plateOut(p) : null)
 
 @Injectable()
 export class CuttingOrdersService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(private readonly prisma: PrismaService, private readonly capability: CapabilityService) {}
 
   async list(q: QueryCuttingOrdersDto) {
     const where: Prisma.pp_cutting_orderWhereInput = {
@@ -52,11 +57,18 @@ export class CuttingOrdersService {
         include: {
           nesting: { select: { ...NESTING_SELECT, upload: { select: { id: true, project: { select: { id: true, project_code: true } }, zone: { select: { id: true, code: true } } } } } },
           plate: { select: PLATE_SELECT },
+          machine: { select: MACHINE_SELECT },
           _count: { select: { tags: true } },
         },
       }),
     ])
-    return { total, page, page_size: PAGE_SIZE, items: rows.map(r => ({ ...withCode(r), plate: plateOrNull(r.plate) })) }
+    // capability chip: ready / total configured machines per technology on this page, computed once per technology
+    const techOf = (r: (typeof rows)[number]) => normTechnology(r.nesting.technology)
+    const capability_by_technology = await this.capability.readinessByTechnology(rows.flatMap(r => techOf(r) ?? []))
+    return {
+      total, page, page_size: PAGE_SIZE, capability_by_technology,
+      items: rows.map(r => ({ ...withCode(r), plate: plateOrNull(r.plate), capability_technology: techOf(r) })),
+    }
   }
 
   async detail(id: number) {
@@ -71,6 +83,7 @@ export class CuttingOrdersService {
           },
         },
         plate: { select: PLATE_SELECT },
+        machine: { select: MACHINE_SELECT },
         remnants: { select: PLATE_SELECT, orderBy: { id: 'asc' } },
         tags: {
           orderBy: { id: 'asc' },
@@ -84,10 +97,17 @@ export class CuttingOrdersService {
       orderBy: { id: 'asc' },
       select: { id: true, field: true, old_value: true, new_value: true, changed_at: true, changed_by: { select: { id: true, login: true, name: true } } },
     })
+    // capability_plan: before issue, which machines could cut it (PLAN context — never BLOCK, would-block reasons are
+    // downgraded and the machine counts as not ready). Null once issued.
+    const capability_plan = co.status === CO_STATUS.DRAFT || co.status === CO_STATUS.RESERVED
+      ? await this.capability.machinesForJob(
+        { nesting_id: co.nesting_id, technology: co.nesting.technology, thick_mm: co.nesting.thick_mm == null ? null : Number(co.nesting.thick_mm) }, null, 'PLAN')
+        .then(({ can_override: _, ...plan }) => plan)
+      : null
     // planned_remnants: what Cut done creates when no body is sent (one row per physical remnant of this plate) — the cut dialog prefill.
     return {
       ...withCode(co), plate: plateOrNull(co.plate), remnants: co.remnants.map(r => plateOut(r)),
-      planned_remnants: defaultRemnants(co.nesting.remnants, co.nesting.count), history,
+      planned_remnants: defaultRemnants(co.nesting.remnants, co.nesting.count), history, capability_plan,
     }
   }
 
@@ -189,7 +209,7 @@ export class CuttingOrdersService {
 
   /** RESERVED/ISSUED → DRAFT; the plate goes back to AVAILABLE at WH/Plate. */
   async release(uid: number, id: number) {
-    const co = await this.prisma.pp_cutting_order.findUnique({ where: { id }, select: { id: true, status: true, plate_id: true, plate: { select: { status: true, location: true } } } })
+    const co = await this.prisma.pp_cutting_order.findUnique({ where: { id }, select: { id: true, status: true, plate_id: true, machine_id: true, qc_100: true, plate: { select: { status: true, location: true } } } })
     if (!co) throw new NotFoundException(`Cutting Order ${id} not found`)
     const err = transitionError('release', co.status)
     if (err) throw new ConflictException(err)
@@ -198,7 +218,11 @@ export class CuttingOrdersService {
     await this.prisma.$transaction(async tx => {
       const c = await tx.pp_cutting_order.updateMany({
         where: { id, status: co.status, plate_id: plateId },
-        data: { status: CO_STATUS.DRAFT, plate_id: null, override_reason: null, reserved_uid: null, reserved_at: null, issued_uid: null, issued_at: null },
+        data: {
+          status: CO_STATUS.DRAFT, plate_id: null, override_reason: null, reserved_uid: null, reserved_at: null, issued_uid: null, issued_at: null,
+          // capability: the next issue decides again (machine, override and its 100% QC go with this issue)
+          machine_id: null, capability_override_reason: null, capability_override_uid: null, qc_100: false, qc_100_done_uid: null, qc_100_done_at: null,
+        },
       })
       if (c.count === 0) throw new ConflictException(`${coCode(id)} was just changed by someone else`)
       const p = await tx.pp_plate.updateMany({ where: { id: plateId, status: plateFrom }, data: { status: PLATE_STATUS.AVAILABLE, location: LOCATION.WAREHOUSE, write_uid: uid } })
@@ -208,6 +232,8 @@ export class CuttingOrdersService {
         { entity: PP_ENTITY.CO, entityId: id, field: 'plate_id', oldValue: plateId, newValue: null },
         { entity: PP_ENTITY.PLATE, entityId: plateId, field: 'status', oldValue: plateFrom, newValue: PLATE_STATUS.AVAILABLE },
       ]
+      if (co.machine_id != null) changes.push({ entity: PP_ENTITY.CO, entityId: id, field: 'machine_id', oldValue: co.machine_id, newValue: null })
+      if (co.qc_100) changes.push({ entity: PP_ENTITY.CO, entityId: id, field: 'qc_100', oldValue: true, newValue: false })
       if (co.plate && co.plate.location !== LOCATION.WAREHOUSE) {
         changes.push({ entity: PP_ENTITY.PLATE, entityId: plateId, field: 'location', oldValue: co.plate.location, newValue: LOCATION.WAREHOUSE })
         await writeStockMoves(tx, { plate_id: plateId, from: co.plate.location, to: LOCATION.WAREHOUSE, reason: STOCK_MOVE_REASON.RELEASE, ref: { type: STOCK_REF.CO, id }, uid })
@@ -217,16 +243,42 @@ export class CuttingOrdersService {
     return this.detail(id)
   }
 
-  /** RESERVED → ISSUED; the plate moves to PP/Staging. */
-  async issue(uid: number, id: number) {
-    const co = await this.prisma.pp_cutting_order.findUnique({ where: { id }, select: { id: true, status: true, plate_id: true, plate: { select: { location: true } } } })
+  /**
+   * RESERVED → ISSUED; the plate moves to PP/Staging. CNC capability gate (S30-CAP): machine_id names the cutter;
+   * CapabilityService.gateIssue decides (no ENFORCE machine for the technology and no machine_id = no check, as P1).
+   * An overridden BLOCK stores the reason and sets qc_100. WARN/OK decisions come back as `capability`.
+   */
+  async issue(uid: number, id: number, dto: IssueCuttingOrderDto = {}, user?: Pick<JwtPayload, 'sub' | 'role'> | null) {
+    const co = await this.prisma.pp_cutting_order.findUnique({
+      where: { id },
+      select: { id: true, status: true, plate_id: true, nesting_id: true, plate: { select: { location: true } }, nesting: { select: { technology: true, thick_mm: true } } },
+    })
     if (!co) throw new NotFoundException(`Cutting Order ${id} not found`)
     const err = transitionError('issue', co.status)
     if (err) throw new ConflictException(err)
     const plateId = co.plate_id!
-    await this.prisma.$transaction(async tx => {
-      const c = await tx.pp_cutting_order.updateMany({ where: { id, status: CO_STATUS.RESERVED, plate_id: plateId }, data: { status: CO_STATUS.ISSUED, issued_uid: uid, issued_at: new Date() } })
+    // the gate runs inside the transaction, after the status claim: a BLOCK (or any gate error) rolls the claim back and
+    // the CO stays RESERVED; a concurrent issue loses the claim before deciding (S30-CAP-AUD #6)
+    const gate = await this.prisma.$transaction(async tx => {
+      const c = await tx.pp_cutting_order.updateMany({
+        where: { id, status: CO_STATUS.RESERVED, plate_id: plateId },
+        data: { status: CO_STATUS.ISSUED, issued_uid: uid, issued_at: new Date() },
+      })
       if (c.count === 0) throw new ConflictException(`${coCode(id)} was just changed by someone else`)
+      const gate = await this.capability.gateIssue({
+        nesting_id: co.nesting_id, technology: co.nesting?.technology ?? null, thick_mm: co.nesting?.thick_mm == null ? null : Number(co.nesting.thick_mm),
+        machine_id: dto.machine_id ?? null, override_reason: dto.capability_override_reason ?? null, user: user ?? { sub: uid, role: '' },
+      }, tx)
+      const override = gate.override_reason
+      if (gate.machine_id != null || override) {
+        await tx.pp_cutting_order.updateMany({
+          where: { id, status: CO_STATUS.ISSUED },
+          data: {
+            ...(gate.machine_id != null ? { machine_id: gate.machine_id } : {}),
+            ...(override ? { capability_override_reason: override, capability_override_uid: uid, qc_100: true } : {}),
+          },
+        })
+      }
       const p = await tx.pp_plate.updateMany({ where: { id: plateId, status: PLATE_STATUS.RESERVED }, data: { status: PLATE_STATUS.ISSUED, location: LOCATION.STAGING, write_uid: uid } })
       if (p.count === 0) throw new ConflictException(`Plate ${plateCode(plateId)} is not RESERVED any more`)
       if (co.plate?.location !== LOCATION.STAGING) {
@@ -236,7 +288,37 @@ export class CuttingOrdersService {
         { entity: PP_ENTITY.CO, entityId: id, field: 'status', oldValue: CO_STATUS.RESERVED, newValue: CO_STATUS.ISSUED },
         { entity: PP_ENTITY.PLATE, entityId: plateId, field: 'status', oldValue: PLATE_STATUS.RESERVED, newValue: PLATE_STATUS.ISSUED },
         { entity: PP_ENTITY.PLATE, entityId: plateId, field: 'location', oldValue: co.plate?.location ?? null, newValue: LOCATION.STAGING },
+        ...(gate.machine_id != null ? [{ entity: PP_ENTITY.CO, entityId: id, field: 'machine_id', oldValue: null, newValue: gate.machine_id }] : []),
+        ...(override ? [
+          { entity: PP_ENTITY.CO, entityId: id, field: 'capability_override', oldValue: null, newValue: { reason: override, reasons: gate.decision?.reasons.filter(r => r.severity === 'BLOCK').map(r => r.code) } },
+          { entity: PP_ENTITY.CO, entityId: id, field: 'qc_100', oldValue: false, newValue: true },
+        ] : []),
       ])
+      return gate
+    }, { timeout: 15000 })
+    const override = gate.override_reason
+    const capability = gate.decision && { machine_id: gate.machine_id, verdict: gate.decision.verdict, mode: gate.decision.mode, reasons: gate.decision.reasons, overridden: !!override }
+    return { ...(await this.detail(id)), capability }
+  }
+
+  /** GET /cutting-orders/:id/machines — machines that can cut this nesting technology, each with its RELEASE decision. */
+  async machines(id: number, user?: Pick<JwtPayload, 'sub' | 'role'> | null) {
+    const co = await this.prisma.pp_cutting_order.findUnique({ where: { id }, select: { id: true, nesting_id: true, nesting: { select: { technology: true, thick_mm: true } } } })
+    if (!co) throw new NotFoundException(`Cutting Order ${id} not found`)
+    const r = await this.capability.machinesForJob({ nesting_id: co.nesting_id, technology: co.nesting.technology, thick_mm: co.nesting.thick_mm == null ? null : Number(co.nesting.thick_mm) }, user)
+    return { co_id: id, code: coCode(id), ...r }
+  }
+
+  /** 100% QC of an overridden Cutting Order done (machine-capability:update). Once only. */
+  async qc100Done(uid: number, id: number) {
+    const co = await this.prisma.pp_cutting_order.findUnique({ where: { id }, select: { id: true, qc_100: true, qc_100_done_at: true } })
+    if (!co) throw new NotFoundException(`Cutting Order ${id} not found`)
+    if (!co.qc_100) throw new ConflictException(`${coCode(id)} does not need 100% QC`)
+    if (co.qc_100_done_at) throw new ConflictException(`${coCode(id)} 100% QC was already closed`)
+    await this.prisma.$transaction(async tx => {
+      const c = await tx.pp_cutting_order.updateMany({ where: { id, qc_100: true, qc_100_done_at: null }, data: { qc_100_done_uid: uid, qc_100_done_at: new Date() } })
+      if (c.count === 0) throw new ConflictException(`${coCode(id)} was just changed by someone else`)
+      await logPpChanges(tx, uid, { entity: PP_ENTITY.CO, entityId: id, field: 'qc_100_done', oldValue: null, newValue: true })
     })
     return this.detail(id)
   }

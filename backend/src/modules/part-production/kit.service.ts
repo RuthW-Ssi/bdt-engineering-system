@@ -162,7 +162,7 @@ export class KitService {
         order_part: { select: { id: true, drawing_part_no_version_no: true, project_code: true, order_number: true, length_mm: true, width_mm: true, weight_kg: true } },
         co: {
           select: {
-            id: true, status: true, seq: true, cut_at: true,
+            id: true, status: true, seq: true, cut_at: true, qc_100: true, qc_100_done_at: true,
             nesting: { select: { id: true, cuttingplan_number: true, quality: true, thick_mm: true, upload_id: true } },
             plate: { select: { id: true, grade: true, thick_mm: true, heat_no: true, production_lot: true } },
           },
@@ -198,6 +198,7 @@ export class KitService {
         id: t.co.id, code: coCode(t.co.id), status: t.co.status, seq: t.co.seq, cut_at: t.co.cut_at,
         nesting_id: t.co.nesting.id, cuttingplan_number: t.co.nesting.cuttingplan_number, upload_id: t.co.nesting.upload_id,
         grade: t.co.nesting.quality, thick_mm: num(t.co.nesting.thick_mm),
+        qc_100: t.co.qc_100 ?? false, qc_100_done_at: t.co.qc_100_done_at ?? null, // capability override → every part to QC
       },
       plate: t.co.plate && { ...t.co.plate, code: plateCode(t.co.plate.id), thick_mm: num(t.co.plate.thick_mm) },
       kit,
@@ -292,7 +293,7 @@ export class KitService {
     const co = await this.prisma.pp_cutting_order.findUnique({
       where: { id: coId },
       select: {
-        id: true, status: true, seq: true,
+        id: true, status: true, seq: true, qc_100: true,
         nesting: { select: { cuttingplan_number: true, quality: true, thick_mm: true, count: true } },
         plate: { select: { id: true, heat_no: true, production_lot: true } },
         tags: {
@@ -316,6 +317,7 @@ export class KitService {
         id: co.id, code: coCode(co.id), status: co.status, seq: co.seq, count: co.nesting.count ?? 1,
         cuttingplan_number: co.nesting.cuttingplan_number, grade: co.nesting.quality, thick_mm: num(co.nesting.thick_mm),
         plate_code: co.plate ? plateCode(co.plate.id) : null, heat_no: co.plate?.heat_no ?? null, production_lot: co.plate?.production_lot ?? null,
+        qc_100: co.qc_100 ?? false,
       },
       labels,
     }
