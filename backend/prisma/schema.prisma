@@ -2725,7 +2725,7 @@ model cost_element {
 
 model cost_import_batch {
   id           Int       @id @default(autoincrement())
-  kind         String    @db.VarChar(10) // ESTIMATE | BUDGET | ACTUAL | OUTPUT (Production Report, level 2) | USAGE (nesting Material usage) | PURCHASE (Material Progress)
+  kind         String    @db.VarChar(10) // ESTIMATE | BUDGET | ACTUAL | OUTPUT (Production Report, level 2) | USAGE (nesting Material usage) | PURCHASE (commitments: Oracle PR+PO or Material Progress; latest posted batch per project wins)
   file_name    String    @db.VarChar(255)
   checksum     String    @db.VarChar(64) // sha256 of the file — warns on a re-upload of the same file
   status       String    @default("STAGED") @db.VarChar(10) // STAGED | POSTED | REVERTED

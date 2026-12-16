@@ -14,6 +14,7 @@ import { parseMaterialUsage, UsageRow, usageLabel } from './material-usage-parse
 import { PlateLine, summarizePlateUsage } from './plate-usage'
 import { parseRateRegister, RateRow } from './rate-register-parser'
 import { parseMaterialProgress } from './material-progress-parser'
+import { parseOracleBudget, type OracleSummary } from './oracle-budget-parser'
 
 interface StagedOutputRow extends OutputRow { project_id: number }
 interface StagedUsageRow extends UsageRow { project_id: number }
@@ -216,17 +217,38 @@ export class CostsService {
     return { ...batch, total_amount: Number(batch.total_amount), duplicate_of: duplicate, errors: errors.slice(0, 200) }
   }
 
+  /** Supply-chain "Material Progress" workbook → STAGED PURCHASE batch for the chosen project. */
+  stageMaterialProgress(file: { originalname: string; buffer: Buffer }, projectCode: string, uid: number) {
+    return this.stagePurchase(file, projectCode, uid, code => parseMaterialProgress(file.buffer, file.originalname, code))
+  }
+
+  /** Oracle budget-control export (PR + PO) → STAGED PURCHASE batch for the chosen project; the summary rides on the response. */
+  async stageOracleBudget(file: { originalname: string; buffer: Buffer }, projectCode: string, uid: number) {
+    let summary: OracleSummary | undefined
+    const out = await this.stagePurchase(file, projectCode, uid, code => {
+      const p = parseOracleBudget(file.buffer, code)
+      summary = p.summary
+      return p
+    })
+    return { ...out, summary }
+  }
+
   /**
-   * Supply-chain "Material Progress" workbook → STAGED PURCHASE batch for the chosen project.
+   * Shared PURCHASE staging: resolve project + cost elements, build the batch, flag duplicates.
    * Blocking parser errors still create the batch (visible to the user) but post() refuses it.
    */
-  async stageMaterialProgress(file: { originalname: string; buffer: Buffer }, projectCode: string, uid: number) {
+  private async stagePurchase(
+    file: { originalname: string; buffer: Buffer },
+    projectCode: string,
+    uid: number,
+    parse: (code: string) => { rows: (Omit<ParsedCostRow, 'project_id' | 'element_id' | 'zone_id' | 'zone_code'>)[]; errors: { row: number; message: string }[]; warnings: string[] },
+  ) {
     const code = projectCode.trim().toUpperCase()
     const project = await this.prisma.project.findFirst({
       where: { project_code: { equals: code, mode: 'insensitive' } }, select: { id: true, project_code: true },
     })
     if (!project) throw new NotFoundException(`ไม่พบโครงการ ${code}`)
-    const parsed = parseMaterialProgress(file.buffer, file.originalname, project.project_code)
+    const parsed = parse(project.project_code)
     const errors = [...parsed.errors]
     const elements = new Map(
       (await this.prisma.cost_element.findMany({ where: { active: true }, select: { id: true, code: true } }))

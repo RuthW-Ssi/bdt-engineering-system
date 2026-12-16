@@ -25,3 +25,14 @@ describe('CostImportPanel project selector', () => {
     expect(projectCosts).not.toHaveBeenCalled()
   })
 })
+
+describe('CostImportPanel PURCHASE source', () => {
+  it('offers Oracle as the default source and Material Progress as the alternative', () => {
+    render(<CostImportPanel />)
+    fireEvent.change(screen.getAllByRole('combobox')[0], { target: { value: 'PURCHASE' } })
+    const source = screen.getByLabelText('ชนิดไฟล์') as HTMLSelectElement
+    expect(source.value).toBe('ORACLE')
+    expect([...source.options].map(o => o.value)).toEqual(['ORACLE', 'MATERIAL_PROGRESS'])
+    expect(screen.getAllByText('ยอดผูกพันจัดซื้อ (PO + PR)').length).toBeGreaterThan(0)
+  })
+})

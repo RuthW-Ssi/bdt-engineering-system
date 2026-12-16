@@ -427,3 +427,71 @@ describe('CostsService.stageMaterialProgress', () => {
     expect(createMany).toHaveBeenCalledTimes(1)
   })
 })
+
+describe('CostsService.stageOracleBudget', () => {
+  const HEAD = ['', 'Seq', 'Transaction Date', 'Source Type', 'Source Header Number', 'Org.', 'Cost Center', 'Work Center', 'Account Code', 'Activity Code',
+    'Budget Code', 'Item code', 'Trans Description', 'Budget Amount', 'Actual Amount', 'Vendor Name', 'Quantity', 'Unit']
+  const line = (src: string, acct: string, amt: number | null, bud: number | null = null) =>
+    [null, '1', new Date(2026, 8, 30, 12), src, '100', null, '327', '679', acct, '0X225', null, null, 'item', bud, amt, null, null, null]
+  const oBook = (rows: unknown[][]) => {
+    const wb = XLSX.utils.book_new()
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([[], [], [], [], [], [], HEAD, ...rows], { cellDates: true }), 'Budget Amount')
+    return XLSX.write(wb, { type: 'buffer', bookType: 'xlsx', cellDates: true }) as Buffer
+  }
+  function oPrisma(project: unknown, duplicate: unknown = null) {
+    const create = jest.fn(({ data }: any) => Promise.resolve({
+      id: 12, kind: data.kind, file_name: data.file_name, status: 'STAGED', row_count: data.row_count, error_count: data.error_count,
+      total_amount: data.total_amount, create_uid: data.create_uid, create_date: new Date(), posted_uid: null, posted_at: null, reverted_uid: null, reverted_at: null,
+    }))
+    const prisma: any = {
+      project: { findFirst: jest.fn().mockResolvedValue(project) },
+      cost_element: { findMany: jest.fn().mockResolvedValue([{ id: 5, code: 'MAT-STL' }, { id: 6, code: 'MAT-PLT' }]) },
+      cost_import_batch: { findFirst: jest.fn().mockResolvedValue(duplicate), create },
+    }
+    return { prisma, create }
+  }
+  const file = (buffer: Buffer) => ({ originalname: 'PR-PO-0X225.xlsx', buffer })
+  const PO = '32.PO, EXPENSE', PR = '22.PR EXPENSE'
+
+  it('unknown project → 404, nothing staged', async () => {
+    const { prisma, create } = oPrisma(null)
+    await expect(new CostsService(prisma).stageOracleBudget(file(oBook([line(PO, '56524', 10)])), '0X999', 1)).rejects.toBeInstanceOf(NotFoundException)
+    expect(create).not.toHaveBeenCalled()
+  })
+
+  it('stages PO + PR as one PURCHASE batch and returns the summary', async () => {
+    const { prisma, create } = oPrisma({ id: 1, project_code: '0X225' })
+    const out = await new CostsService(prisma).stageOracleBudget(file(oBook([
+      line(PO, '56524', 100.1), line(PR, '56515', 50.2), line('12.Budget,Exp', '56524', null, 999), line('91,GL Mnu & AR', '69337', 5),
+    ])), '0x225', 3)
+    const data = create.mock.calls[0][0].data
+    expect(data).toMatchObject({ kind: 'PURCHASE', row_count: 2, error_count: 0, total_amount: 150.3, create_uid: 3 })
+    expect(data.rows).toEqual([
+      expect.objectContaining({ project_id: 1, element_id: 5, doc_type: 'PO', source_doc: 'PO 100' }),
+      expect.objectContaining({ project_id: 1, element_id: 6, doc_type: 'PR', remark: 'PR ยังไม่ออก PO' }),
+    ])
+    expect(out).toMatchObject({ id: 12, duplicate_of: null, errors: [], summary: { budget_total: 999, gl_skipped: 1, po_total: 100.1, pr_total: 50.2 } })
+  })
+
+  it('zero matching rows → batch with a blocking error and no rows; post() refuses it', async () => {
+    const { prisma, create } = oPrisma({ id: 1, project_code: '0X226' })
+    const out = await new CostsService(prisma).stageOracleBudget(file(oBook([line(PO, '56524', 10)])), '0X226', 3)
+    expect(create.mock.calls[0][0].data).toMatchObject({ kind: 'PURCHASE', row_count: 0, rows: [] })
+    expect(create.mock.calls[0][0].data.error_count).toBeGreaterThan(0)
+    expect(out.errors[0].message).toContain('0X226')
+    const { prisma: p2 } = makePrisma(batchRow({ kind: 'PURCHASE', error_count: 1, rows: [] }))
+    await expect(new CostsService(p2).post(7, 5)).rejects.toBeInstanceOf(BadRequestException)
+  })
+
+  it('unknown account blocks staging of rows', async () => {
+    const { prisma, create } = oPrisma({ id: 1, project_code: '0X225' })
+    await new CostsService(prisma).stageOracleBudget(file(oBook([line(PO, '99999', 10), line(PO, '56524', 5)])), '0X225', 3)
+    expect(create.mock.calls[0][0].data).toMatchObject({ row_count: 0, error_count: 1 })
+  })
+
+  it('duplicate checksum is reported as duplicate_of', async () => {
+    const { prisma } = oPrisma({ id: 1, project_code: '0X225' }, { id: 4, status: 'POSTED' })
+    const out = await new CostsService(prisma).stageOracleBudget(file(oBook([line(PO, '56524', 10)])), '0X225', 3)
+    expect(out.duplicate_of).toEqual({ id: 4, status: 'POSTED' })
+  })
+})

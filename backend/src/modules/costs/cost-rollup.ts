@@ -3,8 +3,9 @@
 //   ESTIMATE / BUDGET: per project, only the latest POSTED batch of that kind
 //                      that has lines for the project counts (re-upload = new revision).
 //   ACTUAL:            every POSTED batch adds up (monthly loads).
-//   PURCHASE:          PO value from Supply Chain's Material Progress file — latest posted batch per
-//                      project wins like BUDGET (re-import replaces, revert restores the previous one).
+//   PURCHASE:          commitments from Supply Chain's Material Progress file OR the Oracle PR/PO export
+//                      (same kind) — latest posted batch per project wins like BUDGET, so an Oracle import
+//                      replaces Material Progress and vice versa, never summed (revert restores the previous).
 //                      Never part of actual cost, V4, variance, by-period or output allocation.
 //   pinned (optional): project_id → BUDGET batch id of the project's current FROZEN V1. It counts
 //                      instead of the latest BUDGET when it is posted and has lines for the
