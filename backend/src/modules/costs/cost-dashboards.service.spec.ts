@@ -144,3 +144,67 @@ describe('CostDashboardsService', () => {
     expect(bangkokToday(new Date('2026-12-15T18:30:00Z'))).toBe('2026-12-16')
   })
 })
+
+describe('CostDashboardsService.plant (D9)', () => {
+  const CC_GROUPS = [
+    { batch_id: 20, period: '2026-04' }, { batch_id: 20, period: '2026-11' }, // older posted import
+    { batch_id: 21, period: '2026-04' }, { batch_id: 21, period: '2026-11' }, // latest → counts
+    { batch_id: 19, period: '2025-12' },
+  ]
+  const CC_BATCHES = [
+    { id: 19, posted_at: d('2026-01-05'), file_name: 'cc-2025.xlsx' },
+    { id: 20, posted_at: d('2026-12-10'), file_name: 'cc-old.xlsx' },
+    { id: 21, posted_at: d('2026-12-16'), file_name: 'cc-new.xlsx' },
+  ]
+  function withCc() {
+    const m = make()
+    m.prisma.cost_center_line = {
+      groupBy: jest.fn().mockResolvedValue(CC_GROUPS),
+      findMany: jest.fn(({ where }: any) => Promise.resolve(where.batch_id === 21 ? [
+        { period: '2026-04', source: 'BUDGET', account_code: '62311', element_id: null, activity_code: '00000', project_id: null, amount: 1200 },
+        { period: '2026-11', source: 'PO', account_code: '62311', element_id: null, activity_code: '0X225', project_id: 1, amount: 120 },
+      ] : [])),
+    }
+    const plain = m.prisma.cost_import_batch.findMany
+    m.prisma.cost_import_batch.findMany = jest.fn((args: any) => (args?.select?.posted_at && !args?.select?.kind
+      ? Promise.resolve(CC_BATCHES.filter(b => args.where.id.in.includes(b.id)))
+      : plain(args)))
+    m.prisma.cost_import_batch.findUnique = jest.fn(({ where }: any) => Promise.resolve({
+      ...CC_BATCHES.find(b => b.id === where.id),
+      rows: [{ account_code: '62311', account_name: 'Energy Charge - Budget Price', as_of: '2026-12-16 14:11' }],
+    }))
+    return m
+  }
+
+  it('latest posted CCENTER batch of the latest year counts; names / as_of from its rows', async () => {
+    const { svc, prisma } = withCc()
+    const r = await svc.plant('811')
+    expect(prisma.cost_center_line.groupBy.mock.calls[0][0].where).toEqual({ cost_center: '811', batch: { status: 'POSTED', kind: 'CCENTER' } })
+    expect(prisma.cost_center_line.findMany.mock.calls[0][0].where).toEqual({ batch_id: 21, cost_center: '811' })
+    expect(r).toMatchObject({ cost_center: '811', year: '2026', as_of: '2026-12-16 14:11', batch: { id: 21, file_name: 'cc-new.xlsx' } })
+    expect(r.kpis).toMatchObject({ budget_year: 1200, used_ytd: 120, po_ytd: 120 })
+    expect(r.by_account[0]).toMatchObject({ account_code: '62311', name: 'Energy Charge - Budget Price' })
+    expect(r.by_activity.find(a => a.activity_code === '0X225')).toMatchObject({ project_code: '0X225', used: 120 })
+    expect(r.by_month.find(m => m.period === '2026-11')).toMatchObject({ output_kg: 110, charged_to_projects: 400 }) // D5 output / conversion
+  })
+
+  it('month picks the year; rate query is the approved CC811 plant absorption THB/kg', async () => {
+    const { svc, prisma } = withCc()
+    const r = await svc.plant('811', '2025-12')
+    expect(r.batch).toMatchObject({ id: 19 })
+    expect(prisma.cost_rate.findMany.mock.calls.at(-1)[0].where).toMatchObject({
+      workcenter: { equals: 'CC811', mode: 'insensitive' }, rate_type: { equals: 'plant absorption', mode: 'insensitive' },
+      uom: { equals: 'THB/kg', mode: 'insensitive' },
+    })
+    expect(r.kpis.std_rate).toBeNull()
+  })
+
+  it('no posted cost-center data → empty board with a note', async () => {
+    const m = make()
+    m.prisma.cost_center_line = { groupBy: jest.fn().mockResolvedValue([]), findMany: jest.fn() }
+    const r = await m.svc.plant('811')
+    expect(r).toMatchObject({ year: null, batch: null, months: [] })
+    expect(r.notes[0]).toContain('811')
+    expect(m.prisma.cost_center_line.findMany).not.toHaveBeenCalled()
+  })
+})

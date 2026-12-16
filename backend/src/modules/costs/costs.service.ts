@@ -15,9 +15,11 @@ import { PlateLine, summarizePlateUsage } from './plate-usage'
 import { parseRateRegister, RateRow } from './rate-register-parser'
 import { parseMaterialProgress } from './material-progress-parser'
 import { parseOracleBudget, type OracleSummary } from './oracle-budget-parser'
+import { CostCenterRow, CostCenterSummary, parseOracleCostCenter } from './oracle-cost-center-parser'
 
 interface StagedOutputRow extends OutputRow { project_id: number }
 interface StagedUsageRow extends UsageRow { project_id: number }
+export interface StagedCostCenterRow extends CostCenterRow { element_id: number | null; project_id: number | null }
 /** Counting rows carry their project and batch (the dashboards read every project at once). */
 export interface CountingOutputLine extends OutputLine { project_id: number; batch_id: number }
 export interface CountingPlate extends PlateLine { project_id: number; batch_id: number }
@@ -118,6 +120,17 @@ export class CostsService {
           data: out.map(r => ({
             batch_id: id, project_id: r.project_id, period: r.period,
             lot: r.lot.slice(0, 120), process: r.process.slice(0, 160), pcs: r.pcs, kg: r.kg,
+          })),
+        })
+        return
+      }
+      if (b.kind === 'CCENTER') {
+        const cc = b.rows as unknown as StagedCostCenterRow[]
+        await tx.cost_center_line.createMany({
+          data: cc.map(r => ({
+            batch_id: id, cost_center: r.cost_center, period: r.period, source: r.source, account_code: r.account_code,
+            element_id: r.element_id, activity_code: r.activity_code, project_id: r.project_id, work_center: r.work_center,
+            amount: r.amount, line_count: r.line_count,
           })),
         })
         return
@@ -308,6 +321,52 @@ export class CostsService {
     return {
       ...batch, total_amount: Number(batch.total_amount), duplicate_of: duplicate,
       errors: errors.slice(0, 200), warnings: parsed.warnings.slice(0, 200),
+    }
+  }
+
+  /**
+   * Oracle cost-center export (e.g. CC811) → STAGED CCENTER batch of aggregated rows (cost_center_line on post).
+   * Accounts that are not cost elements still load (element_id null) with one warning; an Activity Code that is a
+   * project code gets project_id. Bad date / amount rows block (no rows staged); zero rows → unpostable.
+   */
+  async stageCostCenter(file: { originalname: string; buffer: Buffer }, costCenter: string, uid: number) {
+    const parsed = parseOracleCostCenter(file.buffer, costCenter)
+    const [elements, projects] = await Promise.all([
+      this.prisma.cost_element.findMany({ where: { active: true }, select: { id: true, code: true } }),
+      this.prisma.project.findMany({ select: { id: true, project_code: true } }),
+    ])
+    const elementOf = new Map(elements.map(e => [e.code, e.id]))
+    const projectOf = new Map(projects.map(p => [p.project_code.toUpperCase(), p.id]))
+    const rows: StagedCostCenterRow[] = parsed.rows.map(r => ({
+      ...r, element_id: elementOf.get(r.account_code) ?? null,
+      project_id: r.activity_code ? projectOf.get(r.activity_code.toUpperCase()) ?? null : null,
+    }))
+    const unknown = [...new Set(rows.filter(r => r.element_id == null).map(r => r.account_code))].sort()
+    const warnings = [...parsed.warnings]
+    if (unknown.length) {
+      warnings.unshift(`บัญชีที่ยังไม่มีใน cost element ${unknown.length} บัญชี: ${unknown.join(', ')} — นำเข้าได้ แสดงตามเลขบัญชี`)
+    }
+    const errors = parsed.errors
+    const stagedRows = errors.length ? [] : rows
+    const checksum = createHash('sha256').update(file.buffer).digest('hex')
+    const duplicate = await this.prisma.cost_import_batch.findFirst({
+      where: { checksum, status: { in: ['STAGED', 'POSTED'] } }, select: { id: true, status: true },
+    })
+    const batch = await this.prisma.cost_import_batch.create({
+      data: {
+        kind: 'CCENTER', file_name: file.originalname.slice(0, 255), checksum,
+        row_count: stagedRows.length, error_count: errors.length,
+        total_amount: round2(stagedRows.filter(r => r.source === 'BUDGET').reduce((t, r) => t + r.amount, 0)),
+        rows: stagedRows as unknown as Prisma.InputJsonValue,
+        errors: [...errors, ...warnings.map(message => ({ row: 0, message, level: 'warn' }))] as unknown as Prisma.InputJsonValue,
+        create_uid: uid,
+      },
+      select: BATCH_LIST_SELECT,
+    })
+    const summary: CostCenterSummary = parsed.summary
+    return {
+      ...batch, total_amount: Number(batch.total_amount), duplicate_of: duplicate,
+      errors: errors.slice(0, 200), warnings: warnings.slice(0, 200), summary,
     }
   }
 

@@ -559,3 +559,77 @@ describe('CostsService.stageOracleBudget', () => {
     expect(out.duplicate_of).toEqual({ id: 4, status: 'POSTED' })
   })
 })
+
+describe('CostsService.stageCostCenter (CCENTER)', () => {
+  const HEAD = ['Transaction Date', 'Source Type', 'Cost Center', 'Work Center', 'Account Code', 'Activity Code', 'Trans Description', 'Budget Amount', 'Actual Amount', 'Vendor Name']
+  const ccBook = (rows: unknown[][]) => {
+    const wb = XLSX.utils.book_new()
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([[], HEAD, ...rows], { cellDates: true }), 'Budget Amount')
+    return XLSX.write(wb, { type: 'buffer', bookType: 'xlsx', cellDates: true }) as Buffer
+  }
+  const d = new Date(2026, 3, 1, 12)
+  function ccPrisma() {
+    const create = jest.fn(({ data }: any) => Promise.resolve({
+      id: 21, kind: data.kind, file_name: data.file_name, status: 'STAGED', row_count: data.row_count, error_count: data.error_count,
+      total_amount: data.total_amount, create_uid: data.create_uid, create_date: new Date(), posted_uid: null, posted_at: null, reverted_uid: null, reverted_at: null,
+    }))
+    const prisma: any = {
+      cost_element: { findMany: jest.fn().mockResolvedValue([{ id: 31, code: '56130' }, { id: 32, code: '67299' }]) },
+      project: { findMany: jest.fn().mockResolvedValue([{ id: 4, project_code: '0X204' }]) },
+      cost_import_batch: { findFirst: jest.fn().mockResolvedValue(null), create },
+    }
+    return { prisma, create }
+  }
+  const file = (buffer: Buffer) => ({ originalname: 'PR-PO-CC811.xlsx', buffer })
+
+  it('stages aggregated rows with element / project ids; total = budget; unknown accounts warned once', async () => {
+    const { prisma, create } = ccPrisma()
+    const out = await new CostsService(prisma).stageCostCenter(file(ccBook([
+      [d, '12.Budget,Exp', '811', '680', '56130', '0X204', 'ACC: Comsumable Usage * PRJ: 0X204', 1000, null, null],
+      [d, '12.Budget,Exp', '811', '680', '62311', '00000', 'ACC: Energy Charge * PRJ: 00000', 500, null, null],
+      [d, '32.PO, EXPENSE', '811', '680', '67299', '003M6', 'repair', null, 70, 'นายสมชาย ทดสอบ'],
+      [d, '91,GL Mnu & AR', '811', '680', '62311', '00000', 'gl', null, 9, null],
+    ])), '811', 3)
+    const data = create.mock.calls[0][0].data
+    expect(data).toMatchObject({ kind: 'CCENTER', row_count: 4, error_count: 0, total_amount: 1500, create_uid: 3 })
+    expect(data.rows.map((r: any) => [r.source, r.account_code, r.element_id, r.activity_code, r.project_id])).toEqual([
+      ['BUDGET', '56130', 31, '0X204', 4], ['BUDGET', '62311', null, '00000', null], ['PO', '67299', 32, '003M6', null], ['GL', '62311', null, '00000', null],
+    ])
+    expect(out.warnings[0]).toContain('62311')
+    expect(out.summary.totals.BUDGET).toEqual({ lines: 2, amount: 1500 })
+    expect(JSON.stringify(data)).not.toContain('สมชาย')
+  })
+
+  it('a bad amount blocks: no rows staged, post() refuses', async () => {
+    const { prisma, create } = ccPrisma()
+    const out = await new CostsService(prisma).stageCostCenter(file(ccBook([
+      [d, '32.PO, EXPENSE', '811', '680', '56130', '00000', 'x', null, 'abc', null],
+      [d, '32.PO, EXPENSE', '811', '680', '56130', '00000', 'x', null, 5, null],
+    ])), '811', 3)
+    expect(create.mock.calls[0][0].data).toMatchObject({ row_count: 0, error_count: 1, rows: [] })
+    expect(out.errors[0].row).toBe(3)
+    const { prisma: p2 } = makePrisma(batchRow({ kind: 'CCENTER', error_count: 1, rows: [] }))
+    await expect(new CostsService(p2).post(7, 5)).rejects.toBeInstanceOf(BadRequestException)
+  })
+
+  it('zero rows of the cost center → unpostable batch', async () => {
+    const { prisma, create } = ccPrisma()
+    await new CostsService(prisma).stageCostCenter(file(ccBook([[d, '32.PO, EXPENSE', '327', '680', '56130', '00000', 'x', null, 5, null]])), '811', 3)
+    expect(create.mock.calls[0][0].data).toMatchObject({ row_count: 0, rows: [] })
+    expect(create.mock.calls[0][0].data.error_count).toBeGreaterThan(0)
+  })
+
+  it('post() writes cost_center_line only, never cost_line', async () => {
+    const row = { cost_center: '811', period: '2026-04', source: 'BUDGET', account_code: '56130', account_name: 'x', activity_code: '0X204', work_center: '680', amount: 1000, line_count: 2, as_of: null, element_id: 31, project_id: 4 }
+    const { prisma, createMany } = makePrisma(batchRow({ kind: 'CCENTER', rows: [row] }))
+    const ccCreate = jest.fn().mockResolvedValue({ count: 1 })
+    const tx = { cost_import_batch: { updateMany: prisma.cost_import_batch.updateMany }, cost_center_line: { createMany: ccCreate } }
+    prisma.$transaction = jest.fn((fn: (t: unknown) => unknown) => fn(tx))
+    await new CostsService(prisma).post(7, 5)
+    expect(createMany).not.toHaveBeenCalled()
+    expect(ccCreate.mock.calls[0][0].data).toEqual([{
+      batch_id: 7, cost_center: '811', period: '2026-04', source: 'BUDGET', account_code: '56130', element_id: 31,
+      activity_code: '0X204', project_id: 4, work_center: '680', amount: 1000, line_count: 2,
+    }])
+  })
+})

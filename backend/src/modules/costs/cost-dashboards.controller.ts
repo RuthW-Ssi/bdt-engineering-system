@@ -4,7 +4,7 @@ import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard'
 import { PermissionGuard } from '../../common/guards/permission.guard'
 import { RequiresPermission } from '../../common/decorators/permission.decorator'
 import { CostDashboardsService } from './cost-dashboards.service'
-import { DashboardMonthQueryDto } from './dto/dashboards.dto'
+import { DashboardMonthQueryDto, PlantQueryDto } from './dto/dashboards.dto'
 
 // Cost dashboards D8 / D5 / D1 — read-only, costs:view.
 @ApiTags('costs')
@@ -26,6 +26,13 @@ export class CostDashboardsController {
   @ApiOperation({ summary: 'D5 production: kg per process, conversion cost and THB/kg per project and plant, plate yield' })
   production(@Query() q: DashboardMonthQueryDto) {
     return this.svc.production(q.month)
+  }
+
+  @Get('plant')
+  @RequiresPermission('costs', 'view')
+  @ApiOperation({ summary: 'D9 Bangpakong plant (cost center): budget vs PR + PO + GL by month / account / activity, output kg, THB/kg, absorption' })
+  plant(@Query() q: PlantQueryDto) {
+    return this.svc.plant(q.cost_center ?? '811', q.month)
   }
 
   @Get('portfolio')
