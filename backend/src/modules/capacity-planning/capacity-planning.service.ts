@@ -575,6 +575,8 @@ export class CapacityPlanningService {
           if (gone.count) logs.push({ entity: 'CAP_DEC', field: `${r.line_id}:${r.stage_id}:${period}.deleted`, old_value: 'row', new_value: null })
           continue
         }
+        // a manual plan-wide value replaces auto-suggested month rows of the pair (month rows beat 'ALL'); manual month rows stay
+        if (period === ALL_PERIOD) await tx.cap_decision.deleteMany({ where: { line_id: r.line_id, stage_id: r.stage_id, origin: 'AUTO', period: { not: ALL_PERIOD } } })
         await upsert(r.line_id, r.stage_id, period, r.inhouse_pct, r.vendor_id, r.note)
       }
       await this.log(tx, uid, id, logs)

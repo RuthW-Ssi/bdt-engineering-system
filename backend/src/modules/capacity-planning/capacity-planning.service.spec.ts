@@ -92,6 +92,7 @@ describe('CapacityPlanningService — DRAFT-only writes and ownership', () => {
     const kit = ups.filter((u: any) => u.line_id === 102).map((u: any) => [u.stage_id, u.inhouse_pct, u.vendor_id])
     expect(kit).toEqual([[1, 100, null], [2, 100, null], [3, 100, null], [4, 0, 7], [5, 0, 7]])
     expect(db.cap_decision.deleteMany).toHaveBeenCalledWith({ where: { line_id: 102, stage_id: 1, period: { not: 'ALL' } } })
+    expect(db.cap_decision.deleteMany).toHaveBeenCalledWith({ where: { line_id: 101, stage_id: 4, origin: 'AUTO', period: { not: 'ALL' } } })
     const log = db.cutting_plan_change.createMany.mock.calls[0][0].data
     expect(log.every((r: any) => r.entity === 'CAP_DEC' && r.entity_id === 1 && r.changed_by_uid === 5)).toBe(true)
   })
