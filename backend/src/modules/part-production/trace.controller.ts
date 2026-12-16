@@ -31,6 +31,13 @@ export class TraceController {
     return this.svc.byAssembly(assemblyId)
   }
 
+  @Get('trace/assembly-piece/:id')
+  @RequiresPermission('part-production', 'view')
+  @ApiOperation({ summary: 'Reverse trace of one assembly piece (QR): its Kit-FIT issue + paired BU piece + that BU piece\'s Kit-BU issue → tags → Cutting Orders → plates' })
+  traceAssemblyPiece(@Param('id', ParseIntPipe) id: number) {
+    return this.svc.byAssemblyPiece(id)
+  }
+
   @Get('settings/:projectId')
   @RequiresPermission('part-production', 'view')
   @ApiOperation({ summary: 'Part Production settings of a project (no row = kit gate OFF)' })

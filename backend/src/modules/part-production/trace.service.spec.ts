@@ -1,4 +1,4 @@
-import { BadRequestException } from '@nestjs/common'
+import { BadRequestException, NotFoundException } from '@nestjs/common'
 import { TraceService } from './trace.service'
 
 // In-memory tables with a tiny `where` matcher (equality, { in }, { equals, mode: insensitive }); rows carry the
@@ -44,6 +44,11 @@ function world() {
       { id: 301, status: 'ISSUED', project_id: 1, zone_id: 5, assembly_mark: 'A1', kit_issue_id: 201, location: 'FIT/WIP', done_at: new Date() },
       { id: 302, status: 'VOID', project_id: 1, zone_id: 5, assembly_mark: 'A1', kit_issue_id: 203, location: 'BU/Line', done_at: null },
     ],
+    pp_assembly_piece: [
+      { id: 501, code: 'A1/001', serial_no: 1, status: 'ACTIVE', kit_issue_id: 202, bu_piece_id: 301, zone_id: 5, assembly_mark: 'A1', project_id: 1 },
+      { id: 502, code: 'B1/001', serial_no: 1, status: 'ACTIVE', kit_issue_id: 204, bu_piece_id: null, zone_id: 5, assembly_mark: 'B1', project_id: 1 },
+      { id: 503, code: 'C1/001', serial_no: 1, status: 'ACTIVE', kit_issue_id: null, bu_piece_id: null, zone_id: 5, assembly_mark: 'C1', project_id: 1 },
+    ],
     bom_assembly: [
       { id: 40, assembly_mark: 'A1', status: 'SUPERSEDED', dispatch: { project_id: 1, zone_id: 5, zone: { code: 'Z5' } } },
       { id: 45, assembly_mark: 'a 1', status: 'ACTIVE', dispatch: { project_id: 1, zone_id: 5, zone: { code: 'Z5' } } },
@@ -69,6 +74,7 @@ function world() {
     pp_kit_issue_line: table(t.pp_kit_issue_line),
     pp_kit_issue: table(t.pp_kit_issue, i => ({ ...i, lines: t.pp_kit_issue_line.filter(l => l.issue_id === i.id) })),
     pp_bu_piece: table(t.pp_bu_piece),
+    pp_assembly_piece: table(t.pp_assembly_piece),
     bom_assembly: table(t.bom_assembly),
   }
   return new TraceService(prisma)
@@ -113,5 +119,33 @@ describe('TraceService', () => {
     expect(r.kit_issues.map(i => i.id)).toEqual([204])
     expect(r.plates.map(p => p.heat_no)).toEqual(['H-2'])
     expect(r.bu_pieces).toEqual([])
+  })
+
+  it('graph carries assembly_pieces of the issues reached (heat and assembly)', async () => {
+    const svc = world()
+    const piece = { id: 501, code: 'A1/001', serial_no: 1, status: 'ACTIVE', kit_issue_id: 202, bu_piece_id: 301, zone_id: 5, assembly_mark: 'A1' }
+    expect((await svc.byHeat({ heat_no: 'H-1' })).assembly_pieces).toEqual([piece])
+    expect((await svc.byAssembly(45)).assembly_pieces).toEqual([piece])
+  })
+
+  it('assembly piece → its Kit-FIT + paired BU piece + Kit-BU only; precision PIECE for 1 set', async () => {
+    const r = await world().byAssemblyPiece(501)
+    expect(r.assembly_piece).toMatchObject({ id: 501, code: 'A1/001', kit_issue_id: 202, bu_piece_id: 301 })
+    expect(r.trace_precision).toBe('PIECE')
+    expect(r.kit_issues.map(i => i.id)).toEqual([201, 202]) // VOID Kit-BU 203 and BU 302 are out of scope
+    expect(r.bu_pieces.map(p => p.id)).toEqual([301])
+    expect(r.tags.map(t => t.id)).toEqual([101, 102, 103])
+    expect(r.plates.map(p => p.id)).toEqual([1, 2])
+    expect(r.assembly_pieces.map(p => p.id)).toEqual([501])
+  })
+
+  it('precision is ISSUE when the Kit-FIT issue has several sets; a manual piece has an empty graph; unknown id → 404', async () => {
+    const svc = world()
+    ;(svc as any).prisma.pp_kit_issue.findMany.mockImplementationOnce(async () => [{ id: 202, stage: 'FIT', sets: 2, status: 'ISSUED', project_id: 1, zone_id: 5, assembly_mark: 'A1', bom_assembly_id: 40, issued_at: new Date(), zone: { code: 'Z5' }, lines: [] }])
+    expect((await svc.byAssemblyPiece(501)).trace_precision).toBe('ISSUE')
+    const manual = await svc.byAssemblyPiece(503)
+    expect(manual.trace_precision).toBe('PIECE')
+    expect(manual).toMatchObject({ plates: [], tags: [], kit_issues: [], bu_pieces: [] })
+    await expect(svc.byAssemblyPiece(999)).rejects.toBeInstanceOf(NotFoundException)
   })
 })
