@@ -352,6 +352,7 @@ model project {
   cutting_plans           cutting_plan_upload[]    @relation("ProjectCuttingPlans")
   cost_lines              cost_line[]
   production_outputs      production_output[]
+  material_usages         material_usage[]
   cost_aliases            project_alias[]
 }
 
@@ -2715,7 +2716,7 @@ model cost_element {
 
 model cost_import_batch {
   id           Int       @id @default(autoincrement())
-  kind         String    @db.VarChar(10) // ESTIMATE | BUDGET | ACTUAL | OUTPUT (Production Report, level 2)
+  kind         String    @db.VarChar(10) // ESTIMATE | BUDGET | ACTUAL | OUTPUT (Production Report, level 2) | USAGE (nesting Material usage)
   file_name    String    @db.VarChar(255)
   checksum     String    @db.VarChar(64) // sha256 of the file — warns on a re-upload of the same file
   status       String    @default("STAGED") @db.VarChar(10) // STAGED | POSTED | REVERTED
@@ -2733,6 +2734,7 @@ model cost_import_batch {
 
   lines   cost_line[]
   outputs production_output[]
+  usages  material_usage[]
 
   @@index([kind, status])
 }
@@ -2777,6 +2779,37 @@ model production_output {
   kg         Decimal           @default(0) @db.Decimal(16, 3)
 
   @@index([project_id, period])
+  @@index([batch_id])
+}
+
+// Steel plate actually consumed per nest, from the nesting team's "Material usage"
+// workbooks (sheet DataTable). V4 (actual plate) vs V3 (cost sheet loss allowance).
+// One row per physical plate; the latest POSTED batch holding a plate_id wins.
+model material_usage {
+  id           Int               @id @default(autoincrement())
+  batch_id     Int
+  batch        cost_import_batch @relation(fields: [batch_id], references: [id], onDelete: Cascade)
+  project_id   Int
+  project      project           @relation(fields: [project_id], references: [id])
+  label        String            @db.VarChar(255) // file name without prefix / extension
+  period       String?           @db.VarChar(7) // YYYY-MM from the file name date
+  lot          String?           @db.VarChar(40)
+  cutting_plan String            @db.VarChar(100)
+  plate_id     String            @db.VarChar(40)
+  source_ref   String?           @db.VarChar(60) // stock source: coil / plate id, "BIF", "offcut"
+  nc_file      String?           @db.VarChar(60)
+  quality      String?           @db.VarChar(40)
+  thickness_mm Decimal?          @db.Decimal(8, 2)
+  width_mm     Decimal?          @db.Decimal(10, 2)
+  length_mm    Decimal?          @db.Decimal(10, 2)
+  plate_kg     Decimal           @default(0) @db.Decimal(14, 3)
+  gross_kg     Decimal           @default(0) @db.Decimal(14, 3)
+  net_kg       Decimal           @default(0) @db.Decimal(14, 3)
+  scrap_kg     Decimal           @default(0) @db.Decimal(14, 3)
+  loss_kg      Decimal           @default(0) @db.Decimal(14, 3)
+  offcut_m     Decimal           @default(0) @db.Decimal(12, 3)
+
+  @@index([project_id])
   @@index([batch_id])
 }
 

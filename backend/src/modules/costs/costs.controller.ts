@@ -1,8 +1,8 @@
 import {
   BadRequestException, Body, Controller, Delete, Get, Param, ParseIntPipe, Post, Query, Res,
-  UploadedFile, UseGuards, UseInterceptors,
+  UploadedFile, UploadedFiles, UseGuards, UseInterceptors,
 } from '@nestjs/common'
-import { FileInterceptor } from '@nestjs/platform-express'
+import { FileInterceptor, FilesInterceptor } from '@nestjs/platform-express'
 import { ApiBearerAuth, ApiConsumes, ApiOperation, ApiTags } from '@nestjs/swagger'
 import { memoryStorage } from 'multer'
 import type { Response } from 'express'
@@ -16,6 +16,7 @@ import { UploadCostImportDto } from './dto/upload-cost-import.dto'
 import { CreateAliasDto, ProjectCostQueryDto } from './dto/output.dto'
 
 const MAX_SIZE = 10 * 1024 * 1024
+const MAX_USAGE_FILES = 60
 
 // Project costing level 1 (UAP2026 PJ 1.1.12) — Excel import of estimate /
 // budget / actual cost per project (zone optional) and the project cost report.
@@ -67,6 +68,18 @@ export class CostsController {
     if (!file) throw new BadRequestException('file is required')
     if (!/\.xlsx?$/i.test(file.originalname)) throw new BadRequestException('รับเฉพาะ .xlsx หรือ .xls')
     return this.svc.stageOutput(file, user.sub)
+  }
+
+  @Post('usage-imports')
+  @RequiresPermission('costs', 'create')
+  @ApiOperation({ summary: 'Upload nesting "Material usage" workbooks (.xlsm, up to 60) → STAGED USAGE batch (plate net / gross per nest)' })
+  @ApiConsumes('multipart/form-data')
+  @UseInterceptors(FilesInterceptor('files', MAX_USAGE_FILES, { storage: memoryStorage(), limits: { fileSize: MAX_SIZE, files: MAX_USAGE_FILES } }))
+  uploadUsage(@CurrentUser() user: JwtPayload, @UploadedFiles() files?: { originalname: string; buffer: Buffer }[]) {
+    if (!files?.length) throw new BadRequestException('files is required')
+    const bad = files.find(f => !/\.xls[xm]?$/i.test(f.originalname))
+    if (bad) throw new BadRequestException(`รับเฉพาะ .xlsm / .xlsx — ${bad.originalname}`)
+    return this.svc.stageUsage(files, user.sub)
   }
 
   @Get('aliases')
@@ -127,8 +140,8 @@ export class CostsController {
 
   @Get('projects/:code')
   @RequiresPermission('costs', 'view')
-  @ApiOperation({ summary: 'One project: by cost element, actual by zone and by month, batches' })
+  @ApiOperation({ summary: 'One project: by cost element, actual by zone and by month, output, plate usage, batches' })
   project(@Param('code') code: string, @Query() q: ProjectCostQueryDto) {
-    return this.svc.projectDetail(code, q.basis)
+    return this.svc.projectDetail(code, q.basis, q.plan_loss)
   }
 }

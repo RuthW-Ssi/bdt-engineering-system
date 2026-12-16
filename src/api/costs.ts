@@ -2,7 +2,7 @@ import { apiClient } from './client'
 
 // Project costing level 1 (UAP2026 PJ 1.1.12) — see backend/src/modules/costs.
 export type CostKind = 'ESTIMATE' | 'BUDGET' | 'ACTUAL'
-export type BatchKind = CostKind | 'OUTPUT'
+export type BatchKind = CostKind | 'OUTPUT' | 'USAGE'
 export type BatchStatus = 'STAGED' | 'POSTED' | 'REVERTED'
 
 export interface CostElement { id: number; code: string; name: string; category: string; is_erection: boolean }
@@ -48,6 +48,21 @@ export interface ProjectCostDetail {
   actual_by_period: { period: string; actual: number }[]
   batches: CostBatch[]
   output: ProjectOutput
+  plate_usage: PlateUsage
+}
+
+/** Steel plate V4 (nesting Material usage) vs V3 (cost sheet loss allowance). */
+export interface PlateTotals {
+  plates: number; plate_kg: number; gross_kg: number; net_kg: number; scrap_kg: number; loss_kg: number
+  remnant_kg: number; yield_pct: number | null; planned_kg: number; variance_kg: number; variance_thb: number | null
+}
+export interface PlateUsage {
+  plan_loss_pct: number
+  price_thb_per_kg: number | null
+  total: PlateTotals
+  by_lot: (PlateTotals & { lot: string })[]
+  by_thickness: (PlateTotals & { grade: string; thickness_mm: number })[]
+  by_file: (PlateTotals & { label: string; lot: string | null; period: string | null })[]
 }
 
 /** Level 2 draft: production output + actual cost spread over lots by the basis process weight. */
@@ -66,8 +81,16 @@ export interface ProjectAlias { id: number; alias: string; project: { project_co
 export const getCostElements = () => apiClient.get<CostElement[]>('/costs/elements').then(r => r.data)
 export const getCostBatches = () => apiClient.get<CostBatch[]>('/costs/imports').then(r => r.data)
 export const getProjectCosts = () => apiClient.get<ProjectCostRow[]>('/costs/projects').then(r => r.data)
-export const getProjectCost = (code: string, basis?: string) =>
-  apiClient.get<ProjectCostDetail>(`/costs/projects/${encodeURIComponent(code)}`, { params: basis ? { basis } : undefined }).then(r => r.data)
+export const getProjectCost = (code: string, basis?: string, planLoss?: number) =>
+  apiClient.get<ProjectCostDetail>(`/costs/projects/${encodeURIComponent(code)}`, {
+    params: { ...(basis ? { basis } : {}), ...(planLoss != null ? { plan_loss: planLoss } : {}) },
+  }).then(r => r.data)
+
+export function uploadUsageFiles(files: File[]): Promise<StagedBatch> {
+  const form = new FormData()
+  for (const f of files) form.append('files', f)
+  return apiClient.post('/costs/usage-imports', form, { headers: { 'Content-Type': 'multipart/form-data' } }).then(r => r.data)
+}
 
 export function uploadOutputFile(file: File): Promise<StagedBatch> {
   const form = new FormData()

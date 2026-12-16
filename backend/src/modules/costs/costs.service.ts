@@ -7,8 +7,15 @@ import { buildCostTemplate, CostLookups, parseCostWorkbook, ParsedCostRow } from
 import { BatchInfo, CostKind, emptyTotals, KindTotals, LineGroup, rollup, round2 } from './cost-rollup'
 import { OutputRow, parseProductionReport } from './production-report-parser'
 import { allocateByOutput, OutputLine } from './output-allocation'
+import { parseMaterialUsage, UsageRow, usageLabel } from './material-usage-parser'
+import { PlateLine, summarizePlateUsage } from './plate-usage'
 
 interface StagedOutputRow extends OutputRow { project_id: number }
+interface StagedUsageRow extends UsageRow { project_id: number }
+
+/** Cost sheet allowance for plate (0X225 cost sheet: yield 0.92 → loss 8 %). Decided at UAT. */
+export const DEFAULT_PLATE_LOSS_PCT = 8
+const PLATE_ELEMENT = 'MAT-PLT'
 
 const REVENUE = 'REVENUE'
 const BATCH_LIST_SELECT = {
@@ -93,6 +100,18 @@ export class CostsService {
           data: out.map(r => ({
             batch_id: id, project_id: r.project_id, period: r.period,
             lot: r.lot.slice(0, 120), process: r.process.slice(0, 160), pcs: r.pcs, kg: r.kg,
+          })),
+        })
+        return
+      }
+      if (b.kind === 'USAGE') {
+        const usage = b.rows as unknown as StagedUsageRow[]
+        await tx.material_usage.createMany({
+          data: usage.map(r => ({
+            batch_id: id, project_id: r.project_id, label: r.label.slice(0, 255), period: r.period, lot: r.lot?.slice(0, 40) ?? null,
+            cutting_plan: r.cutting_plan.slice(0, 100), plate_id: r.plate_id.slice(0, 40), source_ref: r.source_ref?.slice(0, 60) ?? null, nc_file: r.nc_file?.slice(0, 60) ?? null,
+            quality: r.quality?.slice(0, 40) ?? null, thickness_mm: r.thickness_mm, width_mm: r.width_mm, length_mm: r.length_mm,
+            plate_kg: r.plate_kg, gross_kg: r.gross_kg, net_kg: r.net_kg, scrap_kg: r.scrap_kg, loss_kg: r.loss_kg, offcut_m: r.offcut_m,
           })),
         })
         return
@@ -214,6 +233,99 @@ export class CostsService {
     return { id }
   }
 
+  // ── Steel plate usage from nesting "Material usage" workbooks ─────────
+
+  /** Several Material usage files → one STAGED USAGE batch. Unknown project codes are skipped with a warning. */
+  async stageUsage(files: { originalname: string; buffer: Buffer }[], uid: number) {
+    const projects = await this.prisma.project.findMany({ select: { id: true, project_code: true } })
+    const byCode = new Map(projects.map(p => [p.project_code.toUpperCase(), p.id]))
+    const rows: StagedUsageRow[] = []
+    const warnings: { row: number; message: string; level: 'warn' }[] = []
+    const seen = new Set<string>()
+    const unknown = new Map<string, number>()
+    for (const f of files) {
+      let parsed: ReturnType<typeof parseMaterialUsage>
+      try {
+        parsed = parseMaterialUsage(f.originalname, f.buffer)
+      } catch {
+        warnings.push({ row: 0, level: 'warn', message: `${f.originalname}: อ่านไฟล์ไม่ได้ — ข้าม` })
+        continue
+      }
+      warnings.push(...parsed.warnings.map(message => ({ row: 0, message, level: 'warn' as const })))
+      for (const r of parsed.rows) {
+        const projectId = byCode.get(r.project_code)
+        if (projectId === undefined) { unknown.set(r.project_code, (unknown.get(r.project_code) ?? 0) + 1); continue }
+        if (seen.has(r.plate_id)) {
+          warnings.push({ row: 0, level: 'warn', message: `${f.originalname}: แผ่น ${r.plate_id} ซ้ำกับไฟล์ก่อนหน้าในชุดนี้ — ใช้ของไฟล์แรก` })
+          continue
+        }
+        seen.add(r.plate_id)
+        rows.push({ ...r, project_id: projectId })
+      }
+    }
+    for (const [code, n] of unknown) {
+      warnings.push({ row: 0, level: 'warn', message: `ไม่มีโครงการ ${code} ในระบบ (${n} แผ่น) — ข้ามไว้ · สร้างโครงการแล้วอัปโหลดใหม่` })
+    }
+    const fileName = files.length === 1 ? files[0].originalname : `${files.length} ไฟล์ Material usage: ${files.map(f => usageLabel(f.originalname).slice(0, 40)).join(', ')}`
+    const checksum = createHash('sha256')
+    for (const f of [...files].sort((a, b) => a.originalname.localeCompare(b.originalname))) checksum.update(f.buffer)
+    const digest = checksum.digest('hex')
+    const duplicate = await this.prisma.cost_import_batch.findFirst({
+      where: { checksum: digest, status: { in: ['STAGED', 'POSTED'] } }, select: { id: true, status: true },
+    })
+    const errors = rows.length ? warnings : [{ row: 0, message: 'ไม่มีแผ่นเหล็กที่จับคู่โครงการได้' }, ...warnings]
+    const batch = await this.prisma.cost_import_batch.create({
+      data: {
+        kind: 'USAGE', file_name: fileName.slice(0, 255), checksum: digest,
+        row_count: rows.length, error_count: rows.length ? 0 : 1, total_amount: round2(rows.reduce((s, r) => s + r.gross_kg, 0)),
+        rows: rows as unknown as Prisma.InputJsonValue, errors: errors as unknown as Prisma.InputJsonValue, create_uid: uid,
+      },
+      select: BATCH_LIST_SELECT,
+    })
+    return { ...batch, total_amount: Number(batch.total_amount), duplicate_of: duplicate, errors: errors.slice(0, 200) }
+  }
+
+  /** Plates that count: per plate_id, the latest POSTED USAGE batch. */
+  private async projectPlates(projectId: number): Promise<PlateLine[]> {
+    const rows = await this.prisma.material_usage.findMany({
+      where: { project_id: projectId, batch: { status: 'POSTED' } },
+      orderBy: { batch_id: 'desc' },
+    })
+    const seen = new Set<string>()
+    const out: PlateLine[] = []
+    for (const r of rows) {
+      if (seen.has(r.plate_id)) continue
+      seen.add(r.plate_id)
+      out.push({
+        label: r.label, lot: r.lot, period: r.period, quality: r.quality,
+        thickness_mm: r.thickness_mm == null ? null : Number(r.thickness_mm),
+        plate_kg: Number(r.plate_kg), gross_kg: Number(r.gross_kg), net_kg: Number(r.net_kg),
+        scrap_kg: Number(r.scrap_kg), loss_kg: Number(r.loss_kg),
+      })
+    }
+    return out
+  }
+
+  /** THB/kg of plate in the project's latest posted budget (MAT-PLT lines that carry kg). */
+  // ponytail: one average price for every grade (stainless 304 is far dearer), upgrade = price per grade/thickness from cost_rate or the cost sheet
+  private async budgetPlatePrice(projectId: number, batches: { id: number; kind: string; posted_at: Date | null }[]): Promise<number | null> {
+    const budget = batches.filter(b => b.kind === 'BUDGET').map(b => b.id)
+    if (!budget.length) return null
+    const lines = await this.prisma.cost_line.findMany({
+      where: { project_id: projectId, batch_id: { in: budget }, element: { code: PLATE_ELEMENT } },
+      select: { batch_id: true, qty: true, uom: true, amount: true },
+    })
+    const latest = Math.max(...lines.map(l => l.batch_id))
+    let kg = 0
+    let thb = 0
+    for (const l of lines) {
+      if (l.batch_id !== latest || !l.qty || !/^(kg|กก)/i.test(l.uom ?? '')) continue
+      kg += Number(l.qty)
+      thb += Number(l.amount)
+    }
+    return kg > 0 ? thb / kg : null
+  }
+
   /** Output rows that count: per period, the latest POSTED OUTPUT batch that has rows for the project. */
   private async projectOutput(projectId: number): Promise<OutputLine[]> {
     const rows = await this.prisma.production_output.findMany({
@@ -299,7 +411,7 @@ export class CostsService {
       .sort((a, b) => a.project_code.localeCompare(b.project_code))
   }
 
-  async projectDetail(code: string, basis?: string) {
+  async projectDetail(code: string, basis?: string, planLossPct = DEFAULT_PLATE_LOSS_PCT) {
     const project = await this.prisma.project.findUnique({ where: { project_code: code }, select: { id: true, project_code: true, name: true, state: true } })
     if (!project) throw new NotFoundException(`ไม่พบโครงการ ${code}`)
     const { tree, batches, lineGroups, elements } = await this.postedRollup(project.id)
@@ -330,17 +442,26 @@ export class CostsService {
     ])
     const zoneById = new Map(zones.map(z => [z.id, z]))
     const touching = new Set(lineGroups.map(g => g.batch_id))
+    const usageBatches = await this.prisma.material_usage.findMany({
+      where: { project_id: project.id, batch: { status: 'POSTED' } }, distinct: ['batch_id'], select: { batch_id: true },
+    })
+    for (const u of usageBatches) touching.add(u.batch_id)
     const projectBatches = await this.prisma.cost_import_batch.findMany({
       where: { id: { in: [...touching] } }, orderBy: { id: 'desc' }, select: BATCH_LIST_SELECT,
     })
 
     const actualByPeriod = periodGroups.map(g => ({ period: g.period, actual: round2(Number(g._sum.amount ?? 0)) }))
     const output = allocateByOutput(await this.projectOutput(project.id), actualByPeriod, basis)
+    const [plates, platePrice] = await Promise.all([
+      this.projectPlates(project.id),
+      this.budgetPlatePrice(project.id, batches.filter(b => touching.has(b.id))),
+    ])
 
     return {
       project,
       summary: CostsService.summarize(perEl, revenueIds, kg),
       output,
+      plate_usage: summarizePlateUsage(plates, planLossPct, platePrice),
       by_element: byElement,
       actual_by_zone: zoneGroups.map(g => ({
         zone_id: g.zone_id,
