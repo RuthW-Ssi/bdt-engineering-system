@@ -351,6 +351,9 @@ model project {
   part_mos                manufacturing_order[]    @relation("ProjectPartMos")
   cutting_plans           cutting_plan_upload[]    @relation("ProjectCuttingPlans")
   cost_lines              cost_line[]
+  production_outputs      production_output[]
+  material_usages         material_usage[]
+  cost_aliases            project_alias[]
 }
 
 // ── 🟥 Project Zone (erection sequence — F23 / PD-37) ──────────
@@ -2713,7 +2716,7 @@ model cost_element {
 
 model cost_import_batch {
   id           Int       @id @default(autoincrement())
-  kind         String    @db.VarChar(10) // ESTIMATE | BUDGET | ACTUAL
+  kind         String    @db.VarChar(10) // ESTIMATE | BUDGET | ACTUAL | OUTPUT (Production Report, level 2) | USAGE (nesting Material usage)
   file_name    String    @db.VarChar(255)
   checksum     String    @db.VarChar(64) // sha256 of the file — warns on a re-upload of the same file
   status       String    @default("STAGED") @db.VarChar(10) // STAGED | POSTED | REVERTED
@@ -2729,7 +2732,9 @@ model cost_import_batch {
   reverted_uid Int?
   reverted_at  DateTime? @db.Timestamptz
 
-  lines cost_line[]
+  lines   cost_line[]
+  outputs production_output[]
+  usages  material_usage[]
 
   @@index([kind, status])
 }
@@ -2755,4 +2760,65 @@ model cost_line {
 
   @@index([project_id])
   @@index([batch_id])
+}
+
+// ── Project costing level 2 draft (2026-12-15): production output from the
+// plant's monthly Production Report (kg / pcs per process, project, lot).
+// Used for THB/kg per month and to spread a project's actual cost over lots.
+// Per (project, period) the latest POSTED OUTPUT batch that has rows wins.
+model production_output {
+  id         Int               @id @default(autoincrement())
+  batch_id   Int
+  batch      cost_import_batch @relation(fields: [batch_id], references: [id], onDelete: Cascade)
+  project_id Int
+  project    project           @relation(fields: [project_id], references: [id])
+  period     String            @db.VarChar(7) // YYYY-MM
+  lot        String            @db.VarChar(120) // lot / zone text as written in the report
+  process    String            @db.VarChar(160)
+  pcs        Decimal           @default(0) @db.Decimal(14, 3)
+  kg         Decimal           @default(0) @db.Decimal(16, 3)
+
+  @@index([project_id, period])
+  @@index([batch_id])
+}
+
+// Steel plate actually consumed per nest, from the nesting team's "Material usage"
+// workbooks (sheet DataTable). V4 (actual plate) vs V3 (cost sheet loss allowance).
+// One row per physical plate; the latest POSTED batch holding a plate_id wins.
+model material_usage {
+  id           Int               @id @default(autoincrement())
+  batch_id     Int
+  batch        cost_import_batch @relation(fields: [batch_id], references: [id], onDelete: Cascade)
+  project_id   Int
+  project      project           @relation(fields: [project_id], references: [id])
+  label        String            @db.VarChar(255) // file name without prefix / extension
+  period       String?           @db.VarChar(7) // YYYY-MM from the file name date
+  lot          String?           @db.VarChar(40)
+  cutting_plan String            @db.VarChar(100)
+  plate_id     String            @db.VarChar(40)
+  source_ref   String?           @db.VarChar(60) // stock source: coil / plate id, "BIF", "offcut"
+  nc_file      String?           @db.VarChar(60)
+  quality      String?           @db.VarChar(40)
+  thickness_mm Decimal?          @db.Decimal(8, 2)
+  width_mm     Decimal?          @db.Decimal(10, 2)
+  length_mm    Decimal?          @db.Decimal(10, 2)
+  plate_kg     Decimal           @default(0) @db.Decimal(14, 3)
+  gross_kg     Decimal           @default(0) @db.Decimal(14, 3)
+  net_kg       Decimal           @default(0) @db.Decimal(14, 3)
+  scrap_kg     Decimal           @default(0) @db.Decimal(14, 3)
+  loss_kg      Decimal           @default(0) @db.Decimal(14, 3)
+  offcut_m     Decimal           @default(0) @db.Decimal(12, 3)
+
+  @@index([project_id])
+  @@index([batch_id])
+}
+
+// Name used in plant / accounting files → project ("Celestica" → 0X224).
+model project_alias {
+  id          Int      @id @default(autoincrement())
+  alias       String   @unique @db.VarChar(120) // stored trimmed + lower-case
+  project_id  Int
+  project     project  @relation(fields: [project_id], references: [id], onDelete: Cascade)
+  create_uid  Int
+  create_date DateTime @default(now()) @db.Timestamptz
 }
