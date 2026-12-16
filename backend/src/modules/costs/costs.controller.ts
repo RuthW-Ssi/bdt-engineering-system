@@ -13,6 +13,7 @@ import { CurrentUser } from '../../common/decorators/current-user.decorator'
 import { JwtPayload } from '../auth/auth.service'
 import { CostsService } from './costs.service'
 import { MaterialProgressImportDto } from './dto/material-progress-import.dto'
+import { OracleBudgetImportDto } from './dto/oracle-budget-import.dto'
 import { UploadCostImportDto } from './dto/upload-cost-import.dto'
 import { CreateAliasDto, ProjectCostQueryDto } from './dto/output.dto'
 import { FreezeV1Dto, UnfreezeV1Dto, VersionsQueryDto } from './dto/versions.dto'
@@ -97,6 +98,21 @@ export class CostsController {
     if (!file) throw new BadRequestException('file is required')
     if (!/\.xls[xm]$/i.test(file.originalname)) throw new BadRequestException('รับเฉพาะ .xlsx หรือ .xlsm')
     return this.svc.stageMaterialProgress(file, dto.project_code, user.sub)
+  }
+
+  @Post('oracle-budget-imports')
+  @RequiresPermission('costs', 'create')
+  @ApiOperation({ summary: 'Upload an Oracle budget-control (PR/PO) workbook for one project → STAGED PURCHASE batch (commitments, not actual)' })
+  @ApiConsumes('multipart/form-data')
+  @UseInterceptors(FileInterceptor('file', { storage: memoryStorage(), limits: { fileSize: MAX_SIZE } }))
+  uploadOracleBudget(
+    @Body() dto: OracleBudgetImportDto,
+    @CurrentUser() user: JwtPayload,
+    @UploadedFile() file?: { originalname: string; buffer: Buffer },
+  ) {
+    if (!file) throw new BadRequestException('file is required')
+    if (!/\.xls[xm]$/i.test(file.originalname)) throw new BadRequestException('รับเฉพาะ .xlsx หรือ .xlsm')
+    return this.svc.stageOracleBudget(file, dto.project_code, user.sub)
   }
 
   @Get('aliases')

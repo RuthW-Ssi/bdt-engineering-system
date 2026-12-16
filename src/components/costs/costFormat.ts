@@ -14,7 +14,7 @@ export const varianceColor = (v: number) => (v > 0 ? '#C8202A' : v < 0 ? '#1E7F4
 /** Variance colour: incomplete actuals never go green; over budget stays red. */
 export const varianceColorFor = (v: number, complete: boolean) => (complete ? varianceColor(v) : v > 0 ? '#C8202A' : '#555')
 
-export const KIND_LABEL: Record<string, string> = { ESTIMATE: 'ประมาณการ', BUDGET: 'งบประมาณ', ACTUAL: 'ต้นทุนจริง', PURCHASE: 'ยอดสั่งซื้อวัสดุ (Material Progress)', OUTPUT: 'ผลผลิต (Production Report)', USAGE: 'เหล็กแผ่นที่ใช้ (Material usage)' }
+export const KIND_LABEL: Record<string, string> = { ESTIMATE: 'ประมาณการ', BUDGET: 'งบประมาณ', ACTUAL: 'ต้นทุนจริง', PURCHASE: 'ยอดผูกพันจัดซื้อ (PO + PR)', OUTPUT: 'ผลผลิต (Production Report)', USAGE: 'เหล็กแผ่นที่ใช้ (Material usage)' }
 export const STATUS_STYLE: Record<string, { bg: string; fg: string; label: string }> = {
   STAGED: { bg: '#FFF4E0', fg: '#A15C00', label: 'รอ post' },
   POSTED: { bg: '#E6F4EC', fg: '#1E7F4F', label: 'posted' },

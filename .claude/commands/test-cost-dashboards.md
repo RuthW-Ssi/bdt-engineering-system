@@ -187,3 +187,4 @@ Source of budgets: `costing/budget-v1-0X225-from-cost-sheet.xlsx`. Thresholds (g
   `has_dates` is false and the check only asserts the KPIs are null.
 - The month must exist in the data; `--month 2026-11` is the reference month.
 - After editing a dashboard component, also rerun the Vitest suites and tsc (step 4 of section 2).
+- PURCHASE (D4, purchase KPIs) can now come from the Oracle PR/PO import (`/test-cost-oracle-commitments`) instead of Material Progress; the latest posted batch per project wins, so after an Oracle import the D4 PO figures and `has_dates` change (PR lines have no PO date). Compare against an Oracle-based report, not the Material Progress numbers above.

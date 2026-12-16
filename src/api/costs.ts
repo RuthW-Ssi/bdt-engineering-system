@@ -105,6 +105,9 @@ export const getProjectCost = (code: string, basis?: string, planLoss?: number) 
     params: { ...(basis ? { basis } : {}), ...(planLoss != null ? { plan_loss: planLoss } : {}) },
   }).then(r => r.data)
 
+/** Which file a PURCHASE upload is: Oracle PR/PO export (default) or Supply Chain Material Progress. */
+export type PurchaseSource = 'ORACLE' | 'MATERIAL_PROGRESS'
+
 export function uploadUsageFiles(files: File[]): Promise<StagedBatch> {
   const form = new FormData()
   for (const f of files) form.append('files', f)
@@ -121,6 +124,12 @@ export function uploadMaterialProgress(projectCode: string, file: File): Promise
   form.append('project_code', projectCode)
   form.append('file', file)
   return apiClient.post('/costs/material-progress-imports', form, { headers: { 'Content-Type': 'multipart/form-data' } }).then(r => r.data)
+}
+export function uploadOracleBudget(projectCode: string, file: File): Promise<StagedBatch> {
+  const form = new FormData()
+  form.append('project_code', projectCode)
+  form.append('file', file)
+  return apiClient.post('/costs/oracle-budget-imports', form, { headers: { 'Content-Type': 'multipart/form-data' } }).then(r => r.data)
 }
 export const getAliases = () => apiClient.get<ProjectAlias[]>('/costs/aliases').then(r => r.data)
 export const addAlias = (alias: string, project_code: string) =>

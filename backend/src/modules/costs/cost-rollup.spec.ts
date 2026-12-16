@@ -66,7 +66,7 @@ describe('rollup with a pinned BUDGET batch (frozen V1)', () => {
   })
 })
 
-describe('rollup — PURCHASE (Material Progress PO value)', () => {
+describe('rollup — PURCHASE (Material Progress or Oracle PR/PO commitments; latest batch replaces)', () => {
   const batches = [
     { id: 1, kind: 'PURCHASE', posted_at: d('2026-12-01') },
     { id: 2, kind: 'PURCHASE', posted_at: d('2026-12-10') }, // re-import of the same project

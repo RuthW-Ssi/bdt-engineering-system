@@ -56,7 +56,7 @@ describe('D4Material', () => {
     h.cost = { data: detail(), isLoading: false, error: null }
     h.buys = { data: purchases({ has_dates: false, items: [], kpis: { items: 3, late_items: null, late_amount: null, on_time_pct: null, pr_stuck: null, lead_days: null } }), isLoading: false, error: null }
     view()
-    expect(screen.getByText('นำเข้าไฟล์ Material Progress ใหม่เพื่อดูวันที่')).toBeInTheDocument()
+    expect(screen.getByText('ไฟล์นี้ไม่มีวันส่งของ: นำเข้า Material Progress เพื่อดูวันที่')).toBeInTheDocument()
     expect(screen.queryByText('H-beam')).toBeNull()
   })
 })

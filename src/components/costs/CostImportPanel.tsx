@@ -1,7 +1,7 @@
 import { useRef, useState } from 'react'
 import { Download, Upload, Loader2, CheckCircle2, Undo2 } from 'lucide-react'
 import { toast } from 'sonner'
-import { downloadCostTemplate, type BatchKind, type StagedBatch } from '../../api/costs'
+import { downloadCostTemplate, type BatchKind, type PurchaseSource, type StagedBatch } from '../../api/costs'
 import { useCostBatches, usePostCostBatch, useRevertCostBatch, useUploadCostFile } from '../../hooks/useCosts'
 import { useAllProjects } from '../../hooks/useProjects'
 import { usePermission } from '../../hooks/usePermission'
@@ -25,12 +25,13 @@ export function CostImportPanel() {
   const { data: batches } = useCostBatches()
   const { data: projects } = useAllProjects()
   const [projectCode, setProjectCode] = useState('')
+  const [source, setSource] = useState<PurchaseSource>('ORACLE')
 
   async function onFiles(list: FileList | null) {
     const files = Array.from(list ?? [])
     if (!files.length) return
     try {
-      setStaged(await upload.mutateAsync({ kind, files, projectCode }))
+      setStaged(await upload.mutateAsync({ kind, files, projectCode, source }))
     } catch (e) {
       toast.error(getErrorMessage(e, 'อัปโหลดไม่สำเร็จ'))
     } finally {
@@ -69,7 +70,7 @@ export function CostImportPanel() {
       <div style={card}>
         <div style={{ fontSize: 14, fontWeight: 600, marginBottom: 4 }}>นำเข้าต้นทุนจาก Excel</div>
         <div style={{ fontSize: 12, color: '#8E8E8E', marginBottom: 12 }}>
-          ประมาณการ / งบประมาณ: อัปโหลดใหม่ = แทนฉบับเดิมของโครงการนั้น · ต้นทุนจริง: แต่ละไฟล์บวกสะสม (เช่น โหลดรายเดือน) · ผลผลิต: ใช้ไฟล์ Production Report ของโรงงานได้เลย อัปโหลดใหม่ = แทนเดือนเดิม · ยอดสั่งซื้อวัสดุ: เลือกโครงการแล้วอัปโหลดไฟล์ Material Progress (.xlsx/.xlsm) ของฝ่าย Supply Chain — เป็นยอดสั่งซื้อ ไม่ใช่ต้นทุนจริง อัปโหลดใหม่ = แทนฉบับเดิมของโครงการนั้น · เหล็กแผ่นที่ใช้: เลือกไฟล์ Material usage (.xlsm) จาก nesting ได้หลายไฟล์พร้อมกัน แผ่นเดิมอัปโหลดซ้ำ = ใช้ฉบับล่าสุด
+          ประมาณการ / งบประมาณ: อัปโหลดใหม่ = แทนฉบับเดิมของโครงการนั้น · ต้นทุนจริง: แต่ละไฟล์บวกสะสม (เช่น โหลดรายเดือน) · ผลผลิต: ใช้ไฟล์ Production Report ของโรงงานได้เลย อัปโหลดใหม่ = แทนเดือนเดิม · ยอดผูกพันจัดซื้อ: เลือกโครงการ แล้วอัปโหลดไฟล์ Oracle Budget Amount (PR + PO) หรือไฟล์ Material Progress (.xlsx/.xlsm) ของฝ่าย Supply Chain — เป็นยอดผูกพัน ไม่ใช่ต้นทุนจริง อัปโหลดใหม่ (ไม่ว่าไฟล์ชนิดไหน) = แทนฉบับเดิมของโครงการนั้น · เหล็กแผ่นที่ใช้: เลือกไฟล์ Material usage (.xlsm) จาก nesting ได้หลายไฟล์พร้อมกัน แผ่นเดิมอัปโหลดซ้ำ = ใช้ฉบับล่าสุด
         </div>
         <div className="flex items-center" style={{ gap: 8, flexWrap: 'wrap' }}>
           <button onClick={() => downloadCostTemplate().catch(e => toast.error(getErrorMessage(e, 'ดาวน์โหลดไม่สำเร็จ')))}
@@ -82,6 +83,13 @@ export function CostImportPanel() {
                 style={{ height: 32, padding: '0 10px', fontSize: 13, border: '1px solid #C2C2C2', borderRadius: 4, background: '#fff' }}>
                 {(['ACTUAL', 'BUDGET', 'ESTIMATE', 'PURCHASE', 'OUTPUT', 'USAGE'] as BatchKind[]).map(k => <option key={k} value={k}>{KIND_LABEL[k]}</option>)}
               </select>
+              {kind === 'PURCHASE' && (
+                <select aria-label="ชนิดไฟล์" value={source} onChange={e => setSource(e.target.value as PurchaseSource)}
+                  style={{ height: 32, padding: '0 10px', fontSize: 13, border: '1px solid #C2C2C2', borderRadius: 4, background: '#fff' }}>
+                  <option value="ORACLE">Oracle Budget Amount (PR + PO)</option>
+                  <option value="MATERIAL_PROGRESS">Material Progress (Supply Chain)</option>
+                </select>
+              )}
               {kind === 'PURCHASE' && (
                 <select aria-label="โครงการ" value={projectCode} onChange={e => setProjectCode(e.target.value)}
                   style={{ height: 32, padding: '0 10px', fontSize: 13, border: '1px solid #C2C2C2', borderRadius: 4, background: '#fff' }}>
