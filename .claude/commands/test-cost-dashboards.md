@@ -7,7 +7,7 @@ description: E2E test — Cost Dashboards (D1 portfolio, D5 production, D8 compl
 Read-only check of the four dashboard endpoints on a **local** backend whose DB holds the real
 costing import (budget V1, Actual Nov 2026, Output, Material Progress, nesting). Nothing is written.
 Never point it at QA or production. Frontend logic is covered by Vitest
-(`npx vitest run src/components/dashboards src/pages/CostDashboards`); this skill covers the numbers
+(`npx vitest run src/components/dashboards src/pages/CostDashboards src/components/costs`); this skill covers the numbers
 the backend returns.
 
 Files (in `docs/test-scripts/cost-dashboards/`): `cost-dashboards-test-report-template.md` (copy and fill),
@@ -16,7 +16,7 @@ Files (in `docs/test-scripts/cost-dashboards/`): `cost-dashboards-test-report-te
 ## 1. Environment verification
 
 ```bash
-curl -s -o /dev/null -w '%{http_code}\n' http://localhost:3000/api/v1/health     # expect 200 (or any non-000)
+curl -s -o /dev/null -w '%{http_code}\n' http://localhost:3000/api/v1/healthz    # expect 200
 curl -s -X POST http://localhost:3000/api/v1/auth/login -H 'content-type: application/json' \
   -d '{"login":"admin","password":"BdtDev2026!"}' | head -c 80                    # expect {"access_token":...
 python3 -c "import requests"
@@ -173,6 +173,8 @@ Add the Vitest / tsc / eslint results and any UI observations.
 | completeness | 0X225 score **75.00** with labour on LAB-OUT, **91.67** while on LAB-DIR (the move is pending; either passes); 0X224 58.33; rates 0/56; actual months 1/11 |
 | purchases | 404 for unknown project; without dates (`has_dates` false) late KPIs null; statuses late / overdue / waiting / ok / unknown |
 | D4 material | budget 15,660,959.88 (PLT 1,550,786.96, STL 12,330,386.35, SEC 547,093.74, PNT 1,232,692.83); PO 11,214,056.90 (STL 10,487,348.10, SEC 374,383.80, PNT 352,325.00) = **71.61 %**; STL 85.05, SEC 68.43, PNT 28.58, PLT 0; none over budget |
+
+> Rates 0/56, the 0X230 no-output case and actual months 1/11 come from the spec setup and were not yet checked against a real DB load. Confirm them on the first real run and correct this table if they differ.
 
 Source of budgets: `costing/budget-v1-0X225-from-cost-sheet.xlsx`. Thresholds (gap 10 pts, data 80 %, yield 5 pts) are proposals, not policy.
 
