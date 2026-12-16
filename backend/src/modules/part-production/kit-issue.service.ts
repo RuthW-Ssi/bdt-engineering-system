@@ -13,6 +13,7 @@ import { LOCATION } from './locations'
 import { ASM_PIECE_STATUS, createAssemblyPieces, markQtyTotal, pairBuPieces } from './assembly-piece-rules'
 import { logPpChanges, PP_ENTITY, PpChange } from './pp-history'
 import { STOCK_REF, StockMoveInput, writeStockMoves } from './stock-moves'
+import { buildPieceLabels } from './assembly-piece-labels'
 import { buScanUrl, kitIssueScanUrl, tagQrDataUrl } from './tag-label'
 import type { IssueKitDto, KitIssueListQueryDto } from './dto/kit-issue.dto'
 
@@ -296,10 +297,21 @@ export class KitIssueService {
           const url = kitIssueScanUrl(r.id)
           return { ...base, kind: 'KIT' as const, code: kitIssueCode(r.id), sets: r.sets, url, qr: await tagQrDataUrl(url) }
         })()]
+    // Kit-FIT: the physical assembly pieces (all statuses) and a QR label per ACTIVE one.
+    const pieces = r.stage === 'FIT'
+      ? await this.prisma.pp_assembly_piece.findMany({
+          where: { kit_issue_id: id },
+          select: { id: true, code: true, serial_no: true, assembly_mark: true, mark_key: true, zone_id: true, project_id: true, status: true, print_count: true, kit_issue_id: true, bu_piece_id: true },
+          orderBy: { serial_no: 'asc' },
+        })
+      : []
+    const piece_labels = await buildPieceLabels(this.prisma, pieces.filter(p => p.status === ASM_PIECE_STATUS.ACTIVE))
     return {
       ...r, code: kitIssueCode(r.id), lines,
       bu_pieces: r.bu_pieces.map(p => ({ ...p, code: buPieceCode(p.id) })),
       labels,
+      assembly_pieces: pieces.map(p => ({ id: p.id, code: p.code, serial_no: p.serial_no, status: p.status, bu_piece_id: p.bu_piece_id, print_count: p.print_count })),
+      piece_labels,
     }
   }
 }
