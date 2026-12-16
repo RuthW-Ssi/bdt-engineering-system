@@ -1,5 +1,5 @@
 ---
-description: E2E test — User Module Permissions (Sprint 27): admin CRUD, AdminGuard on /users. Final shipped state (2026-08-07) — 13 gated modules, 4 always-view, 3 permanently ungated. Live-verified end to end.
+description: E2E test — User Module Permissions (Sprint 27): admin CRUD, AdminGuard on /users. Final shipped state (2026-08-07) — 13 gated modules (17 since 2026-12-20: + costs, part-production, machine-capability, capacity-planning), 4 always-view, 3 permanently ungated. Live-verified end to end.
 ---
 
 # /test-user-permissions — User Module Permissions E2E
@@ -8,11 +8,11 @@ Verifies the Sprint 27 permission system in its final shipped shape:
 `res_users.role` is a free-text org-label only (never an enforcement input);
 `user_module_permission` (`can_view`/`can_create`/`can_update`/`can_delete`,
 unique on `user_id`+`module`) is the single storage layer for access grants;
-admin bypasses every check; the 13-entry `ALL_MODULES` list
+admin bypasses every check; the 17-entry `ALL_MODULES` list
 (`backend/src/common/permissions/permission-modules.ts`) is the full set of
 gated modules — `customers`, `projects`, `project-zones`, `sub-zones`,
 `project-tracking`, `materials`, `products`, `boms`, `bim`, `routings`,
-`cutting-plan`, `orders`, `machines`; 4 of those
+`cutting-plan`, `orders`, `machines`, `costs`, `part-production`, `machine-capability`, `capacity-planning`; 4 of those
 (`customers`/`projects`/`project-zones`/`sub-zones`) are in
 `ALWAYS_VIEW_MODULES` — `view` unconditionally granted, `create`/`update`/
 `delete` still per-user gated; `product-derivation`, `mark-prefix-master`,
@@ -38,7 +38,7 @@ curl -s -o /dev/null -w "%{http_code}" http://localhost:5173/                   
 ## 2. Test steps
 
 1. **Login as admin** (`POST /auth/login`), confirm `user.permissions` in
-   the response is an object with exactly the 13 `ALL_MODULES` keys, each
+   the response is an object with exactly the 17 `ALL_MODULES` keys, each
    `{view: true, create: true, update: true, delete: true}` (admin bypass,
    no DB rows needed). `GET /auth/me` with the token returns the identical
    map.
@@ -127,7 +127,7 @@ curl -s -o /dev/null -w "%{http_code}" http://localhost:5173/                   
     confirm the Sidebar shows an "Admin" group with a "Users" link;
     `/admin/users` → click "Edit / Permissions" on a row → confirms one
     unified modal with Name/Department/Level/Job Title/Active followed by
-    a **Permissions** table of exactly **13 rows**, one per `ALL_MODULES`
+    a **Permissions** table of exactly **17 rows**, one per `ALL_MODULES`
     entry (Customers, Projects, Zones, Sub-zones, Project Tracking,
     Materials, Engineer Products, BOM, BIM, Routings, Cutting Plan, Order,
     Machine & Resources) — the **4 always-view rows** (Customers, Projects,
@@ -151,7 +151,7 @@ curl -s -o /dev/null -w "%{http_code}" http://localhost:5173/                   
 
 | Check | Expected |
 |---|---|
-| Admin login `permissions[any of the 13 modules]` | `{view:true, create:true, update:true, delete:true}` |
+| Admin login `permissions[any of the 17 modules]` | `{view:true, create:true, update:true, delete:true}` |
 | New `BTE` user `module_permissions` | `[]` (empty — no pre-assigned template) |
 | test user → `boms` after explicit grant | `{view:true, create:true, update:true, delete:false}` |
 | `GET /dispatches/:id` (view), `POST /bom/upload/preview` (create), `POST /dispatches/:id/paint-config` (update) as test user | not `403` |
