@@ -350,6 +350,10 @@ model project {
   fab_preset_applied_at   DateTime?                @db.Timestamptz
   part_mos                manufacturing_order[]    @relation("ProjectPartMos")
   cutting_plans           cutting_plan_upload[]    @relation("ProjectCuttingPlans")
+  cost_lines              cost_line[]
+  production_outputs      production_output[]
+  material_usages         material_usage[]
+  cost_aliases            project_alias[]
 }
 
 // ── 🟥 Project Zone (erection sequence — F23 / PD-37) ──────────
@@ -378,6 +382,7 @@ model project_zone {
 
   products      products[]
   sub_zones     sub_zone[]
+  cost_lines    cost_line[]
   dispatches    bom_dispatch[]        @relation("ZoneDispatches")
   drawings      drawing[]
   part_mos      manufacturing_order[] @relation("ZonePartMos")
@@ -2688,4 +2693,132 @@ model project_fab_stage_change {
   create_date DateTime @default(now()) @db.Timestamptz
 
   @@index([project_id, create_date])
+}
+
+// ── 💰 Project costing, level 1 (UAP2026 PJ 1.1.12, 2026-12-15) ──────────
+// Cost per project (zone optional) from Excel imports. Three kinds of number:
+// ESTIMATE and BUDGET = the latest POSTED batch of that kind that touches the
+// project wins (a re-upload replaces it); ACTUAL = sum of every POSTED batch.
+// Draft cost elements — the accounting department confirms them at UAT.
+model cost_element {
+  id          Int      @id @default(autoincrement())
+  code        String   @unique @db.VarChar(20)
+  name        String   @db.VarChar(120)
+  category    String   @db.VarChar(20) // MATERIAL | LABOR | MACHINE | OVERHEAD | SUBCON | LOGISTICS | ERECTION | ENGINEERING | PROJECT | QUALITY | REVENUE
+  is_erection Boolean  @default(false)
+  gl_account  String?  @db.VarChar(40)
+  seq         Int      @default(0)
+  active      Boolean  @default(true)
+  create_date DateTime @default(now()) @db.Timestamptz
+
+  lines cost_line[]
+}
+
+model cost_import_batch {
+  id           Int       @id @default(autoincrement())
+  kind         String    @db.VarChar(10) // ESTIMATE | BUDGET | ACTUAL | OUTPUT (Production Report, level 2) | USAGE (nesting Material usage)
+  file_name    String    @db.VarChar(255)
+  checksum     String    @db.VarChar(64) // sha256 of the file — warns on a re-upload of the same file
+  status       String    @default("STAGED") @db.VarChar(10) // STAGED | POSTED | REVERTED
+  row_count    Int       @default(0)
+  error_count  Int       @default(0)
+  total_amount Decimal   @default(0) @db.Decimal(16, 2)
+  rows         Json // parsed rows kept until post
+  errors       Json // [{ row, message }]
+  create_uid   Int
+  create_date  DateTime  @default(now()) @db.Timestamptz
+  posted_uid   Int?
+  posted_at    DateTime? @db.Timestamptz
+  reverted_uid Int?
+  reverted_at  DateTime? @db.Timestamptz
+
+  lines   cost_line[]
+  outputs production_output[]
+  usages  material_usage[]
+
+  @@index([kind, status])
+}
+
+model cost_line {
+  id          Int               @id @default(autoincrement())
+  batch_id    Int
+  batch       cost_import_batch @relation(fields: [batch_id], references: [id], onDelete: Cascade)
+  project_id  Int
+  project     project           @relation(fields: [project_id], references: [id])
+  zone_id     Int?
+  zone        project_zone?     @relation(fields: [zone_id], references: [id])
+  element_id  Int
+  element     cost_element      @relation(fields: [element_id], references: [id])
+  period      String            @db.VarChar(7) // YYYY-MM
+  description String?           @db.VarChar(255)
+  qty         Decimal?          @db.Decimal(16, 3)
+  uom         String?           @db.VarChar(20)
+  amount      Decimal           @db.Decimal(16, 2)
+  gl_account  String?           @db.VarChar(40)
+  source_doc  String?           @db.VarChar(60)
+  remark      String?           @db.VarChar(255)
+
+  @@index([project_id])
+  @@index([batch_id])
+}
+
+// ── Project costing level 2 draft (2026-12-15): production output from the
+// plant's monthly Production Report (kg / pcs per process, project, lot).
+// Used for THB/kg per month and to spread a project's actual cost over lots.
+// Per (project, period) the latest POSTED OUTPUT batch that has rows wins.
+model production_output {
+  id         Int               @id @default(autoincrement())
+  batch_id   Int
+  batch      cost_import_batch @relation(fields: [batch_id], references: [id], onDelete: Cascade)
+  project_id Int
+  project    project           @relation(fields: [project_id], references: [id])
+  period     String            @db.VarChar(7) // YYYY-MM
+  lot        String            @db.VarChar(120) // lot / zone text as written in the report
+  process    String            @db.VarChar(160)
+  pcs        Decimal           @default(0) @db.Decimal(14, 3)
+  kg         Decimal           @default(0) @db.Decimal(16, 3)
+
+  @@index([project_id, period])
+  @@index([batch_id])
+}
+
+// Steel plate actually consumed per nest, from the nesting team's "Material usage"
+// workbooks (sheet DataTable). V4 (actual plate) vs V3 (cost sheet loss allowance).
+// One row per physical plate; the latest POSTED batch holding a plate_id wins.
+model material_usage {
+  id           Int               @id @default(autoincrement())
+  batch_id     Int
+  batch        cost_import_batch @relation(fields: [batch_id], references: [id], onDelete: Cascade)
+  project_id   Int
+  project      project           @relation(fields: [project_id], references: [id])
+  label        String            @db.VarChar(255) // file name without prefix / extension
+  period       String?           @db.VarChar(7) // YYYY-MM from the file name date
+  lot          String?           @db.VarChar(40)
+  cutting_plan String            @db.VarChar(100)
+  plate_id     String            @db.VarChar(40)
+  source_ref   String?           @db.VarChar(60) // stock source: coil / plate id, "BIF", "offcut"
+  nc_file      String?           @db.VarChar(60)
+  quality      String?           @db.VarChar(40)
+  thickness_mm Decimal?          @db.Decimal(8, 2)
+  width_mm     Decimal?          @db.Decimal(10, 2)
+  length_mm    Decimal?          @db.Decimal(10, 2)
+  plate_kg     Decimal           @default(0) @db.Decimal(14, 3)
+  gross_kg     Decimal           @default(0) @db.Decimal(14, 3)
+  net_kg       Decimal           @default(0) @db.Decimal(14, 3)
+  scrap_kg     Decimal           @default(0) @db.Decimal(14, 3)
+  loss_kg      Decimal           @default(0) @db.Decimal(14, 3)
+  offcut_m     Decimal           @default(0) @db.Decimal(12, 3)
+
+  @@index([project_id])
+  @@index([batch_id])
+}
+
+// Name used in plant / accounting files → project ("Celestica" → 0X224).
+model project_alias {
+  id          Int      @id @default(autoincrement())
+  alias       String   @unique @db.VarChar(120) // stored trimmed + lower-case
+  project_id  Int
+  project     project  @relation(fields: [project_id], references: [id], onDelete: Cascade)
+  create_uid  Int
+  create_date DateTime @default(now()) @db.Timestamptz
 }

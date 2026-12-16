@@ -22,6 +22,7 @@ export const ALL_MODULES = [
   'cutting-plan',
   'orders',
   'machines',
+  'costs', // project costing (UAP2026 1.1.12, 2026-12-15) — gated: cost data is sensitive
 ] as const
 
 export type ModuleKey = (typeof ALL_MODULES)[number]
