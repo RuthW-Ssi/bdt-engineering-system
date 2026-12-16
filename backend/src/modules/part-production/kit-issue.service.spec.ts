@@ -1,4 +1,5 @@
 import { BadRequestException, ConflictException } from '@nestjs/common'
+import { Prisma } from '@prisma/client'
 import { KitIssueService } from './kit-issue.service'
 import { allocateKits } from './kit-allocation'
 import { markKey } from '../cutting-plan-plate-test/nc-plate'
@@ -8,17 +9,19 @@ import { markKey } from '../cutting-plan-plate-test/nc-plate'
 type Tag = { id: number; qty: number; qty_sorted: number; qty_issued: number; kit_location: string | null; mark: string; cut_at: Date | null; qc_hold?: boolean }
 type Piece = { id: number; project_id: number; zone_id: number; assembly_mark: string; kit_issue_id: number; status: string; location: string; done_at: Date | null }
 type Issue = { id: number; project_id: number; zone_id: number; assembly_mark: string; stage: string; sets: number; status: string; to_location: string }
+type AsmPiece = { id: number; project_id: number; zone_id: number; assembly_mark: string; mark_key: string; serial_no: number; code: string; kit_issue_id: number | null; bu_piece_id: number | null; status: string; print_count: number; void_uid?: number; void_at?: Date; void_reason?: string; create_uid: number }
 type Line = { id: number; issue_id: number; tag_id: number | null; bu_piece_id: number | null; part_mark: string; qty: number }
 
 const LOCS: Record<string, string> = { 'BU/Line': 'BU_WIP', 'FIT/WIP': 'FIT_WIP', 'BU/Stock': 'BU_STOCK', 'KIT/Area': 'KIT' }
 const ASM = [
   { id: 10, mark: 'A1', qty: 2, parts: [['w', 'PL8*300', 1, 'WEB'], ['f', 'PL12*150', 2, 'FLANGE'], ['s', 'PL10*100', 1, null]] },
   { id: 11, mark: 'B1', qty: 1, parts: [['w2', 'PL8*300', 1, 'WEB'], ['f2', 'PL12*150', 2, 'FLANGE']] },
+  { id: 12, mark: 'C1', qty: 3, parts: [['c', 'PL10*100', 1, null]] }, // FIT only, no BU kit
 ] as const
 const zone = { id: 1, code: 'Z1', label: 'Zone 1', erection_sequence: 1 }
 
 function world(opts: { lock?: boolean } = {}) {
-  const st = { tags: [] as Tag[], pieces: [] as Piece[], issues: [] as Issue[], lines: [] as Line[], moves: [] as any[], history: [] as any[], seq: 100 }
+  const st = { tags: [] as Tag[], pieces: [] as Piece[], issues: [] as Issue[], lines: [] as Line[], asm: [] as AsmPiece[], moves: [] as any[], history: [] as any[], seq: 100, staleMax: false }
   const locks = new Map<number, Promise<void>>()
   const yieldNow = () => new Promise(r => setImmediate(r))
 
@@ -99,6 +102,26 @@ function world(opts: { lock?: boolean } = {}) {
           return { count: hit.length }
         },
       },
+      pp_assembly_piece: {
+        aggregate: async ({ where }: any) => {
+          const own = st.asm.filter(p => p.project_id === where.project_id && p.mark_key === where.mark_key)
+          return { _max: { serial_no: st.staleMax || !own.length ? null : Math.max(...own.map(p => p.serial_no)) } }
+        },
+        createManyAndReturn: async ({ data }: any) => data.map((d: any) => {
+          // Postgres unique (project_id, mark_key, serial_no) + partial unique (bu_piece_id) WHERE ACTIVE
+          if (st.asm.some(p => (p.project_id === d.project_id && p.mark_key === d.mark_key && p.serial_no === d.serial_no) || (d.bu_piece_id != null && p.bu_piece_id === d.bu_piece_id && p.status === 'ACTIVE')))
+            throw new Prisma.PrismaClientKnownRequestError('Unique constraint failed', { code: 'P2002', clientVersion: 'test' })
+          const row: AsmPiece = { id: ++st.seq, print_count: 0, ...d }
+          push(st.asm, row)
+          return { id: row.id, code: row.code, serial_no: row.serial_no, bu_piece_id: row.bu_piece_id }
+        }),
+        findMany: async ({ where }: any) => st.asm.filter(p => p.kit_issue_id === where.kit_issue_id && p.status === where.status).sort((a, b) => a.serial_no - b.serial_no).map(p => ({ id: p.id, code: p.code, print_count: p.print_count })),
+        updateMany: async ({ where, data }: any) => {
+          const hit = st.asm.filter(p => p.kit_issue_id === where.kit_issue_id && p.status === where.status)
+          for (const p of hit) set(p, data)
+          return { count: hit.length }
+        },
+      },
       pp_stock_move: { createMany: async ({ data }: any) => { for (const d of data) push(st.moves, d); return { count: data.length } } },
       cutting_plan_change: { createMany: async ({ data }: any) => { for (const d of data) push(st.history, d); return { count: data.length } } },
     }
@@ -115,7 +138,11 @@ function world(opts: { lock?: boolean } = {}) {
   const svc = new KitIssueService(prisma, kits as any, gate as any)
   let tagId = 0
   const addTag = (mark: string, qty: number, qty_sorted = qty, cut = '2026-12-01') => { const t: Tag = { id: ++tagId, qty, qty_sorted, qty_issued: 0, kit_location: 'KIT/Area', mark, cut_at: new Date(cut) }; st.tags.push(t); return t }
-  return { st, svc, gate, addTag }
+  const addAsm = (mark: string, serial_no: number, status = 'ACTIVE', extra: Partial<AsmPiece> = {}) => {
+    const p: AsmPiece = { id: ++st.seq, project_id: 1, zone_id: 1, assembly_mark: mark, mark_key: markKey(mark), serial_no, code: `${mark}/${String(serial_no).padStart(3, '0')}`, kit_issue_id: null, bu_piece_id: null, status, print_count: 0, create_uid: 1, ...extra }
+    st.asm.push(p); return p
+  }
+  return { st, svc, gate, addTag, addAsm }
 }
 
 const marks = (st: ReturnType<typeof world>['st'], issueId: number) =>
@@ -264,6 +291,78 @@ describe('KitIssueService', () => {
       const err = await w.svc.issue({ assembly_id: 10, stage: 'BU', sets: 2 }, 7).catch(e => e)
       expect(err).toBeInstanceOf(ConflictException)
       expect(err.getResponse()).not.toMatchObject({ code: 'QC100_PENDING' })
+    })
+  })
+
+  describe('assembly pieces (QR) — S30-ASMQR', () => {
+    const asmHistory = (st: ReturnType<typeof world>['st']) => st.history.filter(h => h.entity === 'PP_ASM_PIECE').map(h => [h.entity_id, h.old_value, h.new_value])
+
+    it('Kit-FIT of 3 sets creates 3 pieces after MAX serial incl. VOID; no BU kit → bu_piece_id null; history rows', async () => {
+      const w = world({ lock: true })
+      w.addTag('c', 3)
+      w.addAsm('C1', 4, 'VOID', { void_at: new Date() })
+      const r = await w.svc.issue({ assembly_id: 12, stage: 'FIT', sets: 3 }, 7)
+      expect(r.assembly_pieces).toEqual([
+        { id: expect.any(Number), code: 'C1/005', serial_no: 5, bu_piece_id: null },
+        { id: expect.any(Number), code: 'C1/006', serial_no: 6, bu_piece_id: null },
+        { id: expect.any(Number), code: 'C1/007', serial_no: 7, bu_piece_id: null },
+      ])
+      const made = w.st.asm.filter(p => p.kit_issue_id === r.id)
+      expect(made.map(p => [p.status, p.zone_id, p.assembly_mark, p.mark_key, p.create_uid])).toEqual(Array(3).fill(['ACTIVE', 1, 'C1', 'C1', 7]))
+      expect(asmHistory(w.st)).toEqual(made.map(p => [p.id, null, 'ACTIVE']))
+    })
+
+    it('Kit-FIT pairs BU pieces in pick order; Kit-BU issue creates no assembly piece', async () => {
+      const w = world({ lock: true })
+      w.addTag('w', 2); w.addTag('f', 4); w.addTag('s', 2)
+      const bu = await w.svc.issue({ assembly_id: 10, stage: 'BU', sets: 2 }, 7)
+      expect(bu.assembly_pieces).toEqual([])
+      expect(w.st.asm).toHaveLength(0)
+      const [p1, p2] = w.st.pieces
+      Object.assign(p1, { status: 'IN_STOCK', location: 'BU/Stock', done_at: new Date('2026-12-10') })
+      Object.assign(p2, { status: 'IN_STOCK', location: 'BU/Stock', done_at: new Date('2026-12-09') }) // done first → picked first
+      const fit = await w.svc.issue({ assembly_id: 10, stage: 'FIT', sets: 2 }, 7)
+      expect(fit.assembly_pieces.map(p => [p.code, p.bu_piece_id])).toEqual([['A1/001', p2.id], ['A1/002', p1.id]])
+    })
+
+    it('a unique clash (P2002) becomes 409 and the whole issue rolls back', async () => {
+      const w = world({ lock: true })
+      const t = w.addTag('c', 1)
+      w.addAsm('C1', 1)
+      w.st.staleMax = true // MAX read misses the existing serial 1 → insert clashes
+      const err = await w.svc.issue({ assembly_id: 12, stage: 'FIT', sets: 1 }, 7).catch(e => e)
+      expect(err).toBeInstanceOf(ConflictException)
+      expect(err.message).toMatch(/reload and try again/)
+      expect([w.st.issues.length, t.qty_issued, w.st.asm.length]).toEqual([0, 0, 1])
+    })
+
+    it('Kit-FIT void voids its pieces (voided_pieces), BU back IN_STOCK; re-issue continues the serial run', async () => {
+      const w = world({ lock: true })
+      w.addTag('w', 2); w.addTag('f', 4); w.addTag('s', 4)
+      await w.svc.issue({ assembly_id: 10, stage: 'BU', sets: 2 }, 7)
+      for (const p of w.st.pieces) Object.assign(p, { status: 'IN_STOCK', location: 'BU/Stock', done_at: new Date() })
+      const fit = await w.svc.issue({ assembly_id: 10, stage: 'FIT', sets: 2 }, 7)
+      w.st.asm[0].print_count = 2
+      const v = await w.svc.void(fit.id, 'wrong assembly', 8)
+      expect(v.voided_pieces).toEqual([{ id: w.st.asm[0].id, code: 'A1/001', print_count: 2 }, { id: w.st.asm[1].id, code: 'A1/002', print_count: 0 }])
+      expect(w.st.asm.map(p => [p.status, p.void_uid, p.void_reason, p.void_at instanceof Date])).toEqual(Array(2).fill(['VOID', 8, 'wrong assembly', true]))
+      expect(w.st.pieces.map(p => p.status)).toEqual(['IN_STOCK', 'IN_STOCK'])
+      expect(asmHistory(w.st).filter(h => h[1] === 'ACTIVE')).toEqual(w.st.asm.map(p => [p.id, 'ACTIVE', 'VOID']))
+      const again = await w.svc.issue({ assembly_id: 10, stage: 'FIT', sets: 2 }, 7)
+      expect(again.assembly_pieces.map(p => p.code)).toEqual(['A1/003', 'A1/004'])
+      expect(new Set(again.assembly_pieces.map(p => p.bu_piece_id))).toEqual(new Set(w.st.pieces.map(p => p.id)))
+    })
+
+    it('Kit-BU void leaves assembly pieces untouched', async () => {
+      const w = world({ lock: true })
+      w.addTag('w', 2); w.addTag('f', 4); w.addTag('s', 1)
+      await w.svc.issue({ assembly_id: 10, stage: 'BU', sets: 1 }, 7)
+      Object.assign(w.st.pieces[0], { status: 'IN_STOCK', location: 'BU/Stock', done_at: new Date() })
+      await w.svc.issue({ assembly_id: 10, stage: 'FIT', sets: 1 }, 7)
+      const bu2 = await w.svc.issue({ assembly_id: 10, stage: 'BU', sets: 1 }, 7)
+      const v = await w.svc.void(bu2.id, 'wrong kit', 8)
+      expect(v.voided_pieces).toEqual([])
+      expect(w.st.asm.map(p => [p.code, p.status])).toEqual([['A1/001', 'ACTIVE']])
     })
   })
 })

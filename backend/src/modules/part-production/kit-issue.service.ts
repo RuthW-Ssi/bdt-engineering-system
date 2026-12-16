@@ -10,6 +10,7 @@ import {
   qc100Pending, STAGE_TO_DEFAULT, STAGE_TO_KIND, TagCandidate, voidError,
 } from './kit-issue-rules'
 import { LOCATION } from './locations'
+import { ASM_PIECE_STATUS, createAssemblyPieces, markQtyTotal, pairBuPieces } from './assembly-piece-rules'
 import { logPpChanges, PP_ENTITY, PpChange } from './pp-history'
 import { STOCK_REF, StockMoveInput, writeStockMoves } from './stock-moves'
 import { buScanUrl, kitIssueScanUrl, tagQrDataUrl } from './tag-label'
@@ -140,6 +141,15 @@ export class KitIssueService {
           moves.push({ bu_piece_id: p.id, from: p.location, to: loc.code, reason: 'KIT_ISSUE', ref, uid, at: now })
         }
       }
+      // Kit-FIT: n sets = n physical assemblies start fit-up → n assembly pieces (QR), BU piece paired in pick order.
+      let asmPieces: { id: number; code: string; serial_no: number; bu_piece_id: number | null }[] = []
+      if (stage === 'FIT') {
+        asmPieces = await createAssemblyPieces(tx, {
+          project_id: projectId, zone_id: zoneId, assembly_mark: asm.assembly_mark, bom_assembly_id: asm.id, kit_issue_id: issue.id,
+          bu_piece_ids: pairBuPieces(dto.sets, buPieces.map(p => p.id)), qty_total: markQtyTotal(result.assemblies, asmMarkKey), uid,
+        })
+        for (const p of asmPieces) history.push({ entity: PP_ENTITY.ASM_PIECE, entityId: p.id, field: 'status', oldValue: null, newValue: ASM_PIECE_STATUS.ACTIVE })
+      }
       await writeStockMoves(tx, moves)
       await logPpChanges(tx, uid, history)
       return {
@@ -148,11 +158,12 @@ export class KitIssueService {
         lines: plan.lines.map(l => ({ tag_id: l.tag_id, part_mark: l.part_mark, qty: l.qty })),
         bu_pieces_created: created.map(p => ({ id: p.id, code: buPieceCode(p.id) })),
         bu_pieces_issued: buPieces.map(p => ({ id: p.id, code: buPieceCode(p.id) })),
+        assembly_pieces: asmPieces.map(p => ({ id: p.id, code: p.code, serial_no: p.serial_no, bu_piece_id: p.bu_piece_id })),
       }
     })
   }
 
-  /** ISSUED → VOID. Refused when the issue's own pieces moved on (Kit-BU pieces no longer IN_PROCESS) or when the WO
+  /** ISSUED → VOID. A Kit-FIT void also voids its ACTIVE assembly pieces (never refused because of them). Refused when the issue's own pieces moved on (Kit-BU pieces no longer IN_PROCESS) or when the WO
    *  gate says the void would leave issued sets below released ones (KitGateService.voidBlockReason, WP-A4). */
   async void(id: number, reason: string, uid: number) {
     const head = await this.prisma.pp_kit_issue.findUnique({ where: { id }, select: { project_id: true } })
@@ -199,6 +210,16 @@ export class KitIssueService {
           moves.push({ bu_piece_id: p.id, from: issue.to_location, to: LOCATION.BU_STOCK, reason: 'KIT_VOID', ref, uid, at: now })
         }
       }
+      // Kit-FIT: its assembly pieces go VOID (serials are never reused; printed labels are listed for scrapping).
+      let voidedPieces: { id: number; code: string; print_count: number }[] = []
+      if (issue.stage === 'FIT') {
+        voidedPieces = await tx.pp_assembly_piece.findMany({ where: { kit_issue_id: id, status: ASM_PIECE_STATUS.ACTIVE }, select: { id: true, code: true, print_count: true }, orderBy: { serial_no: 'asc' } })
+        if (voidedPieces.length) {
+          const res = await tx.pp_assembly_piece.updateMany({ where: { kit_issue_id: id, status: ASM_PIECE_STATUS.ACTIVE }, data: { status: ASM_PIECE_STATUS.VOID, void_uid: uid, void_at: now, void_reason: reason } })
+          if (res.count !== voidedPieces.length) throw new ConflictException('An assembly piece of this issue was changed by someone else — reload and try again')
+          for (const p of voidedPieces) history.push({ entity: PP_ENTITY.ASM_PIECE, entityId: p.id, field: 'status', oldValue: ASM_PIECE_STATUS.ACTIVE, newValue: ASM_PIECE_STATUS.VOID })
+        }
+      }
       for (const l of issue.lines) {
         if (l.tag_id == null) continue
         const res = await tx.pp_part_tag.updateMany({ where: { id: l.tag_id, qty_issued: { gte: l.qty } }, data: { qty_issued: { decrement: l.qty } } })
@@ -209,7 +230,7 @@ export class KitIssueService {
       }
       await writeStockMoves(tx, moves)
       await logPpChanges(tx, uid, history)
-      return { id, code: kitIssueCode(id), status: KIT_ISSUE_STATUS.VOID, void_uid: uid, void_at: now, void_reason: reason }
+      return { id, code: kitIssueCode(id), status: KIT_ISSUE_STATUS.VOID, void_uid: uid, void_at: now, void_reason: reason, voided_pieces: voidedPieces }
     })
   }
 

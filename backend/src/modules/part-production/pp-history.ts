@@ -13,6 +13,7 @@ export const PP_ENTITY = {
   SETTING: 'PP_SETTING',
   LOCATION: 'PP_LOCATION',
   WO_GATE: 'PP_WO_GATE', // WO release kit-gate override (entity_id = work_order.id)
+  ASM_PIECE: 'PP_ASM_PIECE', // assembly piece QR (pp_assembly_piece)
 } as const
 export type PpEntity = (typeof PP_ENTITY)[keyof typeof PP_ENTITY]
 
