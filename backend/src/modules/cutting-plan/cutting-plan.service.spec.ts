@@ -1,4 +1,5 @@
-import { BadRequestException, NotFoundException } from '@nestjs/common'
+import { Prisma } from '@prisma/client'
+import { BadRequestException, ConflictException, NotFoundException } from '@nestjs/common'
 import { CuttingPlanService, MAX_PLATES, MAX_TXT_BYTES, storageFolder } from './cutting-plan.service'
 import { CuttingPlanReportErrors } from './cutting-plan-api.client'
 import type { CuttingPlanApiClient, CuttingPlanApiResponse } from './cutting-plan-api.client'
@@ -91,6 +92,7 @@ function buildPrisma() {
       findUnique: jest.fn(async ({ where }: any) => fileRows.find(r => r.id === where.id) ?? null),
       update: jest.fn(async ({ where, data }: any) => Object.assign(fileRows.find(r => r.id === where.id), data)),
     },
+    pp_cutting_order: { count: jest.fn().mockResolvedValue(0) }, // Part Production P1: none unless a test says so
     cutting_plan_order_part: {
       updateMany: jest.fn().mockResolvedValue({ count: 0 }),
       findMany: jest.fn().mockResolvedValue([]),
@@ -515,6 +517,20 @@ describe('CuttingPlanService', () => {
       const result = await service.remove(1)
       expect(prisma.cutting_plan_upload.delete).toHaveBeenCalledWith({ where: { id: 1 } })
       expect(result).toEqual({ deleted: true })
+    })
+
+    it('a Cutting Order created after the count (FK P2003 on delete) → 409, files kept', async () => {
+      prisma.cutting_plan_upload.delete.mockRejectedValueOnce(new Prisma.PrismaClientKnownRequestError('fk', { code: 'P2003', clientVersion: '6' }))
+      await expect(service.remove(1)).rejects.toThrow(ConflictException)
+      expect(storage.delete).not.toHaveBeenCalled()
+    })
+
+    it('refuses (409) while Part Production Cutting Orders exist for a nesting of the upload', async () => {
+      prisma.pp_cutting_order.count.mockResolvedValueOnce(2)
+      await expect(service.remove(1)).rejects.toThrow(ConflictException)
+      expect(prisma.pp_cutting_order.count).toHaveBeenCalledWith({ where: { nesting: { upload_id: 1 } } })
+      expect(prisma.cutting_plan_upload.delete).not.toHaveBeenCalled()
+      expect(storage.delete).not.toHaveBeenCalled()
     })
   })
 

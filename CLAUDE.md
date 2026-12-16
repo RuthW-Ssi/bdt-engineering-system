@@ -35,7 +35,7 @@ Cloud Run (backend) · Supabase Postgres (db).
 | `document/` | **Raw source data** (xlsx/pdf from the plant) — READ-ONLY input | never edit; clean → wiki |
 | `storage/drawings/` | Uploaded shop drawings (runtime files) | app-managed, not source |
 | `scripts/` | Dev helpers (`proxy-up.sh`, `setup-env.sh`) | run as needed |
-| `.github/workflows/` | CI — `deploy-backend.yml`, `migrate-deploy.yml` | see §6 CI safety |
+| `.github/workflows/` | CI — `deploy-backend.yml`, `migrate-deploy.yml`: push `dev` → QA DB/backend, push `staging` → PRODUCTION (see `docs/runbooks/qa-environment.md`) | see §6 CI safety |
 | `docs/` | Project docs (see §3) | — |
 | `dist/`, `node_modules/`, `.vercel/` | build output / deps / deploy config | ignore (generated) |
 

@@ -1,6 +1,7 @@
 import { ForbiddenException } from '@nestjs/common'
 import { PermissionGuard } from './permission.guard'
 import { PermissionRequirement } from '../decorators/permission.decorator'
+import { ALL_MODULES, ALWAYS_VIEW_MODULES, CUSTOMER_VIEW_MODULES } from '../permissions/permission-modules'
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 function makeContext(user: { sub: number; role: string } | undefined) {
@@ -80,6 +81,33 @@ describe('PermissionGuard', () => {
 
   it('always-view modules still gate create/update/delete normally', async () => {
     const guard = new PermissionGuard(makeReflector({ module: 'customers', action: 'create' }), makePrisma(null))
+    await expect(guard.canActivate(makeContext({ sub: 2, role: 'BTE' }))).rejects.toThrow(ForbiddenException)
+  })
+  it('part-production (Part Production P1) is a gated module: no row → view rejected', async () => {
+    expect(ALL_MODULES).toContain('part-production')
+    expect(ALWAYS_VIEW_MODULES).not.toContain('part-production')
+    expect(CUSTOMER_VIEW_MODULES).not.toContain('part-production')
+    const guard = new PermissionGuard(makeReflector({ module: 'part-production', action: 'view' }), makePrisma(null))
+    await expect(guard.canActivate(makeContext({ sub: 2, role: 'BTE' }))).rejects.toThrow(ForbiddenException)
+  })
+
+  it('machine-capability (CNC capability check) is gated: not always-view, not customer; delete (override) needs can_delete', async () => {
+    expect(ALL_MODULES).toContain('machine-capability')
+    expect(ALWAYS_VIEW_MODULES).not.toContain('machine-capability')
+    expect(CUSTOMER_VIEW_MODULES).not.toContain('machine-capability')
+    await expect(new PermissionGuard(makeReflector({ module: 'machine-capability', action: 'view' }), makePrisma(null)).canActivate(makeContext({ sub: 2, role: 'BTE' }))).rejects.toThrow(ForbiddenException)
+    const guard = new PermissionGuard(
+      makeReflector({ module: 'machine-capability', action: 'delete' }),
+      makePrisma({ can_view: true, can_create: true, can_update: true, can_delete: false }),
+    )
+    await expect(guard.canActivate(makeContext({ sub: 2, role: 'BTE' }))).rejects.toThrow(ForbiddenException)
+  })
+
+  it('part-production update (cut / sort) needs can_update, view alone is not enough', async () => {
+    const guard = new PermissionGuard(
+      makeReflector({ module: 'part-production', action: 'update' }),
+      makePrisma({ can_view: true, can_create: false, can_update: false, can_delete: false }),
+    )
     await expect(guard.canActivate(makeContext({ sub: 2, role: 'BTE' }))).rejects.toThrow(ForbiddenException)
   })
 })

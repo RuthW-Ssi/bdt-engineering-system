@@ -3,6 +3,11 @@
   "rewrites": [
     {
       "source": "/api/:path*",
+      "has": [{ "type": "host", "value": "bdt-(engineering-system|app)-git-dev-building-technology\\.vercel\\.app" }],
+      "destination": "https://qa-bdt-engineering-service-489818756412.asia-northeast1.run.app/api/:path*"
+    },
+    {
+      "source": "/api/:path*",
       "destination": "https://staging-bdt-engineering-service-489818756412.asia-northeast1.run.app/api/:path*"
     },
     {

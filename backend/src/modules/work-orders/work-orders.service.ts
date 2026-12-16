@@ -1,4 +1,4 @@
-import { BadRequestException, ConflictException, Injectable, Logger, NotFoundException } from '@nestjs/common'
+import { BadRequestException, ConflictException, Injectable, Logger, NotFoundException, Optional } from '@nestjs/common'
 import { Prisma, WoEventType, WoStatus } from '@prisma/client'
 import { PrismaService } from '../../prisma/prisma.service'
 import { MailMessageService } from '../mail/mail-message.service'
@@ -16,6 +16,8 @@ import { UpdateConsumeDto } from './dto/update-consume.dto'
 import { UpdatePartsDto } from './dto/update-parts.dto'
 import { UpdateMarkProgressDto } from './dto/update-mark-progress.dto'
 import { fmtBkk } from '../../common/history-format'
+import { KitGateService, type ReleaseGateOutcome } from '../part-production/kit-gate.service'
+import type { JwtPayload } from '../auth/auth.service'
 import { diffProgress, toNum, EDITABLE_PROGRESS_FIELDS, FIELD_LABEL, type EditableProgressField, type BomRevChange, type FinishChange, type MarkNameChange, type ProgressChange } from './progress-changes'
 
 /**
@@ -170,6 +172,8 @@ export class WorkOrdersService {
     private readonly alias: MarkAliasService = new MarkAliasService(prisma),
     // MO follows the BOM (2026-11-26): the row that replaced a superseded row — leaf, no cycle
     private readonly lineage: BomLineageService = new BomLineageService(),
+    // Part Production P2 WO release kit gate (PartProductionModule, no cycle). Absent → no gate (unit specs).
+    @Optional() private readonly kitGate?: KitGateService,
   ) {}
 
   // ── List (filter status | mo_id | work_center_id | mark_prefix_code · search wo_code) ──
@@ -499,8 +503,9 @@ export class WorkOrdersService {
   async transition(
     id: number,
     action: TransitionAction,
-    body: { reason?: string; notes?: string },
+    body: { reason?: string; notes?: string; kit_override_reason?: string },
     userName: string,
+    actor?: Pick<JwtPayload, 'sub' | 'role'>,
   ) {
     const wo = await this.requireWo(id)
     const spec = WO_ACTIONS[action]
@@ -527,7 +532,12 @@ export class WorkOrdersService {
       data.pre_hold_status = wo.status
     }
 
+    let kitGate: ReleaseGateOutcome | null = null
     await this.prisma.$transaction(async (tx) => {
+      // Part Production kit gate (P2): runs before the status claim; OFF → null and nothing written; BLOCK → 409/403.
+      if (action === 'release' && this.kitGate) {
+        kitGate = await this.kitGate.checkRelease(tx, id, { override_reason: body.kit_override_reason, user: actor, userName })
+      }
       await claimStatus(tx, id, wo.status, data)
       if (spec.event) {
         await tx.work_order_event.create({
@@ -572,7 +582,10 @@ export class WorkOrdersService {
       }
     })
 
-    return this.findOne(id)
+    // kit_gate only when the gate ran (project mode WARN / BLOCK): OFF keeps the response exactly as before.
+    if (!kitGate) return this.findOne(id)
+    const g: ReleaseGateOutcome = kitGate
+    return { ...(await this.findOne(id)), kit_gate: { mode: g.mode, stage: g.stage, result: g.result, shortages: g.shortages, overridden: g.overridden, override_reason: g.override_reason } }
   }
 
   // ── Resume (T-WO.05 + manual hold/resume) ───────────────────────────────────

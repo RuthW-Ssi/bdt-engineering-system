@@ -41,6 +41,7 @@ vi.mock('../hooks/useMo', () => ({
   useMoDrawingRevStatus: () => ({ data: { items: drawingRevItems }, isLoading: drawingRevLoading, isError: drawingRevError }),
 }))
 vi.mock('../components/wo/WoVisualTab', () => ({ WoVisualTab: () => null }))
+vi.mock('../components/wo/KitGatePanel', () => ({ KitGatePanel: () => null }))
 vi.mock('sonner', () => ({ toast: { success: vi.fn(), error: vi.fn() } }))
 // The modal's own form is tested elsewhere — here it just confirms fixed actuals.
 const ACTUALS: ActualDatesValue = { actual_start: '2026-10-05T01:00:00.000Z', actual_finish: '2026-10-05T09:00:00.000Z', timeliness: 'ON_PLAN', delay_note: '' }
