@@ -1,4 +1,4 @@
-import { ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common'
+import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common'
 import type { Prisma } from '@prisma/client'
 import { PrismaService } from '../../prisma/prisma.service'
 import { markKey } from '../cutting-plan-plate-test/nc-plate'
@@ -23,6 +23,7 @@ export interface VoidGateQuery {
   assembly_mark: string
   stage: 'BU' | 'FIT'
   sets: number // sets the void takes away
+  action?: 'void' | 'scrap' // scrap of a BU piece: same check, worded as a warning (BuildupService.scrap never refuses)
 }
 
 /** Result of the gate on one WO (merged over the WO's projects — in practice one). */
@@ -36,6 +37,9 @@ export interface ReleaseGateOutcome extends GateEvaluation { overridden: boolean
 
 /** Permission that may override the gate and set the gate mode (plan §6 Q7). */
 export const GATE_OVERRIDE_PERMISSION = { module: 'part-production', action: 'delete' } as const
+
+/** Same floor as WoReleaseDto.kit_override_reason (@MinLength after trim) — checked again here on the trimmed text. */
+export const OVERRIDE_REASON_MIN = 10
 
 const MODE_RANK: Record<GateMode, number> = { OFF: 0, WARN: 1, BLOCK: 2 }
 const RESULT_RANK: Record<GateResult, number> = { OFF: 0, PASS: 1, WARN: 2, BLOCK: 3 }
@@ -85,15 +89,16 @@ export class KitGateService {
     return opId != null && preshop.has(opId) ? 'BU' : 'FIT'
   }
 
-  /** Effective issued sets + stage kit status of (zone, mark) from the project's kit allocation. */
+  /** Effective issued sets + stage kit status of (zone, mark) from the project's kit allocation. A mark ACTIVE on several
+   *  rows of the zone (sub-zones / slots) has its sets split over those rows by allocateKits, so the mark's issued
+   *  sets are the SUM over its rows — matching the WO need, which is also summed per (zone, mark). */
   private static kitOf(result: KitResult, zoneId: number, mark: string, stage: KitStage): Pick<GateMarkInput, 'issued' | 'kit_status'> {
     const key = markKey(mark)
     const hits = result.assemblies.filter(a => a.zone.id === zoneId && markKey(a.mark) === key).map(a => (stage === 'BU' ? a.kits.bu : a.kits.fit))
     if (!hits.length) return { issued: 0, kit_status: 'NO_KIT' }
     const real = hits.filter(k => k.status !== 'NA')
     if (!real.length) return { issued: 0, kit_status: 'NA' }
-    const best = real.reduce((b, k) => (k.sets_issued > b.sets_issued ? k : b))
-    return { issued: best.sets_issued, kit_status: best.status }
+    return { issued: real.reduce((n, k) => n + k.sets_issued, 0), kit_status: real[0].status }
   }
 
   /** Gate of one WO. `onlyActive` = skip projects whose mode is OFF (release path); the preview evaluates all. */
@@ -101,7 +106,7 @@ export class KitGateService {
     const wo = await db.work_order.findUnique({
       where: { id: woId },
       select: {
-        id: true, wo_code: true, source_routing_op_id: true,
+        id: true, wo_code: true, source_routing_op_id: true, mo_id: true, sequence: true,
         marks: { where: { removed_at: null }, select: { qty_planned: true, bom_assembly: { select: { assembly_mark: true, dispatch: { select: { project_id: true, zone_id: true } } } } } },
       },
     })
@@ -118,18 +123,24 @@ export class KitGateService {
       else needs.set(k, { project_id, zone_id, mark: m.bom_assembly.assembly_mark.trim(), key, need: needOf(m.qty_planned) })
     }
     const projectIds = [...new Set([...needs.values()].map(n => n.project_id))].sort((a, b) => a - b)
+    // Lock BEFORE reading the modes, so a mode switched OFF→BLOCK by a concurrent PUT cannot be missed by this release.
+    if (lock) await lock(projectIds)
     const modes = new Map<number, GateMode>()
     for (const p of projectIds) modes.set(p, await this.modeOf(p, db))
     const active = projectIds.filter(p => !onlyActive || modes.get(p) !== 'OFF')
     if (!active.length) return null
-    if (lock) await lock(active)
 
     const stage = KitGateService.stageOf(wo.source_routing_op_id, await this.preshopOpIds(db))
-    // Released on OTHER WOs of the same operation, same assemblies (non-removed marks only).
+    // Released on OTHER WOs of the same operation, same assemblies (non-removed marks only). A WO without a routing op
+    // (legacy rows from before source_routing_op_id, migration 20260616220000) is "the same operation" only as
+    // (mo_id, sequence) — never every null-op WO of the project.
+    const sameOp: Prisma.work_orderWhereInput = wo.source_routing_op_id != null
+      ? { source_routing_op_id: wo.source_routing_op_id }
+      : { source_routing_op_id: null, mo_id: wo.mo_id, sequence: wo.sequence }
     const others = await db.work_order_mark.findMany({
       where: {
         removed_at: null,
-        work_order: { id: { not: wo.id }, source_routing_op_id: wo.source_routing_op_id, status: { in: ['RELEASED', 'IN_PROGRESS', 'PAUSED', 'DONE', 'ON_HOLD'] } },
+        work_order: { id: { not: wo.id }, ...sameOp, status: { in: ['RELEASED', 'IN_PROGRESS', 'PAUSED', 'DONE', 'ON_HOLD'] } },
         bom_assembly: { dispatch: { project_id: { in: active } } },
       },
       select: { qty_planned: true, work_order: { select: { status: true, released_at: true } }, bom_assembly: { select: { assembly_mark: true, dispatch: { select: { project_id: true, zone_id: true } } } } },
@@ -184,16 +195,17 @@ export class KitGateService {
   }
 
   /**
-   * Called by WorkOrdersService.transition('release') inside its transaction, BEFORE claimStatus. Returns null when
-   * every project of the WO is OFF (nothing read beyond the settings, nothing written). Otherwise takes the projects'
-   * kit locks (same lock as kit issue / void), evaluates, and:
+   * Called by WorkOrdersService.transition('release') inside its transaction, BEFORE claimStatus. Takes the WO's
+   * projects' kit locks first (same lock as kit issue / void), then returns null when every project is OFF (nothing read
+   * beyond the settings, nothing written). Otherwise evaluates, and:
    *  PASS → outcome; WARN → outcome + EDIT event with the shortage note; BLOCK without override → 409 KIT_GATE;
    *  BLOCK with kit_override_reason → 403 unless part-production:delete, else outcome + event + cutting_plan_change.
    */
   async checkRelease(tx: Db, woId: number, opts: { override_reason?: string | null; user?: Pick<JwtPayload, 'sub' | 'role'> | null; userName: string }): Promise<ReleaseGateOutcome | null> {
+    const reason = opts.override_reason?.trim() || null
+    if (reason != null && reason.length < OVERRIDE_REASON_MIN) throw new BadRequestException(`kit_override_reason must be at least ${OVERRIDE_REASON_MIN} characters (not counting leading / trailing spaces)`)
     const g = await this.evaluateWo(tx, woId, true, this.lockProjects(tx))
     if (!g) return null
-    const reason = opts.override_reason?.trim() || null
     if (g.result === 'BLOCK') {
       const can = await this.canOverride(opts.user)
       if (!reason) {
@@ -215,7 +227,8 @@ export class KitGateService {
     return { ...g, overridden: false, override_reason: null }
   }
 
-  /** Hook called by KitIssueService.void() (inside its tx, under the project's kit lock) before anything is written:
+  /** Hook called by KitIssueService.void() and BuildupService.scrap() (inside their tx, under the project's kit lock)
+   *  before anything is written:
    *  why the void would leave effective issued sets of (assembly, stage) below the sets already released to WOs on any
    *  operation of that stage, or null when it may go ahead. Runs whatever the gate mode (a void never orphans a WO). */
   async voidBlockReason(tx: Db, q: VoidGateQuery): Promise<string | null> {
@@ -227,21 +240,25 @@ export class KitGateService {
         work_order: { status: { in: ['RELEASED', 'IN_PROGRESS', 'PAUSED', 'DONE', 'ON_HOLD'] } },
         bom_assembly: { dispatch: { project_id: q.project_id, zone_id: q.zone_id } },
       },
-      select: { qty_planned: true, work_order: { select: { status: true, released_at: true, source_routing_op_id: true } }, bom_assembly: { select: { assembly_mark: true } } },
+      select: { qty_planned: true, work_order: { select: { status: true, released_at: true, source_routing_op_id: true, mo_id: true, sequence: true } }, bom_assembly: { select: { assembly_mark: true } } },
     })
-    const byOp = new Map<number | null, number>()
+    // Per operation: routing op id, or (mo_id, sequence) for a legacy WO without one (see evaluateWo).
+    const byOp = new Map<string, { op: number | null; released: number }>()
     for (const r of rows) {
       if (markKey(r.bom_assembly.assembly_mark) !== key || !holdsSets(r.work_order)) continue
       if (KitGateService.stageOf(r.work_order.source_routing_op_id, preshop) !== q.stage) continue
       const op = r.work_order.source_routing_op_id
-      byOp.set(op, (byOp.get(op) ?? 0) + needOf(r.qty_planned))
+      const k = op != null ? `op:${op}` : `mo:${r.work_order.mo_id}|${r.work_order.sequence}`
+      const had = byOp.get(k) ?? { op, released: 0 }
+      had.released += needOf(r.qty_planned)
+      byOp.set(k, had)
     }
-    if (![...byOp.values()].some(v => v > 0)) return null
+    if (![...byOp.values()].some(v => v.released > 0)) return null
     const { result } = await this.kits.projectKits(q.project_id, tx)
     const kit = KitGateService.kitOf(result, q.zone_id, q.assembly_mark, q.stage)
     if (kit.kit_status === 'NA' || kit.kit_status === 'NO_KIT') return null
-    const opIds = [...byOp.keys()].filter((o): o is number => o != null)
+    const opIds = [...byOp.values()].map(v => v.op).filter((o): o is number => o != null)
     const codes = new Map((opIds.length ? await tx.mrp_routing_workcenter.findMany({ where: { id: { in: opIds } }, select: { id: true, op_code: true, name: true } }) : []).map(o => [o.id, `${o.op_code} ${o.name}`]))
-    return voidGateError(q.stage, q.assembly_mark, kit.issued, q.sets, [...byOp.entries()].map(([op, released]) => ({ op: op == null ? 'an operation' : codes.get(op) ?? `operation ${op}`, released })))
+    return voidGateError(q.stage, q.assembly_mark, kit.issued, q.sets, [...byOp.values()].map(({ op, released }) => ({ op: op == null ? 'an operation' : codes.get(op) ?? `operation ${op}`, released })), q.action)
   }
 }

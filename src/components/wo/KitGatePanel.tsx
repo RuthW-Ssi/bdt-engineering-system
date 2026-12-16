@@ -27,7 +27,7 @@ interface Props {
   previewEnabled: boolean
   /** 409 KIT_GATE body from a refused release */
   conflict: KitGateConflict | null
-  /** kit_gate block of a successful release (WARN shows its shortages) */
+  /** kit_gate block of a successful release (WARN or an overridden BLOCK shows its shortages) */
   released: KitGateRelease | null
   onOverride: (reason: string) => void
   overriding?: boolean
@@ -40,10 +40,10 @@ export function KitGatePanel({ woId, previewEnabled, conflict, released, onOverr
   const preview = useQuery({ queryKey: ['pp-gate', woId], queryFn: () => ppTraceApi.gatePreview(woId), enabled: previewEnabled })
   const p = preview.data
 
-  if (released && released.result === 'WARN') {
+  if (released && (released.result === 'WARN' || released.overridden)) {
     return (
       <div role="status" className="border-b border-amber-300 bg-amber-50 px-6 py-3 text-sm text-amber-900">
-        <div className="font-semibold">Released with a kit warning{released.overridden ? ' (override)' : ''}</div>
+        <div className="font-semibold">{released.overridden ? 'Released with kit gate override' : 'Released with a kit warning'}</div>
         <div>Kit for these marks was not fully issued when this work order was released.{released.override_reason ? ` Reason: ${released.override_reason}` : ''}</div>
         <Shortages rows={released.shortages} />
       </div>

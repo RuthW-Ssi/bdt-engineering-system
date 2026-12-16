@@ -2,6 +2,7 @@ import { BadRequestException, ConflictException, Injectable, NotFoundException }
 import { PrismaService } from '../../prisma/prisma.service'
 import { coCode, plateCode } from './co-rules'
 import { KitService, asmKey, stageSummary } from './kit.service'
+import { KitGateService } from './kit-gate.service'
 import { BU_STATUS, buPieceCode, buTransitionError, kitIssueCode, PP_KIT_LOCK } from './kit-issue-rules'
 import { LOCATION, LOCATION_KIND } from './locations'
 import { logPpChanges, PP_ENTITY } from './pp-history'
@@ -13,7 +14,7 @@ import type { BuPieceListQueryDto } from './dto/buildup.dto'
 // build-up board (plan p2-dev-plan.md §3 BU piece). Kit issue / void live in KitIssueService.
 @Injectable()
 export class BuildupService {
-  constructor(private readonly prisma: PrismaService, private readonly kits: KitService) {}
+  constructor(private readonly prisma: PrismaService, private readonly kits: KitService, private readonly gate: KitGateService) {}
 
   async list(q: BuPieceListQueryDto) {
     const rows = await this.prisma.pp_bu_piece.findMany({
@@ -93,22 +94,31 @@ export class BuildupService {
   }
 
   /** IN_PROCESS / IN_STOCK → SCRAPPED (final). The assembly's effective Kit-BU sets drop by one, so its plates show
-   *  as needed again. Under the kit lock so a concurrent Kit-FIT cannot take the piece meanwhile. */
+   *  as needed again. Under the kit lock so a concurrent Kit-FIT cannot take the piece meanwhile. A scrap is a physical
+   *  fact, so it is never refused: when it leaves Kit-BU below the sets already released to BU work orders, the gate's
+   *  reason comes back as `gate_warning` and is written to the piece's history. */
   async scrap(id: number, reason: string, uid: number) {
     const head = await this.prisma.pp_bu_piece.findUnique({ where: { id }, select: { project_id: true } })
     if (!head) throw new NotFoundException(`BU piece ${id} not found`)
     return this.prisma.$transaction(async tx => {
       await tx.$queryRaw`SELECT 1 FROM (SELECT pg_advisory_xact_lock(${PP_KIT_LOCK}::int, ${head.project_id}::int)) l`
-      const p = await tx.pp_bu_piece.findUnique({ where: { id }, select: { id: true, status: true, location: true } })
+      const p = await tx.pp_bu_piece.findUnique({ where: { id }, select: { id: true, status: true, location: true, project_id: true, zone_id: true, assembly_mark: true, kit_issue_id: true } })
       if (!p) throw new NotFoundException(`BU piece ${id} not found`)
       const err = buTransitionError('scrap', p.status)
       if (err) throw new ConflictException(err)
+      // Before the update: the gate must see the sets as they are now (issued − scrapped), minus this one piece.
+      const gateWarning = await this.gate.voidBlockReason(tx, {
+        issue_id: p.kit_issue_id, project_id: p.project_id, zone_id: p.zone_id, assembly_mark: p.assembly_mark, stage: 'BU', sets: 1, action: 'scrap',
+      })
       const now = new Date()
       const res = await tx.pp_bu_piece.updateMany({ where: { id, status: p.status }, data: { status: BU_STATUS.SCRAPPED, scrap_reason: reason } })
       if (res.count === 0) throw new ConflictException('The BU piece was changed by someone else — reload and try again')
       await writeStockMoves(tx, { bu_piece_id: id, from: p.location, to: null, reason: 'SCRAP', ref: { type: STOCK_REF.BU, id }, note: reason, uid, at: now })
-      await logPpChanges(tx, uid, { entity: PP_ENTITY.BU, entityId: id, field: 'status', oldValue: p.status, newValue: `${BU_STATUS.SCRAPPED}: ${reason}` })
-      return { id, code: buPieceCode(id), status: BU_STATUS.SCRAPPED, scrap_reason: reason }
+      await logPpChanges(tx, uid, [
+        { entity: PP_ENTITY.BU, entityId: id, field: 'status', oldValue: p.status, newValue: `${BU_STATUS.SCRAPPED}: ${reason}` },
+        ...(gateWarning ? [{ entity: PP_ENTITY.BU, entityId: id, field: 'kit_gate_warning', newValue: gateWarning }] : []),
+      ])
+      return { id, code: buPieceCode(id), status: BU_STATUS.SCRAPPED, scrap_reason: reason, gate_warning: gateWarning }
     })
   }
 

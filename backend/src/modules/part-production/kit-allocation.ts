@@ -20,6 +20,10 @@ import { isBuRole, PartRole } from './bu-role-suggest'
 // Pieces already issued to a kit belong to that assembly: the free pool of a mark is Σ(qty_sorted − qty_issued) and
 // each line's open demand is demand − issued; the P1 numbers (sorted / cut) count issued pieces as sorted.
 // Effective BU sets issued = issued − SCRAPPED BU pieces (a scrapped piece's plates must be issued again).
+// Kit issues and BU pieces are stored per (zone, assembly mark), so the caller passes the mark's zone totals on every
+// ACTIVE row of that mark. A zone can hold the same mark ACTIVE more than once (sub-zones / slots: 56 such groups in prod,
+// 2026-12): the totals are split over those rows in erection order, each row up to its own qty, the rest on the last
+// row — so the mark's sets are counted once, never once per row.
 
 export const KIT_STATUSES = ['NO_PLATE_PARTS', 'NOT_STARTED', 'PARTIAL', 'CUT', 'COMPLETE'] as const
 export type KitStatus = (typeof KIT_STATUSES)[number]
@@ -200,14 +204,28 @@ export function allocateKits(assemblies: KitAssemblyInput[], tags: KitTagInput[]
     return n
   }
 
+  // Same (zone, mark) rows: how many, and what of the zone totals is still to hand out (see header).
+  const groupKey = (a: KitAssemblyInput) => `${a.zone.id}|${markKey(a.mark)}`
+  const groupRows = new Map<string, number>()
+  for (const { a } of prepared) groupRows.set(groupKey(a), (groupRows.get(groupKey(a)) ?? 0) + 1)
+  const groupLeft = new Map<string, { bu: number; fit: number; inStock: number; rows: number }>()
+
   const demandByKey = new Map<string, number>()
   const out: KitAssembly[] = prepared.map(({ a, qty, lines }) => {
     const hasBu = lines.some(l => isBuRole(l.role))
     const pieces = a.bu_pieces ?? { in_process: 0, in_stock: 0, issued: 0, scrapped: 0 }
-    const setsIssued: Record<KitStage, number> = {
-      BU: hasBu ? Math.max(0, (a.issued?.bu ?? 0) - pieces.scrapped) : 0,
-      FIT: a.issued?.fit ?? 0,
+    const gk = groupKey(a)
+    let grp = groupLeft.get(gk)
+    if (!grp) {
+      grp = { bu: Math.max(0, (a.issued?.bu ?? 0) - pieces.scrapped), fit: a.issued?.fit ?? 0, inStock: pieces.in_stock, rows: groupRows.get(gk)! }
+      groupLeft.set(gk, grp)
     }
+    const last = --grp.rows === 0
+    const share = (have: number, cap: number) => (last ? have : Math.min(have, cap))
+    const bu = share(grp.bu, qty); grp.bu -= bu
+    const fit = share(grp.fit, qty); grp.fit -= fit
+    const inStock = share(grp.inStock, Math.max(0, qty - fit)); grp.inStock -= inStock
+    const setsIssued: Record<KitStage, number> = { BU: hasBu ? bu : 0, FIT: fit }
     const stageLines: Record<KitStage, StageKitLine[]> = { BU: [], FIT: [] }
     const kitLines: KitLine[] = lines.map(l => {
       const demand = l.qty_per_set * qty
@@ -243,7 +261,7 @@ export function allocateKits(assemblies: KitAssemblyInput[], tags: KitTagInput[]
       lines: kitLines,
       kits: {
         bu: stageKit(stageLines.BU, qty, setsIssued.BU, null),
-        fit: stageKit(stageLines.FIT, qty, setsIssued.FIT, hasBu ? pieces.in_stock : null),
+        fit: stageKit(stageLines.FIT, qty, setsIssued.FIT, hasBu ? inStock : null),
       },
     }
   })

@@ -65,11 +65,14 @@ export function gateNote(e: Pick<GateEvaluation, 'mode' | 'stage' | 'shortages'>
   return list ? `${head} — ${list}` : head
 }
 
-/** Void check: why voiding `sets` would leave issued below what operations already released, or null. */
-export function voidGateError(stage: KitStage, assemblyMark: string, issued: number, sets: number, releasedByOp: { op: string; released: number }[]): string | null {
+/** Void check: why voiding `sets` would leave issued below what operations already released, or null.
+ *  action 'scrap' (a BU piece scrapped — never refused, only warned) words it as a warning instead of a refusal. */
+export function voidGateError(stage: KitStage, assemblyMark: string, issued: number, sets: number, releasedByOp: { op: string; released: number }[], action: 'void' | 'scrap' = 'void'): string | null {
   const worst = releasedByOp.reduce<{ op: string; released: number } | null>((w, r) => (!w || r.released > w.released ? r : w), null)
   if (!worst || worst.released <= 0) return null
   const after = issued - sets
   if (after >= worst.released) return null
-  return `Cannot void: ${assemblyMark} Kit-${stage} would drop to ${Math.max(0, after)} issued set(s) but ${worst.released} set(s) are already released to work orders on ${worst.op}`
+  const left = Math.max(0, after)
+  if (action === 'scrap') return `Kit gate: scrapping leaves ${assemblyMark} Kit-${stage} at ${left} issued set(s) but ${worst.released} set(s) are already released to work orders on ${worst.op} — issue the kit again`
+  return `Cannot void: ${assemblyMark} Kit-${stage} would drop to ${left} issued set(s) but ${worst.released} set(s) are already released to work orders on ${worst.op}`
 }

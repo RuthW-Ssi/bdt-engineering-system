@@ -1,15 +1,15 @@
-import { ConflictException, ForbiddenException } from '@nestjs/common'
+import { BadRequestException, ConflictException, ForbiddenException } from '@nestjs/common'
 import { KitGateService } from './kit-gate.service'
 
 // In-memory world for the WO release kit gate: WOs with marks, project settings, and stubbed kit numbers
 // (KitService.projectKits is covered by its own specs; here only the stage kits' status / sets_issued matter).
 type Kit = { status: string; sets_issued: number }
-type Wo = { id: number; wo_code: string; status: string; released_at: Date | null; op: number | null; marks: { mark: string; zone: number; project: number; qty: number; removed?: boolean }[] }
+type Wo = { id: number; wo_code: string; status: string; released_at: Date | null; op: number | null; mo?: number; seq?: number; marks: { mark: string; zone: number; project: number; qty: number; removed?: boolean }[] }
 
 const PRESHOP_OPS = [122, 123] // OP-000 / OP-001 (SYS-PRESHOP)
 const FIT_OP = 500
 
-function world(opts: { mode?: string | null; kits?: Record<string, { bu: Kit; fit: Kit }>; wos?: Wo[]; perms?: Record<number, boolean> } = {}) {
+function world(opts: { mode?: string | null; kits?: Record<string, { bu: Kit; fit: Kit }>; dupKits?: { mark: string; bu: Kit; fit: Kit }[]; wos?: Wo[]; perms?: Record<number, boolean> } = {}) {
   const st = {
     mode: opts.mode ?? null,
     wos: opts.wos ?? [],
@@ -24,6 +24,8 @@ function world(opts: { mode?: string | null; kits?: Record<string, { bu: Kit; fi
     if (!f) return true
     if (f.id?.not != null && w.id === f.id.not) return false
     if ('source_routing_op_id' in f && f.source_routing_op_id !== w.op) return false
+    if ('mo_id' in f && f.mo_id !== (w.mo ?? 1)) return false
+    if ('sequence' in f && f.sequence !== (w.seq ?? 10)) return false
     if (f.status?.in && !f.status.in.includes(w.status)) return false
     return true
   }
@@ -48,7 +50,7 @@ function world(opts: { mode?: string | null; kits?: Record<string, { bu: Kit; fi
         const w = st.wos.find(x => x.id === where.id)
         if (!w) return null
         return {
-          id: w.id, wo_code: w.wo_code, source_routing_op_id: w.op,
+          id: w.id, wo_code: w.wo_code, source_routing_op_id: w.op, mo_id: w.mo ?? 1, sequence: w.seq ?? 10,
           marks: w.marks.filter(m => !m.removed).map(m => ({ qty_planned: String(m.qty), bom_assembly: { assembly_mark: m.mark, dispatch: { project_id: m.project, zone_id: m.zone } } })),
         }
       }),
@@ -58,7 +60,7 @@ function world(opts: { mode?: string | null; kits?: Record<string, { bu: Kit; fi
         .filter(({ w, m }) => !m.removed && matchWo(w, where.work_order) && matchDispatch(m, where.bom_assembly?.dispatch))
         .map(({ w, m }) => ({
           qty_planned: String(m.qty),
-          work_order: { status: w.status, released_at: w.released_at, source_routing_op_id: w.op },
+          work_order: { status: w.status, released_at: w.released_at, source_routing_op_id: w.op, mo_id: w.mo ?? 1, sequence: w.seq ?? 10 },
           bom_assembly: { assembly_mark: m.mark, dispatch: { project_id: m.project, zone_id: m.zone } },
         }))),
     },
@@ -73,7 +75,10 @@ function world(opts: { mode?: string | null; kits?: Record<string, { bu: Kit; fi
   const kits = {
     projectKits: jest.fn(async () => ({
       result: {
-        assemblies: Object.entries(st.kits).map(([mark, k], i) => ({ id: 10 + i, mark, zone: { id: 1 }, kits: k })),
+        assemblies: [
+          ...Object.entries(st.kits).map(([mark, k], i) => ({ id: 10 + i, mark, zone: { id: 1 }, kits: k })),
+          ...(opts.dupKits ?? []).map(({ mark, bu, fit }, i) => ({ id: 100 + i, mark, zone: { id: 1 }, kits: { bu, fit } })),
+        ],
       },
     })),
   }
@@ -92,10 +97,12 @@ const release = (svc: KitGateService, db: any, id: number, o: { reason?: string;
   svc.checkRelease(db, id, { override_reason: o.reason, user: o.user ?? planner, userName: 'tester' })
 
 describe('KitGateService.checkRelease', () => {
-  it('OFF (no setting row): returns null — no lock, no kit read, nothing written', async () => {
+  it('OFF (no setting row): returns null — project lock taken before the mode read, no kit read, nothing written', async () => {
     const w = world({ wos: [wo(1, 122, [m('A1', 2)])], kits: { A1: { bu: kit('NOT_STARTED', 0), fit: NA } } })
     expect(await release(w.svc, w.db, 1)).toBeNull()
-    expect(w.st.locks).toEqual([])
+    expect(w.st.locks).toEqual([1])
+    expect(w.db.$queryRaw.mock.invocationCallOrder[0]).toBeLessThan(w.db.pp_project_setting.findUnique.mock.invocationCallOrder[0])
+    expect(w.db.work_order_mark.findMany).not.toHaveBeenCalled()
     expect(w.kits.projectKits).not.toHaveBeenCalled()
     expect(w.st.events).toEqual([])
   })
@@ -166,6 +173,35 @@ describe('KitGateService.checkRelease', () => {
     expect(err.getResponse().shortages).toEqual([{ assembly_mark: 'A1', need: 2, issued: 3, released: 2 }])
     w.st.wos[1].marks[0].qty = 1
     expect(await release(w.svc, w.db, 2)).toMatchObject({ result: 'PASS' })
+  })
+
+  it('WOs without a routing op count as one operation only per (mo_id, sequence), not every null-op WO', async () => {
+    const wos = [
+      { ...wo(1, null, [m('A1', 2)], 'RELEASED'), mo: 2, seq: 10 }, // another MO's legacy WO
+      { ...wo(2, null, [m('A1', 1)], 'RELEASED'), mo: 1, seq: 20 }, // same MO, other step
+      { ...wo(3, null, [m('A1', 1)], 'RELEASED'), mo: 1, seq: 10 }, // same MO + sequence: counts
+      { ...wo(4, null, [m('A1', 1)]), mo: 1, seq: 10 },
+    ]
+    const w = world({ mode: 'BLOCK', wos, kits: { A1: { bu: NA, fit: kit('ISSUED_PARTIAL', 2) } } })
+    expect(await release(w.svc, w.db, 4)).toMatchObject({ result: 'PASS', marks: [expect.objectContaining({ need: 1, issued: 2, released: 1 })] })
+    // void: each legacy (mo, sequence) is its own operation; the worst one is 2 (MO 2), not 2+1+1
+    expect(await w.svc.voidBlockReason(w.db, { issue_id: 9, project_id: 1, zone_id: 1, assembly_mark: 'A1', stage: 'FIT', sets: 1 }))
+      .toMatch(/drop to 1 issued set\(s\) but 2 set\(s\)/)
+  })
+
+  it('padded override reason shorter than 10 characters after trim → 400 before any lock', async () => {
+    const w = world({ mode: 'BLOCK', wos: [wo(1, 122, [m('A1', 1)])], kits: { A1: { bu: kit('READY', 0), fit: NA } }, perms: { 7: true } })
+    await expect(release(w.svc, w.db, 1, { reason: '     short     ' })).rejects.toBeInstanceOf(BadRequestException)
+    expect(w.st.locks).toEqual([])
+    expect(w.st.events).toEqual([])
+  })
+
+  it('a mark ACTIVE on two rows of the zone: issued sets are summed over the rows (allocateKits splits them)', async () => {
+    const w = world({ mode: 'BLOCK', wos: [wo(1, FIT_OP, [m('B1', 5)])], dupKits: [
+      { mark: 'B1', bu: NA, fit: kit('ISSUED', 3) },
+      { mark: 'b1 ', bu: NA, fit: kit('ISSUED', 2) },
+    ] })
+    expect(await release(w.svc, w.db, 1)).toMatchObject({ result: 'PASS', marks: [expect.objectContaining({ need: 5, issued: 5 })] })
   })
 })
 

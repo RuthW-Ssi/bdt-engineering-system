@@ -62,6 +62,18 @@ describe('RolesService', () => {
     expect(prisma.pp_part_role.update).not.toHaveBeenCalled()
   })
 
+  it('409 when a non-void Kit-FIT exists for the assembly; a VOID Kit-FIT does not lock it', async () => {
+    const issues = [{ assembly_mark: 'CA1-1', stage: 'FIT', status: 'VOID' }]
+    prisma.pp_kit_issue.findMany.mockImplementation(async ({ where }: any) =>
+      issues.filter(i => i.status === where.status && (where.stage == null || i.stage === where.stage)).map(i => ({ assembly_mark: i.assembly_mark })))
+    prisma.pp_part_role.findMany.mockResolvedValue([{ id: 5, assembly_mark: 'CA1-1', part_mark: 'w1', role: 'WEB', source: 'AUTO' }])
+    const change = { project_id: 1, zone_id: 2, items: [{ assembly_mark: 'CA1-1', part_mark: 'w1', role: 'FIT' as const }] }
+    await expect(svc.put(change, 7)).resolves.toEqual({ changed: 1, created: 0, updated: 1 })
+    issues[0].status = 'ISSUED'
+    await expect(svc.put(change, 7)).rejects.toThrow('a Kit-BU / Kit-FIT has been issued')
+    expect((await svc.list(1, 2)).assemblies[0].locked).toBe(true)
+  })
+
   it('400 for a mark that is not in the zone / not a part of the assembly', async () => {
     await expect(svc.put({ project_id: 1, zone_id: 2, items: [{ assembly_mark: 'XX', part_mark: 'w1', role: 'WEB' }] }, 7)).rejects.toBeInstanceOf(BadRequestException)
     await expect(svc.put({ project_id: 1, zone_id: 2, items: [{ assembly_mark: 'CA1-1', part_mark: 'zz', role: 'WEB' }] }, 7)).rejects.toBeInstanceOf(BadRequestException)

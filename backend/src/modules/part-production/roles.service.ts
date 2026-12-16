@@ -10,7 +10,8 @@ import type { PutRolesDto } from './dto/role.dto'
 // Part Production P2 — web / flange part roles per assembly (plan p2-dev-plan.md §3 Roles). Suggestions are computed
 // on read (bu-role-suggest.ts) and stored only when the planner confirms (AUTO = accepted suggestion, MANUAL = set by
 // hand). Keyed by names (project, zone, assembly mark, part mark — compared with markKey) because BOM rows are
-// re-created per upload. A role cannot change once a non-void Kit-BU issue exists for the assembly (409).
+// re-created per upload. A role cannot change once a non-void kit issue (Kit-BU or Kit-FIT) exists for the assembly (409):
+// a role moves a plate between the two stage kits, so either issue would stop matching its kit.
 @Injectable()
 export class RolesService {
   constructor(private readonly prisma: PrismaService) {}
@@ -32,12 +33,12 @@ export class RolesService {
   /** Assemblies of a zone with their plate parts: stored role (if any) + suggestion + whether roles are locked. */
   async list(projectId: number, zoneId: number) {
     const { zone, assemblies } = await this.zoneAssemblies(projectId, zoneId)
-    const [stored, buIssues] = await Promise.all([
+    const [stored, kitIssues] = await Promise.all([
       this.prisma.pp_part_role.findMany({ where: { project_id: projectId, zone_id: zoneId }, select: { id: true, assembly_mark: true, part_mark: true, role: true, source: true, write_date: true } }),
-      this.prisma.pp_kit_issue.findMany({ where: { project_id: projectId, zone_id: zoneId, stage: 'BU', status: KIT_ISSUE_STATUS.ISSUED }, select: { assembly_mark: true } }),
+      this.prisma.pp_kit_issue.findMany({ where: { project_id: projectId, zone_id: zoneId, status: KIT_ISSUE_STATUS.ISSUED }, select: { assembly_mark: true } }),
     ])
     const storedOf = new Map(stored.map(r => [`${markKey(r.assembly_mark)}|${markKey(r.part_mark)}`, r]))
-    const locked = new Set(buIssues.map(i => markKey(i.assembly_mark)))
+    const locked = new Set(kitIssues.map(i => markKey(i.assembly_mark)))
     const rows = assemblies.map(a => {
       const s = suggestRoles(a.assembly_parts.map(ap => ({ part_mark: ap.part.part_mark, profile: ap.part.profile, length_mm: ap.part.length_mm == null ? null : Number(ap.part.length_mm), qty_per_set: Number(ap.qty) })))
       const ak = markKey(a.assembly_mark)
@@ -61,7 +62,7 @@ export class RolesService {
   }
 
   /** Upsert roles (items) and/or accept every high-confidence suggestion of the zone that has no stored role yet.
-   *  One tx under the project's kit lock, so a role cannot change while a Kit-BU is being issued. */
+   *  One tx under the project's kit lock, so a role cannot change while a kit is being issued. */
   async put(dto: PutRolesDto, uid: number) {
     const { project_id: projectId, zone_id: zoneId } = dto
     const { assemblies } = await this.zoneAssemblies(projectId, zoneId)
@@ -97,10 +98,10 @@ export class RolesService {
       const changed = [...wanted].filter(([k, w]) => storedOf.get(k)?.role !== w.role)
       if (!changed.length) return { changed: 0, created: 0, updated: 0 }
       const touched = [...new Set(changed.map(([, w]) => w.assembly_mark))]
-      const buIssues = await tx.pp_kit_issue.findMany({ where: { project_id: projectId, zone_id: zoneId, stage: 'BU', status: KIT_ISSUE_STATUS.ISSUED }, select: { assembly_mark: true } })
-      const locked = new Set(buIssues.map(i => markKey(i.assembly_mark)))
+      const issued = await tx.pp_kit_issue.findMany({ where: { project_id: projectId, zone_id: zoneId, status: KIT_ISSUE_STATUS.ISSUED }, select: { assembly_mark: true } })
+      const locked = new Set(issued.map(i => markKey(i.assembly_mark)))
       const lockedHit = touched.filter(m => locked.has(markKey(m)))
-      if (lockedHit.length) throw new ConflictException(`Roles of ${lockedHit.join(', ')} cannot change: a Kit-BU has been issued (void it first)`)
+      if (lockedHit.length) throw new ConflictException(`Roles of ${lockedHit.join(', ')} cannot change: a Kit-BU / Kit-FIT has been issued (void it first)`)
 
       const history: PpChange[] = []
       let created = 0, updated = 0

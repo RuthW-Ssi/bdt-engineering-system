@@ -57,6 +57,15 @@ describe('KitGatePanel', () => {
     expect(screen.getByText('C2')).toBeInTheDocument()
   })
 
+  it('shows an overridden BLOCK release with its reason', () => {
+    const released: KitGateRelease = { mode: 'BLOCK', stage: 'FIT', result: 'BLOCK', shortages: [{ assembly_mark: 'E5', need: 3, issued: 1, released: 0 }], overridden: true, override_reason: 'customer waiting, kit due Monday' }
+    renderPanel({ released })
+    const panel = screen.getByRole('status')
+    expect(panel).toHaveTextContent('Released with kit gate override')
+    expect(panel).toHaveTextContent('Reason: customer waiting, kit due Monday')
+    expect(screen.getByText('E5')).toBeInTheDocument()
+  })
+
   it('shows the preview and renders nothing when the gate is OFF', async () => {
     vi.spyOn(ppTraceApi, 'gatePreview').mockResolvedValue({ wo_id: 3, wo_code: 'WO-3', op_id: 1, mode: 'WARN', stage: 'BU', result: 'WARN', marks: [], shortages: [{ assembly_mark: 'D3', need: 1, issued: 0, released: 0 }], can_override: false })
     renderPanel({ previewEnabled: true })

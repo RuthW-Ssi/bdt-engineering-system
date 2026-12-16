@@ -1,5 +1,5 @@
 import { ArrayMinSize, IsArray, IsEnum, IsInt, IsISO8601, IsNumber, IsOptional, IsPositive, IsString, MaxLength, Min, MinLength, ValidateNested } from 'class-validator'
-import { Type } from 'class-transformer'
+import { Transform, Type } from 'class-transformer'
 import { WoTimeliness } from '@prisma/client'
 import { MarkQcBreakdownDto } from './mark-qc-breakdown.dto'
 
@@ -26,6 +26,7 @@ export class WoNoteDto {
  *  project's kit gate is BLOCK and the kit is short; WorkOrdersService → KitGateService checks part-production:delete. */
 export class WoReleaseDto extends WoNoteDto {
   @IsOptional()
+  @Transform(({ value }) => (typeof value === 'string' ? value.trim() : value))
   @IsString()
   @MinLength(10)
   @MaxLength(500)

@@ -70,6 +70,25 @@ describe('kit-allocation P2 stage kits', () => {
     expect(done.assemblies[0].kits.fit).toMatchObject({ sets_issued: 3, sets_ready: 0, status: 'ISSUED' })
   })
 
+  it('same mark ACTIVE on two rows of one zone (sub-zones): zone totals are split over the rows, never counted twice', () => {
+    // Issues / BU pieces are stored per (zone, mark): the caller passes the same totals on both rows.
+    const totals = { issued: { bu: 4, fit: 2 }, bu_pieces: { in_process: 0, in_stock: 2, issued: 2, scrapped: 1 } }
+    const z = zone(1, 1)
+    const rows = [asm(7, 'B1', 3, BH, { zone: z, ...totals }), asm(4, 'b1 ', 2, BH, { zone: z, ...totals })]
+    const r = allocateKits(rows, [], [])
+    // erection order inside the zone: natural mark, then id → row 4 first (B1 vs "b1 " compare equal on markKey only;
+    // natural('b1 ', 'B1') decides). Whatever the order, the shares add up to the totals.
+    const sum = (f: (a: (typeof r.assemblies)[number]) => number) => r.assemblies.reduce((n, a) => n + f(a), 0)
+    expect(sum(a => a.kits.bu.sets_issued)).toBe(3) // 4 issued − 1 scrapped
+    expect(sum(a => a.kits.fit.sets_issued)).toBe(2)
+    expect(sum(a => a.kits.fit.bu_in_stock ?? 0)).toBe(2)
+    const [first, second] = r.assemblies
+    expect(first.kits.bu.sets_issued).toBe(first.qty) // first row filled up to its qty, the rest on the last row
+    expect(second.kits.bu.sets_issued).toBe(3 - first.qty)
+    // same result whatever the input order
+    expect(allocateKits([...rows].reverse(), [], []).assemblies.map(a => [a.id, a.kits.bu.sets_issued, a.kits.fit.sets_issued])).toEqual(r.assemblies.map(a => [a.id, a.kits.bu.sets_issued, a.kits.fit.sets_issued]))
+  })
+
   it('kit numbers do not depend on input order (deterministic)', () => {
     const as = [asm(1, 'A', 2, BH), asm(2, 'B', 2, BH, { issued: { bu: 1, fit: 0 } })]
     const ts = [tag('w', 3, 3, 1), tag('f', 6, 5, 2), tag('s', 8, 8)]
