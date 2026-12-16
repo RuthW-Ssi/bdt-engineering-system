@@ -24,6 +24,12 @@ import { isBuRole, PartRole } from './bu-role-suggest'
 // ACTIVE row of that mark. A zone can hold the same mark ACTIVE more than once (sub-zones / slots: 56 such groups in prod,
 // 2026-12): the totals are split over those rows in erection order, each row up to its own qty, the rest on the last
 // row — so the mark's sets are counted once, never once per row.
+//
+// QC 100% hold (S30-QC100): free sorted pieces of a tag whose Cutting Order is flagged qc_100 (capability override) and
+// not yet qc100-done (`qc_hold`) cannot go into a kit. They sit in their own bucket, allocated after free sorted and
+// before cut-not-sorted: a stage line counts them in `cut` and `qc_hold` but not in `sorted`, so they never make a set
+// ready (the kit shows CUT, not READY) and `sets_qc_hold` says how many more sets would be ready once QC is done.
+// The P1 numbers (KitLine.sorted, assembly status) stay physical: held pieces count as sorted there.
 
 export const KIT_STATUSES = ['NO_PLATE_PARTS', 'NOT_STARTED', 'PARTIAL', 'CUT', 'COMPLETE'] as const
 export type KitStatus = (typeof KIT_STATUSES)[number]
@@ -57,6 +63,7 @@ export interface KitTagInput {
   qty: number
   qty_sorted: number
   qty_issued?: number // P2: pieces of qty_sorted already issued to kits (0..qty_sorted)
+  qc_hold?: boolean // QC100: the tag's Cutting Order waits for its 100% QC (qc_100 && !qc_100_done_at)
 }
 export interface KitBomPart { part_mark: string; profile: string | null } // every ACTIVE BOM part of the project
 
@@ -102,14 +109,16 @@ export interface StageKitLine {
   demand: number
   issued: number // pieces issued to this assembly's kits of the stage (effective sets × qty per set)
   open: number // demand − issued
-  sorted: number // free sorted pieces allocated to the open demand
-  cut: number // free cut pieces (incl. sorted) allocated to the open demand
+  sorted: number // free sorted pieces allocated to the open demand (QC-held pieces excluded)
+  cut: number // free cut pieces (incl. sorted and QC-held) allocated to the open demand
+  qc_hold: number // free sorted pieces allocated to the open demand that wait for a 100% QC
 }
 export interface StageKit {
   status: StageKitStatus
   sets_total: number
   sets_issued: number // BU: issued − scrapped BU pieces
   sets_ready: number // sets that can be issued now (no partial kits)
+  sets_qc_hold: number // extra sets that would be ready once every pending 100% QC is done
   lines: StageKitLine[]
   /** FIT only, when the assembly has a BU kit: BU pieces IN_STOCK (each FIT set takes one). */
   bu_in_stock?: number
@@ -145,7 +154,7 @@ export function kitStatus(lines: Pick<KitLine, 'demand' | 'cut' | 'sorted'>[]): 
   return 'PARTIAL'
 }
 
-interface Pool { mark: string; sorted: number; cutUnsorted: number; issued: number; reserved: number; draft: number; cut: number; sortedTotal: number }
+interface Pool { mark: string; sorted: number; sortedHeld: number; cutUnsorted: number; issued: number; reserved: number; draft: number; cut: number; sortedTotal: number }
 
 export function allocateKits(assemblies: KitAssemblyInput[], tags: KitTagInput[], bomParts: KitBomPart[]): KitResult {
   // Plate demand lines per assembly (same key twice in one assembly → one line, per-set qty added up).
@@ -183,11 +192,13 @@ export function allocateKits(assemblies: KitAssemblyInput[], tags: KitTagInput[]
       unmatched.push({ ...t, reason })
       continue
     }
-    const pool = pools.get(key) ?? { mark, sorted: 0, cutUnsorted: 0, issued: 0, reserved: 0, draft: 0, cut: 0, sortedTotal: 0 }
+    const pool = pools.get(key) ?? { mark, sorted: 0, sortedHeld: 0, cutUnsorted: 0, issued: 0, reserved: 0, draft: 0, cut: 0, sortedTotal: 0 }
     const qty = Math.max(0, t.qty)
     if (t.co_status === 'CUT') {
       const sorted = Math.min(qty, Math.max(0, t.qty_sorted))
-      pool.sorted += sorted - Math.min(sorted, Math.max(0, t.qty_issued ?? 0)) // free sorted only; issued pieces belong to their kit
+      const free = sorted - Math.min(sorted, Math.max(0, t.qty_issued ?? 0)) // free sorted only; issued pieces belong to their kit
+      if (t.qc_hold) pool.sortedHeld += free
+      else pool.sorted += free
       pool.cutUnsorted += qty - sorted
       pool.cut += qty
       pool.sortedTotal += sorted
@@ -197,7 +208,7 @@ export function allocateKits(assemblies: KitAssemblyInput[], tags: KitTagInput[]
     pools.set(key, pool)
   }
 
-  const take = (pool: Pool | undefined, field: 'sorted' | 'cutUnsorted' | 'issued' | 'reserved' | 'draft', want: number) => {
+  const take = (pool: Pool | undefined, field: 'sorted' | 'sortedHeld' | 'cutUnsorted' | 'issued' | 'reserved' | 'draft', want: number) => {
     if (!pool || want <= 0) return 0
     const n = Math.min(want, pool[field])
     pool[field] -= n
@@ -235,14 +246,15 @@ export function allocateKits(assemblies: KitAssemblyInput[], tags: KitTagInput[]
       const issuedPieces = Math.min(demand, setsIssued[stage] * l.qty_per_set)
       let left = demand - issuedPieces
       const freeSorted = take(pool, 'sorted', left); left -= freeSorted
-      const sorted = issuedPieces + freeSorted
+      const held = take(pool, 'sortedHeld', left); left -= held
+      const sorted = issuedPieces + freeSorted + held
       const unsorted = take(pool, 'cutUnsorted', left); left -= unsorted
       const issued = take(pool, 'issued', left); left -= issued
       const reserved = take(pool, 'reserved', left); left -= reserved
       const waiting = take(pool, 'draft', left); left -= waiting
       stageLines[stage].push({
         key: l.key, mark: l.mark, role: l.role, qty_per_set: l.qty_per_set, demand, issued: issuedPieces,
-        open: demand - issuedPieces, sorted: freeSorted, cut: freeSorted + unsorted,
+        open: demand - issuedPieces, sorted: freeSorted, cut: freeSorted + held + unsorted, qc_hold: held,
       })
       return {
         key: l.key, mark: l.mark, profile: l.profile, qty_per_set: l.qty_per_set, demand,
@@ -281,14 +293,18 @@ export function allocateKits(assemblies: KitAssemblyInput[], tags: KitTagInput[]
 export function stageKit(lines: StageKitLine[], qty: number, setsIssued: number, buInStock: number | null): StageKit {
   lines.sort((x, y) => natural(x.mark, y.mark))
   const need = lines.filter(l => l.demand > 0)
-  if (!need.length && buInStock == null) return { status: 'NA', sets_total: 0, sets_issued: 0, sets_ready: 0, lines }
+  if (!need.length && buInStock == null) return { status: 'NA', sets_total: 0, sets_issued: 0, sets_ready: 0, sets_qc_hold: 0, lines }
   const setsTotal = qty
   const issued = Math.min(setsTotal, setsIssued)
   const remaining = setsTotal - issued
-  let ready = remaining
-  for (const l of need) ready = Math.min(ready, l.qty_per_set > 0 ? Math.floor(l.sorted / l.qty_per_set) : remaining)
-  if (buInStock != null) ready = Math.min(ready, buInStock)
-  ready = Math.max(0, ready)
+  const readySets = (pieces: (l: StageKitLine) => number) => {
+    let n = remaining
+    for (const l of need) n = Math.min(n, l.qty_per_set > 0 ? Math.floor(pieces(l) / l.qty_per_set) : remaining)
+    if (buInStock != null) n = Math.min(n, buInStock)
+    return Math.max(0, n)
+  }
+  const ready = readySets(l => l.sorted)
+  const qcHold = readySets(l => l.sorted + (l.qc_hold ?? 0)) - ready
   const open = need.filter(l => l.open > 0)
   const buShort = buInStock != null && buInStock < remaining
   let status: StageKitStatus
@@ -300,7 +316,7 @@ export function stageKit(lines: StageKitLine[], qty: number, setsIssued: number,
   else if (!open.length) status = 'PARTIAL' // plates all there, waiting for BU pieces
   else if (open.every(l => l.cut === 0)) status = 'NOT_STARTED'
   else status = 'PARTIAL'
-  const out: StageKit = { status, sets_total: setsTotal, sets_issued: issued, sets_ready: ready, lines }
+  const out: StageKit = { status, sets_total: setsTotal, sets_issued: issued, sets_ready: ready, sets_qc_hold: qcHold, lines }
   if (buInStock != null) out.bu_in_stock = buInStock
   return out
 }

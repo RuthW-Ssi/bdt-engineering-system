@@ -73,10 +73,11 @@ export const GATE_MODE_CLASS: Record<GateMode, string> = {
   BLOCK: 'bg-red-100 text-red-700',
 }
 
-// "ready/total" cell text: sets ready to issue now, sets issued so far.
-export function setsText(k: Pick<StageKitSummary, 'status' | 'sets_total' | 'sets_issued' | 'sets_ready'>): string {
+// "ready/total" cell text: sets ready to issue now, sets issued so far, sets held by a pending 100% QC.
+export function setsText(k: Pick<StageKitSummary, 'status' | 'sets_total' | 'sets_issued' | 'sets_ready' | 'sets_qc_hold'>): string {
   if (k.status === 'NA') return '-'
-  return `${k.sets_ready} ready · ${k.sets_issued}/${k.sets_total} issued`
+  const held = k.sets_qc_hold ? ` · ${k.sets_qc_hold} waiting QC 100%` : ''
+  return `${k.sets_ready} ready · ${k.sets_issued}/${k.sets_total} issued${held}`
 }
 
 // Most sets one issue can take: the ready ones, never more than what is left to issue.

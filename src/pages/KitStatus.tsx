@@ -23,6 +23,9 @@ function StageCell({ stage, kit, canIssue, onIssue }: { stage: Stage; kit: Stage
         )}
       </div>
       <div className="text-xs text-gray-600">{setsText(kit)}</div>
+      {!!kit.sets_qc_hold && (
+        <span className="inline-block rounded bg-amber-100 px-1.5 py-0.5 text-xs font-semibold text-amber-800" title="Parts of a Cutting Order flagged QC 100% cannot be issued until QC presses 100% QC done">QC 100% pending</span>
+      )}
     </div>
   )
 }

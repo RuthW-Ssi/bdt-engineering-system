@@ -40,6 +40,8 @@ describe('P2 kit stage rules', () => {
   it('words the sets cell, dash when the kit is N/A', () => {
     expect(setsText(kit())).toBe('3 ready · 2/10 issued')
     expect(setsText(kit({ status: 'NA' }))).toBe('-')
+    expect(setsText({ ...kit({ status: 'CUT', sets_ready: 1 }), sets_qc_hold: 2 })).toBe('1 ready · 2/10 issued · 2 waiting QC 100%')
+    expect(setsText({ ...kit(), sets_qc_hold: 0 })).toBe('3 ready · 2/10 issued')
   })
   it('max issue is ready sets, capped by what is left, 0 when N/A', () => {
     expect(maxIssueSets(kit())).toBe(3)
