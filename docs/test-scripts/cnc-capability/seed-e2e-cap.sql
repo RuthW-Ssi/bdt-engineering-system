@@ -59,6 +59,7 @@ INSERT INTO equipment_resource (code, name, type, active, write_date) VALUES
 INSERT INTO mcap_machine (machine_id, mode, technologies, write_uid, write_date)
 SELECT id, 'OFF', ARRAY['PLASMA'], (SELECT id FROM res_users WHERE login = 'admin'), now() FROM equipment_resource WHERE code = 'CAPE-PL5';
 
+-- photo_key is UNIQUE (one photo = one test): every seeded test gets its own key
 -- PL5 history (Asia/Bangkok today = d0): QUICK today PASS · WEEKLY CONFIRMED on d0-9 (due d0-2 = 2 days overdue = inside the grace) · MONTHLY CONFIRMED d0-5
 DO $$
 DECLARE d0 date := (now() AT TIME ZONE 'Asia/Bangkok')::date; uid int; m5 int; m3 int; t int; k int;
@@ -67,15 +68,15 @@ BEGIN
   SELECT id INTO m5 FROM equipment_resource WHERE code = 'CAPE-PL5';
   SELECT id INTO m3 FROM equipment_resource WHERE code = 'CAPE-PL3';
   INSERT INTO mcap_test (machine_id, level, technology, thick_mm, trigger, tested_at, shift_date, operator_uid, photo_key, result, criteria_snapshot, qc_status)
-  VALUES (m5, 'QUICK', 'PLASMA', 16, 'SHIFT_START', now(), d0, uid, 'capability/seed/e2e.jpg', 'PASS', '[]'::jsonb, 'NONE');
+  VALUES (m5, 'QUICK', 'PLASMA', 16, 'SHIFT_START', now(), d0, uid, 'capability/seed/e2e-pl5-quick.jpg', 'PASS', '[]'::jsonb, 'NONE');
   INSERT INTO mcap_test (machine_id, level, technology, thick_mm, trigger, tested_at, shift_date, operator_uid, photo_key, result, criteria_snapshot, qc_status, qc_result, qc_uid, qc_at, max_reliable_len_mm)
-  VALUES (m5, 'WEEKLY', 'PLASMA', 16, 'SCHEDULED', now() - interval '9 days', d0 - 9, uid, 'capability/seed/e2e.jpg', 'PASS', '[]'::jsonb, 'CONFIRMED', 'PASS', uid, now() - interval '9 days', 5000);
+  VALUES (m5, 'WEEKLY', 'PLASMA', 16, 'SCHEDULED', now() - interval '9 days', d0 - 9, uid, 'capability/seed/e2e-pl5-weekly.jpg', 'PASS', '[]'::jsonb, 'CONFIRMED', 'PASS', uid, now() - interval '9 days', 5000);
   INSERT INTO mcap_test (machine_id, level, technology, thick_mm, trigger, tested_at, shift_date, operator_uid, photo_key, result, criteria_snapshot, qc_status, qc_result, qc_uid, qc_at)
-  VALUES (m5, 'MONTHLY', 'PLASMA', 16, 'SCHEDULED', now() - interval '5 days', d0 - 5, uid, 'capability/seed/e2e.jpg', 'PASS', '[]'::jsonb, 'CONFIRMED', 'PASS', uid, now() - interval '5 days');
+  VALUES (m5, 'MONTHLY', 'PLASMA', 16, 'SCHEDULED', now() - interval '5 days', d0 - 5, uid, 'capability/seed/e2e-pl5-monthly.jpg', 'PASS', '[]'::jsonb, 'CONFIRMED', 'PASS', uid, now() - interval '5 days');
   -- PL3: the same QUICK readings on each of the 3 previous days (what the script posts today => IDENTICAL_VALUES)
   FOR k IN 1..3 LOOP
     INSERT INTO mcap_test (machine_id, level, technology, thick_mm, trigger, tested_at, shift_date, operator_uid, photo_key, result, criteria_snapshot, qc_status)
-    VALUES (m3, 'QUICK', 'PLASMA', 16, 'SHIFT_START', now() - make_interval(days => k), d0 - k, uid, 'capability/seed/e2e.jpg', 'PASS', '[]'::jsonb, 'NONE') RETURNING id INTO t;
+    VALUES (m3, 'QUICK', 'PLASMA', 16, 'SHIFT_START', now() - make_interval(days => k), d0 - k, uid, 'capability/seed/e2e-pl3-quick-' || k || '.jpg', 'PASS', '[]'::jsonb, 'NONE') RETURNING id INTO t;
     INSERT INTO mcap_measurement (test_id, source, metric, sample_no, nominal, measured, verdict) VALUES
       (t, 'OPERATOR', 'KERF_MM', 1, NULL, 2.0, 'INFO'), (t, 'OPERATOR', 'SIZE_DEV_MM', 1, 100, 100.4, 'PASS'),
       (t, 'OPERATOR', 'SIZE_DEV_MM', 2, 100, 99.7, 'PASS'), (t, 'OPERATOR', 'SQUARENESS_MM', 1, NULL, 0.6, 'PASS');

@@ -1,6 +1,6 @@
 // CNC capability profile (plan §3 "Profile") — computed on read, never stored. Pure: the service loads the tests.
 import {
-  bangkokDate, effectiveResult, ERR_PER_M_METRIC, KERF_METRIC, Level, machineStatus, MachineState, periodicValidity,
+  bangkokDate, effectiveResult, qcDone, ERR_PER_M_METRIC, KERF_METRIC, Level, machineStatus, MachineState, periodicValidity,
   quickValidity, TestLite, Verdict,
 } from './capability-rules'
 
@@ -56,7 +56,7 @@ export function buildProfile(machine: MachineState, tests: ProfileTest[], levels
       return { band: b.label, thick_min_mm: b.min, thick_max_mm: b.max, tests: inBand.length, kerf_mm: kerf }
     }).filter(b => b.tests > 0)
     const afterRepairMissing = needs.has('MONTHLY') && machine.last_repair_closed_at != null
-      && !mine.some(t => t.level === 'MONTHLY' && t.tested_at > machine.last_repair_closed_at! && effectiveResult(t) !== 'FAIL')
+      && !mine.some(t => t.level === 'MONTHLY' && t.tested_at > machine.last_repair_closed_at! && qcDone(t) && effectiveResult(t) !== 'FAIL')
     return {
       technology: tech,
       status: status as Verdict | null,

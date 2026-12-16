@@ -9,7 +9,7 @@ import { tagQrDataUrl } from '../part-production/tag-label'
 import {
   bangkokDate, buildSnapshot, CAPABILITY_PERMISSION, CapabilityInputError, CriterionInput, decide, Decision, DecideContext,
   DecideJob, DEFAULT_SIZE_TOL_MM, effectiveResult, evaluateReadings, identicalValues, IDENTICAL_LOOKBACK, Level, LEVELS,
-  MachineState, maxReliableLenMm, normTechnology, OVERRIDE_REASON_MIN, PHOTO_PREFIX, photoKeyError, qcCompare, Reading,
+  MachineState, maxReliableLenMm, normTechnology, OVERRIDE_REASON_MIN, PHOTO_PREFIX, photoKeyError, qcCompare, Reading, Reason,
   SIZE_METRIC, SnapshotCriterion, TestLite, testCode, Verdict, weekStart,
 } from './capability-rules'
 import { buildProfile, ProfileTest } from './capability-profile'
@@ -26,6 +26,9 @@ const DECIDE_TEST_WINDOW = 200
 const PROFILE_TEST_WINDOW = 500
 const DEFAULT_BASE_URL = 'http://localhost:5173'
 const PHOTO_EXT: Record<string, string> = { 'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp' }
+export const PHOTO_MAX_BYTES = 8 * 1024 * 1024
+// ponytail: the size cap is checked after upload (object metadata); a signed-URL content-length cap would refuse it at
+// upload time — add it to the GCS driver's getUploadUrl when a size condition is needed there.
 
 type Db = PrismaService | Prisma.TransactionClient
 type User = Pick<JwtPayload, 'sub' | 'role'>
@@ -57,14 +60,16 @@ const criterionOut = (c: CriterionRow) => ({
   limited_base: num(c.limited_base), limited_per_thk: Number(c.limited_per_thk),
 })
 const toCriterionInput = (c: CriterionRow): CriterionInput => criterionOut(c)
+/** Ready = nothing that would BLOCK a release under ENFORCE (a PLAN / mode WARN downgrade still counts as not ready). */
+const isReady = (reasons: Reason[]) => !reasons.some(r => r.severity === 'BLOCK' || r.downgraded)
 
 @Injectable()
 export class CapabilityService {
   constructor(private readonly prisma: PrismaService, private readonly files: FileStorageService) {}
 
   // ── loading ──
-  private async machineOr404(id: number) {
-    const m = await this.prisma.equipment_resource.findUnique({
+  private async machineOr404(id: number, db: Db = this.prisma) {
+    const m = await db.equipment_resource.findUnique({
       where: { id },
       select: { id: true, code: true, name: true, type: true, current_status: true, mcap_config: true },
     })
@@ -287,7 +292,7 @@ export class CapabilityService {
     const keyErr = photoKeyError(dto.photo_key)
     if (keyErr) throw bad('BAD_PHOTO_KEY', keyErr)
     await this.assertMachineTech(dto.machine_id, dto.technology)
-    if (!(await this.files.getMetadata(dto.photo_key))) throw bad('PHOTO_NOT_FOUND', 'The photo was not uploaded — upload it first, then submit')
+    await this.assertPhoto(dto.photo_key)
     const snapshot = await this.snapshotFor(dto.level, dto.technology, dto.thick_mm)
     const readings: Reading[] = dto.measurements.map(m => ({ metric: m.metric, sample_no: m.sample_no, nominal: m.nominal ?? null, measured: m.measured }))
     const evaluated = this.evaluateOr400(snapshot, readings)
@@ -338,8 +343,23 @@ export class CapabilityService {
         data: evaluated.readings.map(r => ({ test_id: t.id, source: 'OPERATOR', metric: r.metric, sample_no: r.sample_no, nominal: r.nominal ?? null, measured: r.measured, verdict: r.verdict })),
       })
       return t
+    }).catch(e => {
+      // photo_key is UNIQUE: one photo proves one test
+      if (e instanceof Prisma.PrismaClientKnownRequestError && e.code === 'P2002') throw new ConflictException({ code: 'PHOTO_REUSED', message: 'This photo is already on another test — take a new photo of this test piece' })
+      throw e
     })
     return this.getTest(test.id)
+  }
+
+  /** The uploaded photo must exist, be 1 byte … 8 MB and be an image (the local driver only knows octet-stream). */
+  private async assertPhoto(key: string) {
+    const meta = await this.files.getMetadata(key)
+    if (!meta) throw bad('PHOTO_NOT_FOUND', 'The photo was not uploaded — upload it first, then submit')
+    if (!(meta.size > 0)) throw bad('PHOTO_EMPTY', 'The uploaded photo is empty — take the photo again')
+    if (meta.size > PHOTO_MAX_BYTES) throw bad('PHOTO_TOO_LARGE', `The photo is over ${PHOTO_MAX_BYTES / 1024 / 1024} MB — take it at a lower resolution`, { max_bytes: PHOTO_MAX_BYTES, size: meta.size })
+    const type = (meta.contentType || '').split(';')[0].trim().toLowerCase()
+    const octetFromLocal = type === 'application/octet-stream' && this.files.driverType() === 'local'
+    if (!PHOTO_EXT[type] && !octetFromLocal) throw bad('PHOTO_TYPE', `The photo must be JPEG, PNG or WebP (got ${type || 'no type'})`, { content_type: type || null })
   }
 
   private evaluateOr400(snapshot: SnapshotCriterion[], readings: Reading[]) {
@@ -397,6 +417,7 @@ export class CapabilityService {
     if (!t) throw new NotFoundException(`Capability test ${id} not found`)
     if (t.void_at) throw new ConflictException(`${testCode(id)} is void`)
     if (t.qc_status === 'CONFIRMED' || t.qc_status === 'MISMATCH') throw new ConflictException(`${testCode(id)} was already re-measured by QC (${t.qc_status})`)
+    if (t.operator_uid === uid) throw new ForbiddenException({ code: 'QC_SAME_PERSON', message: `${testCode(id)} was recorded by you — QC must be re-measured by someone else` })
     const operator: Reading[] = t.measurements.map(m => ({ metric: m.metric, sample_no: m.sample_no, nominal: num(m.nominal), measured: Number(m.measured) }))
     // QC measures the same piece: the nominal is the operator's when QC leaves it out
     const opNominal = new Map(operator.map(r => [`${r.metric}#${r.sample_no}`, r.nominal]))
@@ -411,7 +432,7 @@ export class CapabilityService {
     const evaluated = this.evaluateOr400(t.criteria_snapshot as unknown as SnapshotCriterion[], qcReadings)
     await this.prisma.$transaction(async tx => {
       const u = await tx.mcap_test.updateMany({
-        where: { id, void_at: null, qc_status: { in: ['NONE', 'PENDING'] } },
+        where: { id, void_at: null, qc_status: { in: ['NONE', 'PENDING'] }, operator_uid: { not: uid } },
         data: { qc_status: compared.status, qc_result: evaluated.result, qc_uid: uid, qc_at: new Date() },
       })
       if (u.count === 0) throw new ConflictException(`${testCode(id)} was just changed by someone else`)
@@ -422,13 +443,25 @@ export class CapabilityService {
     return { ...(await this.getTest(id)), deltas: compared.deltas }
   }
 
+  /** Void a wrong test. A FAIL (effective) can only be voided once a newer live test of the same machine, technology
+   *  and level exists — voiding must not be a way to clear a failed check (S30-CAP-AUD #8). */
   async voidTest(uid: number, id: number, reason: string) {
-    const u = await this.prisma.mcap_test.updateMany({ where: { id, void_at: null }, data: { void_uid: uid, void_at: new Date(), void_reason: reason } })
-    if (u.count === 0) {
-      const t = await this.prisma.mcap_test.findUnique({ where: { id }, select: { id: true } })
-      if (!t) throw new NotFoundException(`Capability test ${id} not found`)
-      throw new ConflictException(`${testCode(id)} is already void`)
+    const t = await this.prisma.mcap_test.findUnique({
+      where: { id }, select: { id: true, machine_id: true, technology: true, level: true, tested_at: true, result: true, qc_status: true, qc_result: true, void_at: true },
+    })
+    if (!t) throw new NotFoundException(`Capability test ${id} not found`)
+    if (t.void_at) throw new ConflictException(`${testCode(id)} is already void`)
+    const failed = effectiveResult({ result: t.result as Verdict, qc_status: t.qc_status, qc_result: (t.qc_result as Verdict | null) ?? null }) === 'FAIL'
+    if (failed) {
+      const newer = await this.prisma.mcap_test.count({ where: {
+        machine_id: t.machine_id, technology: t.technology, level: t.level, void_at: null,
+        OR: [{ tested_at: { gt: t.tested_at } }, { tested_at: t.tested_at, id: { gt: t.id } }],
+      } })
+      if (!newer) throw new ConflictException({ code: 'VOID_FAIL_NEEDS_RETEST', message: `${testCode(id)} failed — record a new ${t.level.toLowerCase()} test on this machine first, then void this one` })
     }
+    // ponytail: the newer test could be voided between the count and this update; two simultaneous voids only.
+    const u = await this.prisma.mcap_test.updateMany({ where: { id, void_at: null }, data: { void_uid: uid, void_at: new Date(), void_reason: reason } })
+    if (u.count === 0) throw new ConflictException(`${testCode(id)} is already void`)
     return this.getTest(id)
   }
 
@@ -449,10 +482,10 @@ export class CapabilityService {
   }
 
   /** GET /part-production/cutting-orders/:id/machines — configured machines for the nesting technology, each with its RELEASE decision. */
-  async machinesForJob(job: { nesting_id: number; technology: string | null; thick_mm: number | null }, user?: User | null) {
+  async machinesForJob(job: { nesting_id: number; technology: string | null; thick_mm: number | null }, user?: User | null, context: DecideContext = 'RELEASE') {
     const technology = normTechnology(job.technology)
     const can_override = await this.canOverride(user)
-    if (!technology) return { technology: null, technology_raw: job.technology, machine_required: false, max_part_length_mm: null, can_override, items: [] }
+    if (!technology) return { technology: null, technology_raw: job.technology, context, machine_required: false, max_part_length_mm: null, can_override, ready: 0, total: 0, items: [] }
     const [configs, maxLen] = await Promise.all([
       this.prisma.mcap_machine.findMany({
         where: { technologies: { has: technology }, machine: { active: true } },
@@ -462,10 +495,27 @@ export class CapabilityService {
       this.maxPartLength(job.nesting_id),
     ])
     const items = await Promise.all(configs.map(async c => {
-      const d = await this.decide(c.machine_id, { technology, thick_mm: job.thick_mm, max_part_length_mm: maxLen }, 'RELEASE')
-      return { machine_id: c.machine_id, code: c.machine.code, name: c.machine.name, current_status: c.machine.current_status, mode: c.mode, verdict: d.verdict, reasons: d.reasons, status: d.status }
+      const d = await this.decide(c.machine_id, { technology, thick_mm: job.thick_mm, max_part_length_mm: maxLen }, context)
+      return { machine_id: c.machine_id, code: c.machine.code, name: c.machine.name, current_status: c.machine.current_status, mode: c.mode, verdict: d.verdict, ready: isReady(d.reasons), reasons: d.reasons, status: d.status }
     }))
-    return { technology, technology_raw: job.technology, machine_required: configs.some(c => c.mode === 'ENFORCE'), max_part_length_mm: maxLen, can_override, items }
+    return {
+      technology, technology_raw: job.technology, context, machine_required: configs.some(c => c.mode === 'ENFORCE'), max_part_length_mm: maxLen, can_override,
+      ready: items.filter(i => i.ready).length, total: items.length, items,
+    }
+  }
+
+  /**
+   * Cutting Order list chip: per capability technology, how many configured machines are ready (no reason that would
+   * BLOCK under ENFORCE) for a job of that technology, PLAN context, no part length known. One pass per technology.
+   */
+  async readinessByTechnology(technologies: string[], now = new Date()): Promise<Record<string, { ready: number; total: number }>> {
+    const out: Record<string, { ready: number; total: number }> = {}
+    for (const technology of [...new Set(technologies)]) {
+      const configs = await this.prisma.mcap_machine.findMany({ where: { technologies: { has: technology }, machine: { active: true } }, select: { machine_id: true } })
+      const ready = await Promise.all(configs.map(async c => isReady((await this.decide(c.machine_id, { technology }, 'PLAN', now)).reasons)))
+      out[technology] = { ready: ready.filter(Boolean).length, total: configs.length }
+    }
+    return out
   }
 
   canOverride(user?: User | null): Promise<boolean> {
@@ -482,19 +532,19 @@ export class CapabilityService {
   async gateIssue(args: {
     nesting_id: number; technology: string | null; thick_mm: number | null
     machine_id?: number | null; override_reason?: string | null; user?: User | null
-  }): Promise<{ machine_id: number | null; decision: Decision | null; override_reason: string | null }> {
+  }, db: Db = this.prisma): Promise<{ machine_id: number | null; decision: Decision | null; override_reason: string | null }> {
     const technology = normTechnology(args.technology)
     if (args.machine_id == null) {
-      if (technology && (await this.enforcingMachines(technology)) > 0) {
+      if (technology && (await this.enforcingMachines(technology, db)) > 0) {
         throw bad('MACHINE_REQUIRED', `Pick the machine that cuts this plate — ${technology} machines are under capability check`, { technology })
       }
       return { machine_id: null, decision: null, override_reason: null }
     }
-    const m = await this.machineOr404(args.machine_id)
+    const m = await this.machineOr404(args.machine_id, db)
     if (!m.mcap_config) throw bad('MACHINE_NOT_CONFIGURED', `${m.code} has no capability config`)
     if (!technology) return { machine_id: m.id, decision: null, override_reason: null } // ponytail: unknown nesting technology — machine recorded, no check
     if (!m.mcap_config.technologies.includes(technology)) throw bad('MACHINE_TECH_MISMATCH', `${m.code} is not set up for ${technology}`)
-    const decision = await this.decide(m.id, { technology, thick_mm: args.thick_mm, max_part_length_mm: await this.maxPartLength(args.nesting_id) }, 'RELEASE')
+    const decision = await this.decide(m.id, { technology, thick_mm: args.thick_mm, max_part_length_mm: await this.maxPartLength(args.nesting_id, db) }, 'RELEASE', new Date(), db)
     if (decision.verdict !== 'BLOCK') return { machine_id: m.id, decision, override_reason: null }
     const reason = args.override_reason?.trim() || null
     const can = await this.canOverride(args.user)

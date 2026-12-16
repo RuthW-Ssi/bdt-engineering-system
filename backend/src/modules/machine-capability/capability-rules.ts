@@ -220,9 +220,10 @@ export interface TestLite {
   max_reliable_len_mm: number | null
 }
 
-/** QC MISMATCH re-evaluates from the QC readings. */
+/** QC MISMATCH: the worse of the operator and the QC verdict — a QC re-measure can only downgrade a test, never lift
+ *  a FAIL to PASS (S30-CAP-AUD #2). */
 export const effectiveResult = (t: Pick<TestLite, 'result' | 'qc_status' | 'qc_result'>): Verdict =>
-  t.qc_status === 'MISMATCH' && t.qc_result ? t.qc_result : t.result
+  t.qc_status === 'MISMATCH' && t.qc_result ? worst([t.result, t.qc_result]) : t.result
 
 const newestFirst = (a: TestLite, b: TestLite) => b.tested_at.getTime() - a.tested_at.getTime() || b.id - a.id
 const latestOf = (tests: TestLite[], level: Level) => tests.filter(t => t.level === level).sort(newestFirst)[0] ?? null
@@ -244,11 +245,14 @@ export interface PeriodicValidity {
   pending_qc_id: number | null // a newer test waiting for QC re-measure
 }
 
+/** QC has re-measured the test (CONFIRMED or MISMATCH). */
+export const qcDone = (t: Pick<TestLite, 'qc_status'>) => t.qc_status === 'CONFIRMED' || t.qc_status === 'MISMATCH'
+
 /** WEEKLY/MONTHLY: a test counts once QC re-measured it (CONFIRMED / MISMATCH) and it did not FAIL. */
 export function periodicValidity(tests: TestLite[], level: 'WEEKLY' | 'MONTHLY', today: string): PeriodicValidity {
   const days = level === 'WEEKLY' ? WEEKLY_DAYS : MONTHLY_DAYS
   const ofLevel = tests.filter(t => t.level === level).sort(newestFirst)
-  const lastValid = ofLevel.find(t => (t.qc_status === 'CONFIRMED' || t.qc_status === 'MISMATCH') && effectiveResult(t) !== 'FAIL') ?? null
+  const lastValid = ofLevel.find(t => qcDone(t) && effectiveResult(t) !== 'FAIL') ?? null
   const pending = ofLevel.find(t => t.qc_status === 'PENDING' && t.result !== 'FAIL' && (!lastValid || t.tested_at > lastValid.tested_at)) ?? null
   if (!lastValid) return { level, last_valid_id: null, last_valid_date: null, due_date: null, overdue_days: null, state: 'BLOCK', pending_qc_id: pending?.id ?? null }
   const due = addDays(lastValid.shift_date, days)
@@ -322,6 +326,9 @@ export interface DecideInput {
 /**
  * Release / plan decision (plan §3 decide() table). RELEASE context with mode ENFORCE may BLOCK; mode WARN and the
  * PLAN context turn every BLOCK into WARN; mode OFF skips everything.
+ * WEEKLY / MONTHLY severity comes from the last QC-re-measured test only (S30-CAP-AUD #1): a test waiting for QC never
+ * changes it, it only adds a QC_PENDING warning. So a new machine under ENFORCE is BLOCKed (WEEKLY_NEVER /
+ * MONTHLY_NEVER) until QC confirms its first weekly and monthly — run a new machine in mode WARN until then.
  */
 export function decide(input: DecideInput): Decision {
   const { machine, job, context, now } = input
@@ -366,10 +373,9 @@ export function decide(input: DecideInput): Decision {
     const v = periodicValidity(tests, level, today)
     if (level === 'WEEKLY') weekly = v
     else monthly = v
+    if (v.pending_qc_id != null) add('QC_PENDING', 'WARN', `${level} test ${testCode(v.pending_qc_id)} waiting for QC re-measure — it counts once QC has re-measured it`, level)
     if (v.state === 'OK') continue
-    if (v.pending_qc_id != null) {
-      add('QC_PENDING', 'WARN', `${level} test waiting for QC re-measure (overdue otherwise)`, level)
-    } else if (v.overdue_days == null) {
+    if (v.overdue_days == null) {
       add(`${level}_NEVER`, 'BLOCK', `No valid ${level.toLowerCase()} calibration on record`, level)
     } else if (v.state === 'WARN') {
       add(`${level}_DUE`, 'WARN', `${level} calibration overdue ${v.overdue_days} day(s) (due ${v.due_date}, grace ${GRACE_DAYS})`, level)
@@ -380,8 +386,8 @@ export function decide(input: DecideInput): Decision {
 
   if (needs.has('MONTHLY') && machine.last_repair_closed_at) {
     const closed = machine.last_repair_closed_at.getTime()
-    const ok = tests.some(t => t.level === 'MONTHLY' && t.tested_at.getTime() > closed && effectiveResult(t) !== 'FAIL')
-    if (!ok) add('AFTER_REPAIR', 'BLOCK', `No monthly calibration after the repair closed ${machine.last_repair_closed_at.toISOString()}`, 'MONTHLY')
+    const ok = tests.some(t => t.level === 'MONTHLY' && t.tested_at.getTime() > closed && qcDone(t) && effectiveResult(t) !== 'FAIL')
+    if (!ok) add('AFTER_REPAIR', 'BLOCK', `No QC-confirmed monthly calibration after the repair closed ${machine.last_repair_closed_at.toISOString()}`, 'MONTHLY')
   }
 
   const latestQuick = latest.QUICK

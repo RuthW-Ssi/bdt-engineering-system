@@ -107,6 +107,9 @@ CREATE INDEX "mcap_test_machine_id_technology_level_tested_at_idx" ON "mcap_test
 -- CreateIndex
 CREATE INDEX "mcap_test_qc_status_idx" ON "mcap_test"("qc_status");
 
+-- CreateIndex (one photo proves one test — a reused photo key is refused, S30-CAP-AUD #4)
+CREATE UNIQUE INDEX "mcap_test_photo_key_key" ON "mcap_test"("photo_key");
+
 -- CreateIndex
 CREATE UNIQUE INDEX "mcap_measurement_test_id_source_metric_sample_no_key" ON "mcap_measurement"("test_id", "source", "metric", "sample_no");
 

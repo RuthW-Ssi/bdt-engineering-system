@@ -3237,7 +3237,7 @@ model mcap_test {
   tested_at           DateTime           @default(now()) @db.Timestamptz
   shift_date          DateTime           @db.Date // Asia/Bangkok calendar day of tested_at
   operator_uid        Int
-  photo_key           String             @db.VarChar(300) // file-storage key under capability/ (CHECK)
+  photo_key           String             @unique @db.VarChar(300) // file-storage key under capability/ (CHECK); one photo = one test
   result              String             @db.VarChar(8) // PASS | LIMITED | FAIL (operator readings)
   max_reliable_len_mm Decimal?           @db.Decimal(10, 1) // WEEKLY: size tolerance ÷ error per metre
   criteria_snapshot   Json

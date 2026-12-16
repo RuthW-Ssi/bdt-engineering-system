@@ -9,6 +9,9 @@ Flow: machine config -> criteria / form -> Cutting Orders -> issue gate (MACHINE
 tests (input errors, server-side verdict, client result ignored) -> weekly / monthly -> consumable change -> QC confirm /
 mismatch -> issue OK -> void -> override (403 / 409 / 200 + qc_100) -> qc100-done -> release clears -> WARN mode -> OFF mode ->
 tech mismatch / unconfigured -> identical values -> overdue weekly (BLOCK / PLAN downgrade / QC pending) -> permissions.
+Audit round (S30-CAP-AUD): a weekly / monthly waiting for QC never lifts a BLOCK (adds QC_PENDING only); QC MISMATCH can only
+downgrade; nobody QCs their own test (QC_SAME_PERSON); one photo per test (PHOTO_REUSED) and the photo must not be empty;
+capability_plan on CO detail / reserve, capability_by_technology on the CO list; a FAIL needs a re-test before a void.
 """
 import argparse, json, subprocess, sys, time, uuid
 from datetime import datetime, timedelta, timezone
@@ -142,9 +145,24 @@ check('3 co', 'generate: 5 Cutting Orders (4 plasma + 1 gas), 9 tags', (200, 5, 
 rows = sql("select co.id from pp_cutting_order co join cutting_plan_nesting n on n.id=co.nesting_id where n.upload_id=" + str(UP) + " order by n.cuttingplan_number, co.seq").split('\n')
 CO = [int(x) for x in rows]
 CO1, CO2, CO3, CO4, CO5 = CO
+d = get(f'{PP}/cutting-orders/{CO1}').json()
+check('3 co', 'DRAFT CO detail carries capability_plan (PLAN): PLASMA, 4 machines, 2 ready (PL2 OFF, PL5 only WEEKLY_DUE), no BLOCK severity, no can_override',
+      ('PLAN', 'PLASMA', 4, 2, False, False), (d['capability_plan']['context'], d['capability_plan']['technology'], d['capability_plan']['total'], d['capability_plan']['ready'],
+       any(x['severity'] == 'BLOCK' for i in d['capability_plan']['items'] for x in i['reasons']), 'can_override' in d['capability_plan']))
+reserved = {}
 for co, pl in zip(CO, ['P1', 'P2', 'P3', 'P4', 'G1']):
     r = post(f'{PP}/cutting-orders/{co}/reserve', {'plate_id': PL[pl]}, HL)
+    reserved[co] = r.json()
     check('3 co', f'reserve CO {co} with plate {pl}', (200, 'RESERVED'), (r.status_code, r.json()['status']))
+ready = {i['code']: i['ready'] for i in reserved[CO1]['capability_plan']['items']}
+check('3 co', 'reserve response carries capability_plan with per-machine ready flags (PL1 / PL3 not ready, PL2 / PL5 ready)',
+      {'CAPE-PL1': False, 'CAPE-PL2': True, 'CAPE-PL3': False, 'CAPE-PL5': True}, ready)
+gas = get(f'{PP}/cutting-orders/{CO5}').json()['capability_plan']
+check('3 co', 'gas CO capability_plan: GAS, no machine configured -> 0 / 0', ('GAS', 0, 0), (gas['technology'], gas['ready'], gas['total']))
+lst = get(f'{PP}/cutting-orders', params={'upload_id': UP}).json()
+check('3 co', 'CO list: capability_by_technology PLASMA 2/4 ready, GAS 0/0; rows carry capability_technology',
+      ({'ready': 2, 'total': 4}, {'ready': 0, 'total': 0}, ['GAS', 'PLASMA', 'PLASMA', 'PLASMA', 'PLASMA']),
+      (lst['capability_by_technology'].get('PLASMA'), lst['capability_by_technology'].get('GAS'), sorted(i['capability_technology'] for i in lst['items'])))
 r = get(f'{PP}/cutting-orders/{CO1}/machines').json()
 check('3 co', 'machines of CO1 (plasma): machine_required, can_override false for the planner, PL1 BLOCK, PL2 OFF -> OK, PL3 WARN, PL5 WARN, PL4 not listed',
       (True, False, 'PLASMA', {'CAPE-PL1': 'BLOCK', 'CAPE-PL2': 'OK', 'CAPE-PL3': 'WARN', 'CAPE-PL5': 'WARN'}),
@@ -175,6 +193,14 @@ check('5 photo', 'presigned upload: key under capability/<yyyy>/<mm>/<uuid>.png,
 up = requests.post(j['url'].replace('http://localhost:3000', B.split('/api/v1')[0]), headers=HP, files={'file': ('p.png', b'\x89PNGe2e', 'image/png')})
 check('5 photo', 'local-driver upload of the photo works', True, up.status_code in (200, 201))
 KEY = j['key']
+r = post(f'{MC}/photos/presigned-upload', {'content_type': 'image/jpeg'})
+ek = r.json()
+up = requests.post(ek['url'].replace('http://localhost:3000', B.split('/api/v1')[0]), headers=HP, files={'file': ('e.jpg', b'', 'image/jpeg')})
+if up.status_code in (200, 201):
+    r = new_test(M['PL1'], 'QUICK', 'PLASMA', 16, Q_PASS1, key=ek['key'])
+    check('5 photo', 'an empty (0-byte) photo -> 400 PHOTO_EMPTY', (400, 'PHOTO_EMPTY'), (r.status_code, code(r)))
+else:
+    check('5 photo', 'an empty (0-byte) photo is refused (at upload or at submit)', True, up.status_code >= 400)
 r = new_test(M['PL1'], 'QUICK', 'PLASMA', 16, Q_PASS1, key='capability/2026/12/' + str(uuid.uuid4()) + '.jpg')
 check('5 input', 'photo key never uploaded -> 400 PHOTO_NOT_FOUND', (400, 'PHOTO_NOT_FOUND'), (r.status_code, code(r)))
 for k, name in (('other/abc/def123.jpg', 'a key outside capability/'), ('capability/../secret/file1.jpg', 'a key with ..')):
@@ -209,6 +235,8 @@ check('6 fail', 'per-reading verdicts: SIZE#1 FAIL (|103-100|=3 > 2), SIZE#2 PAS
       {'KERF_MM#1': 'INFO', 'SIZE_DEV_MM#1': 'FAIL', 'SIZE_DEV_MM#2': 'PASS', 'SQUARENESS_MM#1': 'PASS'}, rs(j))
 check('6 fail', 'client-sent per-reading verdict not stored either (measured 3.0 stays FAIL); test code TP-xxxxxx, QR label url', (True, True, True),
       (j['code'] == 'TP-%06d' % T_FAIL, j['label']['url'].endswith(f'/machine-capability/tests/{T_FAIL}'), j['label']['qr'].startswith('data:image/png')))
+r = new_test(M['PL1'], 'QUICK', 'PLASMA', 16, Q_PASS1, key=j['photo_key'])
+check('6 fail', 'the same photo on a second test -> 409 PHOTO_REUSED', (409, 'PHOTO_REUSED'), (r.status_code, code(r)))
 d = chk(M['PL1'])
 check('6 fail', 'PL1 decision: BLOCK with failed quick + latest FAIL + weekly/monthly never',
       ('BLOCK', ['LATEST_FAIL', 'MONTHLY_NEVER', 'NO_QUICK_TODAY', 'WEEKLY_NEVER'], 'FAIL', False), (d['verdict'], codes(d['reasons']), d['status'], d['quick']['valid']))
@@ -235,15 +263,17 @@ r = new_test(M['PL1'], 'WEEKLY', 'PLASMA', 16, W_PASS, 'SCHEDULED')
 j = r.json(); T_W = j['id']
 check('8 weekly', 'weekly with error 0.2 mm/m -> PASS, reliable length 5000.0 mm, QC PENDING', (201, 'PASS', 5000.0, 'PENDING'), (r.status_code, j['result'], j['max_reliable_len_mm'], j['qc_status']))
 d = chk(M['PL1'])
-check('8 weekly', 'newer passing weekly clears LATEST_FAIL; weekly awaits QC (WARN QC_PENDING), monthly never (BLOCK)',
-      ('BLOCK', [('MONTHLY_NEVER', 'BLOCK'), ('QC_PENDING', 'WARN')]), (d['verdict'], sorted((x['code'], x['severity']) for x in d['reasons'])))
+check('8 weekly', 'newer passing weekly clears LATEST_FAIL; waiting for QC it does not count: WEEKLY_NEVER stays BLOCK + QC_PENDING WARN, monthly never (BLOCK)',
+      ('BLOCK', [('MONTHLY_NEVER', 'BLOCK'), ('QC_PENDING', 'WARN'), ('WEEKLY_NEVER', 'BLOCK')]), (d['verdict'], sorted((x['code'], x['severity']) for x in d['reasons'])))
 r = new_test(M['PL1'], 'MONTHLY', 'PLASMA', 16, MO_PASS[:-1], 'SCHEDULED')
 check('8 monthly', 'monthly with 11 of 12 readings -> 400 MISSING_READINGS', (400, 'MISSING_READINGS'), (r.status_code, code(r)))
 r = new_test(M['PL1'], 'MONTHLY', 'PLASMA', 16, MO_PASS, 'SCHEDULED')
 j = r.json(); T_M = j['id']
 check('8 monthly', 'monthly PASS, QC PENDING, 12 readings', (201, 'PASS', 'PENDING', 12), (r.status_code, j['result'], j['qc_status'], len([m for m in j['measurements'] if m['source'] == 'OPERATOR'])))
 d = chk(M['PL1'])
-check('8 monthly', 'weekly + monthly recorded and waiting for QC -> WARN only (two QC_PENDING)', ('WARN', ['QC_PENDING', 'QC_PENDING']), (d['verdict'], codes(d['reasons'])))
+check('8 monthly', 'weekly + monthly recorded but waiting for QC -> still BLOCK (WEEKLY_NEVER, MONTHLY_NEVER) + two QC_PENDING',
+      ('BLOCK', ['MONTHLY_NEVER', 'QC_PENDING', 'QC_PENDING', 'WEEKLY_NEVER']), (d['verdict'], codes(d['reasons'])))
+check('8 monthly', 'issue while weekly / monthly only wait for QC -> 409 CAPABILITY_BLOCK', 409, post(f'{PP}/cutting-orders/{CO1}/issue', {'machine_id': M['PL1']}).status_code)
 
 # ---------------- 9. consumable changed invalidates today's quick ----------------
 check('9 consumable', 'viewer cannot report a consumable change -> 403', 403, post(f'{MC}/machines/{M["PL1"]}/consumable-changed', {}, HV).status_code)
@@ -260,11 +290,18 @@ r = new_test(M['PL1'], 'QUICK', 'PLASMA', 16, Q_PASS2, 'CONSUMABLE')
 T_P2 = r.json()['id']
 check('9 consumable', 'new quick after the change: PASS', (201, 'PASS'), (r.status_code, r.json()['result']))
 d = chk(M['PL1'])
-check('9 consumable', 'PL1 back to WARN (weekly / monthly waiting for QC)', ('WARN', True), (d['verdict'], d['quick']['valid']))
+check('9 consumable', 'quick valid again; PL1 still BLOCK until QC re-measures weekly / monthly', ('BLOCK', True, ['MONTHLY_NEVER', 'QC_PENDING', 'QC_PENDING', 'WEEKLY_NEVER']), (d['verdict'], d['quick']['valid'], codes(d['reasons'])))
 
 # ---------------- 10. QC re-measure ----------------
 qc_w = [('ERR_PER_M_MM', 1, 0.3), ('AXIS_SQUARENESS_MM', 1, 0.1), ('REPEAT_MM', 1, 0.2), ('STRAIGHTNESS_MM', 1, 0.1)]
 check('10 qc', 'planner (no update) cannot QC -> 403', 403, post(f'{MC}/tests/{T_W}/qc', {'measurements': meas(qc_w)}, HP).status_code)
+r = new_test(M['PL2'], 'QUICK', 'PLASMA', 16, Q_PASS1, h=HL)
+T_LEAD = r.json()['id']
+r = post(f'{MC}/tests/{T_LEAD}/qc', {'measurements': meas(Q_PASS1)}, HL)
+check('10 qc', 'lead re-measures a test the lead recorded -> 403 QC_SAME_PERSON, nothing stored', (403, 'QC_SAME_PERSON', '0'),
+      (r.status_code, code(r), sql(f"select count(*) from mcap_measurement where test_id={T_LEAD} and source='QC'")))
+r = post(f'{MC}/tests/{T_LEAD}/qc', {'measurements': meas(Q_PASS1)}, HQ)
+check('10 qc', 'cap_qc may re-measure any QUICK, also one not picked for QC -> 200 CONFIRMED', (200, 'CONFIRMED'), (r.status_code, r.json()['qc_status']))
 r = post(f'{MC}/tests/{T_W}/qc', {'measurements': meas(qc_w[:3])}, HQ)
 check('10 qc', 'QC leaves out a reading -> 400 QC_READINGS_MISMATCH', (400, 'QC_READINGS_MISMATCH'), (r.status_code, code(r)))
 r = post(f'{MC}/tests/{T_W}/qc', {'measurements': meas(qc_w + [('ERR_PER_M_MM', 2, 0.1)])}, HQ)
@@ -296,14 +333,14 @@ check('11 issue', 'qc100-done on an order without 100% QC -> 409', 409, r.status
 qc_f = [('KERF_MM', 1, 1.9), ('SIZE_DEV_MM', 1, 100.2, 100), ('SIZE_DEV_MM', 2, 100.2, 100), ('SQUARENESS_MM', 1, 0.5)]
 r = post(f'{MC}/tests/{T_FAIL}/qc', {'measurements': meas(qc_f)}, HQ)
 j = r.json()
-check('12 qc mismatch', 'QC re-measures the failing quick: SIZE#1 103.0 -> 100.2 (delta -2.8) -> MISMATCH, QC readings count (qc_result PASS, effective PASS)',
-      (200, 'MISMATCH', 'PASS', 'FAIL', 'PASS', -2.8), (r.status_code, j['qc_status'], j['qc_result'], j['result'], j['effective_result'],
+check('12 qc mismatch', 'QC re-measures the failing quick: SIZE#1 103.0 -> 100.2 (delta -2.8) -> MISMATCH, qc_result PASS but QC can only downgrade: effective stays FAIL',
+      (200, 'MISMATCH', 'PASS', 'FAIL', 'FAIL', -2.8), (r.status_code, j['qc_status'], j['qc_result'], j['result'], j['effective_result'],
        [x['delta'] for x in j['deltas'] if x['metric'] == 'SIZE_DEV_MM' and x['sample_no'] == 1][0]))
 p = get(f'{MC}/machines/{M["PL1"]}/profile', HV).json()
 t = p['technologies'][0]
 band = t['bands'][0]
-check('12 profile', 'profile PL1 PLASMA: status PASS, quick valid today, reliable length 5000, error 0.2 mm/m, band 12-20 with 3 quick tests (MISMATCH one uses QC readings), kerf mean 1.933',
-      ('PASS', True, 5000.0, 0.2, '12–20', 3, 1.933), (t['status'], t['quick']['valid'], t['max_reliable_len_mm'], t['error_per_m_mm'], band['band'], band['tests'], band['kerf_mm']['mean']))
+check('12 profile', 'profile PL1 PLASMA: status PASS, quick valid today, reliable length 5000, error 0.2 mm/m, band 12-20 with 2 quick tests (the failed one stays out), kerf mean 1.95',
+      ('PASS', True, 5000.0, 0.2, '12–20', 2, 1.95), (t['status'], t['quick']['valid'], t['max_reliable_len_mm'], t['error_per_m_mm'], band['band'], band['tests'], band['kerf_mm']['mean']))
 bd = [i for i in get(f'{MC}/board', HV).json()['items'] if i['code'] == 'CAPE-PL1'][0]
 check('12 profile', 'board: PL1 PLASMA verdict OK', 'OK', bd['techs'][0]['verdict'])
 
@@ -370,6 +407,15 @@ j = r.json()
 check('15 limited', 'limits are inclusive: |dev| = 1.0 PASS, 1.5 LIMITED, squareness 1.12 (= limit) PASS -> result LIMITED', (201, 'LIMITED', {'KERF_MM#1': 'INFO', 'SIZE_DEV_MM#1': 'PASS', 'SIZE_DEV_MM#2': 'LIMITED', 'SQUARENESS_MM#1': 'PASS'}),
       (r.status_code, j['result'], rs(j)))
 
+r = new_test(M['PL2'], 'QUICK', 'PLASMA', 16, Q_FAIL)
+T_F2 = r.json()['id']
+r = post(f'{MC}/tests/{T_F2}/void', {'reason': 'try to hide the failed check'}, HL)
+check('15 void fail', 'void of the newest QUICK FAIL with no re-test -> 409 VOID_FAIL_NEEDS_RETEST, test stays live', (409, 'VOID_FAIL_NEEDS_RETEST', 'f'),
+      (r.status_code, code(r), sql(f"select void_at is not null from mcap_test where id={T_F2}")))
+new_test(M['PL2'], 'QUICK', 'PLASMA', 16, Q_PASS2)
+r = post(f'{MC}/tests/{T_F2}/void', {'reason': 'typed on the wrong machine'}, HL)
+check('15 void fail', 'after a newer quick on the same machine the FAIL can be voided -> 200', (200, True), (r.status_code, r.json()['voided']))
+
 # ---------------- 16. gas CO: no enforce machine for GAS ----------------
 r = post(f'{PP}/cutting-orders/{CO5}/issue', {'machine_id': M['PL1']})
 check('16 gas', 'gas CO with a plasma machine -> 400 MACHINE_TECH_MISMATCH', (400, 'MACHINE_TECH_MISMATCH'), (r.status_code, code(r)))
@@ -400,7 +446,8 @@ check('18 overdue', 'same machine in PLAN context -> WARN (downgraded)', ('WARN'
 r = new_test(M['PL5'], 'WEEKLY', 'PLASMA', 16, W_PASS, 'SCHEDULED')
 T_W5 = r.json()['id']
 d = chk(M['PL5'])
-check('18 overdue', 'new weekly recorded, waiting for QC -> WARN QC_PENDING (no longer BLOCK)', ('WARN', ['QC_PENDING']), (d['verdict'], codes(d['reasons'])))
+check('18 overdue', 'new weekly recorded, waiting for QC -> still BLOCK WEEKLY_OVERDUE + QC_PENDING WARN', ('BLOCK', [('QC_PENDING', 'WARN'), ('WEEKLY_OVERDUE', 'BLOCK')]),
+      (d['verdict'], sorted((x['code'], x['severity']) for x in d['reasons'])))
 post(f'{MC}/tests/{T_W5}/qc', {'measurements': meas(qc_w)}, HQ)
 d = chk(M['PL5'])
 check('18 overdue', 'weekly QC-confirmed -> OK', ('OK', []), (d['verdict'], d['reasons']))

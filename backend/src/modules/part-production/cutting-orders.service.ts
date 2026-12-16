@@ -9,6 +9,7 @@ import {
 } from './co-rules'
 import { CutCuttingOrderDto, GenerateCuttingOrdersDto, IssueCuttingOrderDto, QueryCuttingOrdersDto, ReserveCuttingOrderDto } from './dto/cutting-order.dto'
 import { CapabilityService } from '../machine-capability/capability.service'
+import { normTechnology } from '../machine-capability/capability-rules'
 import type { JwtPayload } from '../auth/auth.service'
 
 // Cutting Orders (plan §3): one CO per physical plate of a PLATE nesting. Every state change is a conditional
@@ -61,7 +62,13 @@ export class CuttingOrdersService {
         },
       }),
     ])
-    return { total, page, page_size: PAGE_SIZE, items: rows.map(r => ({ ...withCode(r), plate: plateOrNull(r.plate) })) }
+    // capability chip: ready / total configured machines per technology on this page, computed once per technology
+    const techOf = (r: (typeof rows)[number]) => normTechnology(r.nesting.technology)
+    const capability_by_technology = await this.capability.readinessByTechnology(rows.flatMap(r => techOf(r) ?? []))
+    return {
+      total, page, page_size: PAGE_SIZE, capability_by_technology,
+      items: rows.map(r => ({ ...withCode(r), plate: plateOrNull(r.plate), capability_technology: techOf(r) })),
+    }
   }
 
   async detail(id: number) {
@@ -90,10 +97,17 @@ export class CuttingOrdersService {
       orderBy: { id: 'asc' },
       select: { id: true, field: true, old_value: true, new_value: true, changed_at: true, changed_by: { select: { id: true, login: true, name: true } } },
     })
+    // capability_plan: before issue, which machines could cut it (PLAN context — never BLOCK, would-block reasons are
+    // downgraded and the machine counts as not ready). Null once issued.
+    const capability_plan = co.status === CO_STATUS.DRAFT || co.status === CO_STATUS.RESERVED
+      ? await this.capability.machinesForJob(
+        { nesting_id: co.nesting_id, technology: co.nesting.technology, thick_mm: co.nesting.thick_mm == null ? null : Number(co.nesting.thick_mm) }, null, 'PLAN')
+        .then(({ can_override: _, ...plan }) => plan)
+      : null
     // planned_remnants: what Cut done creates when no body is sent (one row per physical remnant of this plate) — the cut dialog prefill.
     return {
       ...withCode(co), plate: plateOrNull(co.plate), remnants: co.remnants.map(r => plateOut(r)),
-      planned_remnants: defaultRemnants(co.nesting.remnants, co.nesting.count), history,
+      planned_remnants: defaultRemnants(co.nesting.remnants, co.nesting.count), history, capability_plan,
     }
   }
 
@@ -243,21 +257,28 @@ export class CuttingOrdersService {
     const err = transitionError('issue', co.status)
     if (err) throw new ConflictException(err)
     const plateId = co.plate_id!
-    const gate = await this.capability.gateIssue({
-      nesting_id: co.nesting_id, technology: co.nesting?.technology ?? null, thick_mm: co.nesting?.thick_mm == null ? null : Number(co.nesting.thick_mm),
-      machine_id: dto.machine_id ?? null, override_reason: dto.capability_override_reason ?? null, user: user ?? { sub: uid, role: '' },
-    })
-    const override = gate.override_reason
-    await this.prisma.$transaction(async tx => {
+    // the gate runs inside the transaction, after the status claim: a BLOCK (or any gate error) rolls the claim back and
+    // the CO stays RESERVED; a concurrent issue loses the claim before deciding (S30-CAP-AUD #6)
+    const gate = await this.prisma.$transaction(async tx => {
       const c = await tx.pp_cutting_order.updateMany({
         where: { id, status: CO_STATUS.RESERVED, plate_id: plateId },
-        data: {
-          status: CO_STATUS.ISSUED, issued_uid: uid, issued_at: new Date(),
-          ...(gate.machine_id != null ? { machine_id: gate.machine_id } : {}),
-          ...(override ? { capability_override_reason: override, capability_override_uid: uid, qc_100: true } : {}),
-        },
+        data: { status: CO_STATUS.ISSUED, issued_uid: uid, issued_at: new Date() },
       })
       if (c.count === 0) throw new ConflictException(`${coCode(id)} was just changed by someone else`)
+      const gate = await this.capability.gateIssue({
+        nesting_id: co.nesting_id, technology: co.nesting?.technology ?? null, thick_mm: co.nesting?.thick_mm == null ? null : Number(co.nesting.thick_mm),
+        machine_id: dto.machine_id ?? null, override_reason: dto.capability_override_reason ?? null, user: user ?? { sub: uid, role: '' },
+      }, tx)
+      const override = gate.override_reason
+      if (gate.machine_id != null || override) {
+        await tx.pp_cutting_order.updateMany({
+          where: { id, status: CO_STATUS.ISSUED },
+          data: {
+            ...(gate.machine_id != null ? { machine_id: gate.machine_id } : {}),
+            ...(override ? { capability_override_reason: override, capability_override_uid: uid, qc_100: true } : {}),
+          },
+        })
+      }
       const p = await tx.pp_plate.updateMany({ where: { id: plateId, status: PLATE_STATUS.RESERVED }, data: { status: PLATE_STATUS.ISSUED, location: LOCATION.STAGING, write_uid: uid } })
       if (p.count === 0) throw new ConflictException(`Plate ${plateCode(plateId)} is not RESERVED any more`)
       if (co.plate?.location !== LOCATION.STAGING) {
@@ -273,7 +294,9 @@ export class CuttingOrdersService {
           { entity: PP_ENTITY.CO, entityId: id, field: 'qc_100', oldValue: false, newValue: true },
         ] : []),
       ])
-    })
+      return gate
+    }, { timeout: 15000 })
+    const override = gate.override_reason
     const capability = gate.decision && { machine_id: gate.machine_id, verdict: gate.decision.verdict, mode: gate.decision.mode, reasons: gate.decision.reasons, overridden: !!override }
     return { ...(await this.detail(id)), capability }
   }

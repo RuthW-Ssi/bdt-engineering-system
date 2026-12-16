@@ -1,6 +1,6 @@
 import {
-  bangkokDate, bangkokDayEnd, buildSnapshot, CapabilityInputError, CriterionInput, decide, DecideInput, evaluateReadings, identicalValues,
-  maxReliableLenMm, normTechnology, periodicValidity, photoKeyError, qcCompare, quickValidity, TestLite, weekStart,
+  bangkokDate, bangkokDayEnd, buildSnapshot, CapabilityInputError, CriterionInput, decide, DecideInput, effectiveResult, evaluateReadings, identicalValues,
+  maxReliableLenMm, normTechnology, periodicValidity, photoKeyError, qcCompare, quickValidity, TestLite, Verdict, weekStart,
 } from './capability-rules'
 
 // Pure capability rules (plan §3). Times are UTC instants; Bangkok = UTC+7.
@@ -125,9 +125,18 @@ describe('capability-rules', () => {
       const fixed = [...failedWeekly, T('WEEKLY', '2026-12-16T02:00:00Z')]
       expect(decide(input({ tests: fixed })).verdict).toBe('OK')
     })
-    it('QC MISMATCH re-evaluates from the QC values', () => {
+    it('QC MISMATCH: effective = the worse of operator and QC — QC can only downgrade', () => {
       const tests = [T('QUICK', '2026-12-16T01:00:00Z', { result: 'PASS', qc_status: 'MISMATCH', qc_result: 'FAIL' }), ...healthy().slice(1)]
       expect(codes(decide(input({ tests })))).toEqual(['BLOCK:NO_QUICK_TODAY', 'BLOCK:LATEST_FAIL'])
+      const eff = (result: Verdict, qc_result: Verdict) => effectiveResult({ result, qc_status: 'MISMATCH', qc_result })
+      expect(eff('FAIL', 'PASS')).toBe('FAIL') // QC cannot lift a FAIL
+      expect(eff('PASS', 'FAIL')).toBe('FAIL')
+      expect(eff('LIMITED', 'PASS')).toBe('LIMITED')
+      expect(eff('PASS', 'LIMITED')).toBe('LIMITED')
+      expect(effectiveResult({ result: 'FAIL', qc_status: 'CONFIRMED', qc_result: 'PASS' })).toBe('FAIL')
+      // a failing quick that QC "passes" stays failed: no valid quick, LATEST_FAIL stands
+      const lifted = [T('QUICK', '2026-12-16T01:00:00Z', { result: 'FAIL', qc_status: 'MISMATCH', qc_result: 'PASS' }), ...healthy().slice(1)]
+      expect(codes(decide(input({ tests: lifted })))).toEqual(['BLOCK:NO_QUICK_TODAY', 'BLOCK:LATEST_FAIL'])
     })
     it('LIMITED in scope → OK with a note; out of scope → BLOCK (PLAN WARN)', () => {
       const tests = [T('QUICK', '2026-12-16T01:00:00Z', { result: 'LIMITED' }), ...healthy().slice(1)]
@@ -150,16 +159,38 @@ describe('capability-rules', () => {
       expect(day3.weekly?.overdue_days).toBe(3)
       expect(codes(decide(input({ tests: [T('QUICK', '2026-12-16T01:00:00Z'), T('MONTHLY', '2026-12-06T02:00:00Z')] })))).toEqual(['BLOCK:WEEKLY_NEVER'])
     })
-    it('weekly / monthly only count once QC re-measured; a pending newer one turns overdue into QC_PENDING WARN', () => {
+    it('weekly / monthly only count once QC re-measured; a pending newer one never changes the severity, it adds QC_PENDING', () => {
+      // overdue 15 days + a pending weekly → still BLOCK, plus the QC_PENDING warning
       const tests = [T('QUICK', '2026-12-16T01:00:00Z'), T('WEEKLY', '2026-12-01T02:00:00Z'), T('WEEKLY', '2026-12-15T02:00:00Z', { qc_status: 'PENDING', qc_result: null }), T('MONTHLY', '2026-12-06T02:00:00Z')]
       expect(periodicValidity(tests, 'WEEKLY', '2026-12-16')).toMatchObject({ state: 'BLOCK', pending_qc_id: tests[2].id })
-      expect(codes(decide(input({ tests })))).toEqual(['WARN:QC_PENDING'])
+      expect(codes(decide(input({ tests })))).toEqual(['WARN:QC_PENDING', 'BLOCK:WEEKLY_OVERDUE'])
+      expect(decide(input({ tests })).verdict).toBe('BLOCK')
     })
-    it('after repair: no MONTHLY after the closed ticket → BLOCK; one after → OK', () => {
+    it('pending + never → BLOCK WEEKLY_NEVER + WARN QC_PENDING (a new machine under ENFORCE stays blocked until QC)', () => {
+      const tests = [T('QUICK', '2026-12-16T01:00:00Z'), T('WEEKLY', '2026-12-15T02:00:00Z', { qc_status: 'PENDING', qc_result: null }), T('MONTHLY', '2026-12-06T02:00:00Z')]
+      const d = decide(input({ tests }))
+      expect(codes(d)).toEqual(['WARN:QC_PENDING', 'BLOCK:WEEKLY_NEVER'])
+      expect(d.verdict).toBe('BLOCK')
+      expect(d.reasons[0].message).toContain('TP-')
+    })
+    it('pending + overdue 3 days → BLOCK; pending + overdue 1 day → WARN (grace); pending + in date → OK with the QC_PENDING warning', () => {
+      const withPending = (weeklyIso: string) => [T('QUICK', '2026-12-16T01:00:00Z'), T('WEEKLY', weeklyIso), T('WEEKLY', '2026-12-16T02:00:00Z', { qc_status: 'PENDING', qc_result: null }), T('MONTHLY', '2026-12-06T02:00:00Z')]
+      const now = new Date('2026-12-16T04:00:00Z')
+      expect(codes(decide(input({ tests: withPending('2026-12-06T02:00:00Z'), now })))).toEqual(['WARN:QC_PENDING', 'BLOCK:WEEKLY_OVERDUE'])
+      const day1 = decide(input({ tests: withPending('2026-12-08T02:00:00Z'), now }))
+      expect(codes(day1)).toEqual(['WARN:QC_PENDING', 'WARN:WEEKLY_DUE'])
+      expect(day1.weekly?.overdue_days).toBe(1)
+      const inDate = decide(input({ tests: withPending('2026-12-14T02:00:00Z'), now }))
+      expect(inDate.verdict).toBe('WARN')
+      expect(codes(inDate)).toEqual(['WARN:QC_PENDING'])
+    })
+    it('after repair: no QC-re-measured MONTHLY after the closed ticket → BLOCK; a pending one does not count; a confirmed one → OK', () => {
       const repaired = new Date('2026-12-10T05:00:00Z')
       expect(codes(decide(input({}, { last_repair_closed_at: repaired })))).toEqual(['BLOCK:AFTER_REPAIR'])
-      const tests = [...healthy(), T('MONTHLY', '2026-12-11T02:00:00Z', { qc_status: 'PENDING', qc_result: null })]
-      expect(decide(input({ tests }, { last_repair_closed_at: repaired })).verdict).toBe('OK')
+      const pending = [...healthy(), T('MONTHLY', '2026-12-11T02:00:00Z', { qc_status: 'PENDING', qc_result: null })]
+      expect(codes(decide(input({ tests: pending }, { last_repair_closed_at: repaired })))).toEqual(['WARN:QC_PENDING', 'BLOCK:AFTER_REPAIR'])
+      const confirmed = [...healthy(), T('MONTHLY', '2026-12-11T02:00:00Z')]
+      expect(decide(input({ tests: confirmed }, { last_repair_closed_at: repaired })).verdict).toBe('OK')
     })
     it('suspect latest quick and machine not OPERATIONAL → WARN', () => {
       const tests = [T('QUICK', '2026-12-16T01:00:00Z', { suspect: 'IDENTICAL_VALUES' }), ...healthy().slice(1)]
