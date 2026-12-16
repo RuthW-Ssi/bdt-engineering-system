@@ -3,6 +3,7 @@
 // the cost rollup; everything here only shapes numbers. Values are rounded once, at output.
 //   Conversion cost = Σ counting ACTUAL of elements in LABOR / MACHINE / OVERHEAD — never material,
 //   subcontract, revenue or PURCHASE.
+import { normaliseAccount } from './cost-accounts'
 import { KindTotals, round2 } from './cost-rollup'
 import { summarize } from './cost-summary'
 import { basisOf, OutputLine } from './output-allocation'
@@ -17,11 +18,11 @@ export const PR_STUCK_DAYS = 7 // PR without PO for more than this → stuck
 
 export const PROCESS_ORDER = ['cnc', 'built', 'saw', 'fit up', 'blast', 'paint']
 const CONVERSION: Record<string, keyof Conversion> = { LABOR: 'labour', MACHINE: 'machine', OVERHEAD: 'overhead' }
-const EMPLOYEE_LABOUR = ['LAB-DIR', 'LAB-OT']
+const EMPLOYEE_LABOUR = ['LAB-DIR', 'LAB-OT'] // cost groups (matched on group_code)
 
 export type State = 'ok' | 'warn' | 'bad' | 'na'
 export interface Cell { state: State; text: string }
-export interface DashElement { id: number; code: string; category: string }
+export interface DashElement { id: number; code: string; category: string; name?: string; group_code?: string | null }
 export interface DashProject { id: number; project_code: string; name: string }
 /** Σ counting ACTUAL per project / element / period (revenue already out). */
 export interface ActualGroup { project_id: number; element_id: number; period: string; amount: number }
@@ -247,7 +248,7 @@ export function scorePct(cells: Cell[]): number | null {
 export function completeness(input: CompletenessInput) {
   const months = dashboardMonths(input.actual, input.output)
   const month = pickMonth(months, input.month)
-  const codeOf = new Map(input.elements.map(e => [e.id, e.code]))
+  const groupOf = new Map(input.elements.map(e => [e.id, e.group_code ?? e.code]))
   const actualBy = per(input.actual, a => a.project_id)
   const outputBy = per(input.output, o => o.project_id)
 
@@ -258,7 +259,7 @@ export function completeness(input: CompletenessInput) {
     const acts = actualBy.get(p.id) ?? []
     const monthActual = acts.filter(a => a.period === month).reduce((s, a) => s + a.amount, 0)
     const monthOutput = (outputBy.get(p.id) ?? []).filter(o => o.period === month)
-    const employee = acts.filter(a => EMPLOYEE_LABOUR.includes(codeOf.get(a.element_id) ?? '')).reduce((s, a) => s + a.amount, 0)
+    const employee = acts.filter(a => EMPLOYEE_LABOUR.includes(groupOf.get(a.element_id) ?? '')).reduce((s, a) => s + a.amount, 0)
     const purchase = input.purchaseBatch.get(p.id)
     const warns = purchase ? countWarnings(purchase.errors) : 0
     const plates = input.plates.get(p.id) ?? []
@@ -331,7 +332,7 @@ export interface PortfolioProject {
   name: string
   summary: Summary
   /** Elements whose PURCHASE exceeds a non-zero BUDGET. */
-  over_budget: { code: string; budget: number; purchase: number }[]
+  over_budget: { code: string; name: string; budget: number; purchase: number }[]
   work_pct: number | null
   yield: ProjectYield | null
   data_score_pct: number | null
@@ -343,7 +344,7 @@ export function overBudgetElements(perEl: Map<number, KindTotals> | undefined, e
     .filter(e => e.category !== 'REVENUE')
     .map(e => ({ e, t: perEl?.get(e.id) }))
     .filter(({ t }) => t && t.BUDGET > 0 && t.PURCHASE > t.BUDGET)
-    .map(({ e, t }) => ({ code: e.code, budget: round2(t!.BUDGET), purchase: round2(t!.PURCHASE) }))
+    .map(({ e, t }) => ({ code: e.code, name: e.name ?? e.code, budget: round2(t!.BUDGET), purchase: round2(t!.PURCHASE) }))
 }
 
 export function portfolio(input: { month: string | null; months: string[]; projects: PortfolioProject[]; plant: ProductionResult['plant'] }) {
@@ -370,7 +371,7 @@ export function portfolio(input: { month: string | null; months: string[]; proje
       const thb = p.yield.variance_thb == null ? 'ไม่มีงบ' : `${fmt(p.yield.variance_thb)} บาท`
       add('bad', 'YIELD_BELOW_PLAN', `yield ${p.yield.yield_pct}% ต่ำกว่าแผน ${p.yield.plan_yield_pct}% — ใช้เหล็กเกิน ${fmt(p.yield.variance_kg)} กก. (${thb})`)
     }
-    for (const o of p.over_budget) add('warn', 'PURCHASE_OVER_BUDGET', `${o.code} สั่งซื้อ ${fmt(o.purchase)} เกินงบ ${fmt(o.budget)}`)
+    for (const o of p.over_budget) add('warn', 'PURCHASE_OVER_BUDGET', `${o.name !== o.code ? `${o.code} ${o.name}` : o.code} สั่งซื้อ ${fmt(o.purchase)} เกินงบ ${fmt(o.budget)}`)
     if (hasBudget && !s.coverage.complete) {
       add('warn', 'ACTUAL_INCOMPLETE', `ต้นทุนจริงมี ${s.coverage.budget_actual_elements} จาก ${s.coverage.budget_elements} หมวด`)
     }
@@ -451,6 +452,8 @@ export function purchases(rows: unknown[], today: string) {
     }
     return {
       row: Number(r.row) || 0, element_code: typeof r.element_code === 'string' ? r.element_code : null,
+      // Rows staged before the account-code change carry an old element code; their gl_account holds the account.
+      account: normaliseAccount(r.gl_account) ?? (typeof r.element_code === 'string' ? r.element_code : null),
       description: typeof r.description === 'string' ? r.description : null,
       supplier: typeof r.supplier === 'string' && r.supplier.trim() ? r.supplier.trim() : null,
       amount: round2(Number(r.amount) || 0),

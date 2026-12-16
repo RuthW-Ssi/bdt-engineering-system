@@ -1,19 +1,19 @@
 // Cost versions for one project — pure, Prisma-free (plan: costing/plan/versions-plan.md §1).
 //   V1 budget  = lines of the counting BUDGET batch (pinned by a FROZEN V1, else the latest posted)
-//   V3 eng qty = BOM plate net kg ÷ (1 − plan loss) × V1 plate price (MAT-PLT only); other elements V3 = V1
+//   V3 eng qty = BOM plate net kg ÷ (1 − plan loss) × V1 plate price (56515 Plate Usage only); other elements V3 = V1
 //   V4 actual  = lines of every posted ACTUAL batch
 // Revenue is left out of every number. Values are rounded once, at output; totals are sums of rows.
 
 import { round2 } from './cost-rollup'
 
-export const PLATE_ELEMENT = 'MAT-PLT'
+export const PLATE_ELEMENT = '56515' // Plate Usage account (was MAT-PLT before the account-code change)
 export const REVENUE = 'REVENUE'
 const PROCURED_MARK = /(?:^|-)(?:lpx|px)\d/i // same rule as bom-upload: bought-in, never cut from plate
 const isKg = (uom: string | null) => /^(kg|กก)/i.test((uom ?? '').trim())
 const normUom = (uom: string | null) => (isKg(uom) ? 'kg' : (uom ?? '').trim().toLowerCase() || null)
 
 export interface VersionLine { kind: 'BUDGET' | 'ACTUAL'; element_id: number; qty: number | null; uom: string | null; amount: number }
-export interface VersionElement { id: number; code: string; name: string; category: string }
+export interface VersionElement { id: number; code: string; name: string; category: string; group_code?: string | null }
 export interface ZoneRef { id: number; code: string; label: string | null }
 
 /** One ACTIVE bom_assembly_part link of a BOM_UPLOAD dispatch (the query does status / source / PL filters). */
@@ -131,7 +131,7 @@ export function computeVersions(input: VersionsInput) {
       if (!b.length && a.length) flags.push('NO_BUDGET')
       else if (!full && b.length && a.length) flags.push('NO_QTY')
       return {
-        element_id: e.id, code: e.code, name: e.name, category: e.category,
+        element_id: e.id, code: e.code, name: e.name, category: e.category, group_code: e.group_code ?? null,
         v1: r(v1), v1_qty: r(q1), v1_uom: q1 != null ? s1.uom : null, v1_unit_price: r(pr1),
         v3: r(v3), v3_qty: r(q3), v3_source: (fromBom ? 'BOM' : 'V1') as 'BOM' | 'V1',
         v4: round2(s4.amount), v4_qty: r(q4), v4_unit_price: r(pr4),

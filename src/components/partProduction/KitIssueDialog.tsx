@@ -62,6 +62,11 @@ export function KitIssueDialog({ assemblyId, mark, stage, kit, onClose }: Props)
             </label>
             {err && max >= 1 && <div className="text-xs text-red-600">{err}</div>}
             {max < 1 && <div role="alert" className="rounded border border-amber-300 bg-amber-50 p-2 text-amber-900">No set is ready to issue yet.</div>}
+            {!!kit.sets_qc_hold && (
+              <div className="rounded border border-amber-300 bg-amber-50 p-2 text-amber-900">
+                {kit.sets_qc_hold} more set(s) are waiting for QC 100%: parts of a Cutting Order flagged QC 100% cannot be issued until QC presses 100% QC done.
+              </div>
+            )}
             {issue.isError && <div role="alert" className="rounded border border-red-300 bg-red-50 p-2 text-red-700">{apiErrorText(issue.error, 'Could not issue the kit.')}</div>}
             <div className="flex justify-end gap-2">
               <button type="button" className="rounded border px-3 py-1.5" onClick={onClose}>Cancel</button>

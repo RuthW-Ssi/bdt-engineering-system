@@ -3,7 +3,7 @@ import { effectiveQty } from '../projects/progress-shared'
 
 // Element ids/codes/categories as seeded by migration 20261215100000_project_costing_level1.
 const EL: VersionElement[] = [
-  ['MAT-STL', 'MATERIAL'], ['MAT-PLT', 'MATERIAL'], ['MAT-SEC', 'MATERIAL'], ['MAT-PNT', 'MATERIAL'],
+  ['MAT-STL', 'MATERIAL'], ['56515', 'MATERIAL'], ['MAT-SEC', 'MATERIAL'], ['MAT-PNT', 'MATERIAL'],
   ['LAB-DIR', 'LABOR'], ['MCH-ENR', 'MACHINE'], ['MCH-DEP', 'MACHINE'], ['SUB-FAB', 'SUBCON'], ['SUB-PNT', 'SUBCON'],
   ['LOG-TRN', 'LOGISTICS'], ['ERC-LAB', 'ERECTION'], ['ENG-DES', 'ENGINEERING'], ['PRJ-INS', 'PROJECT'], ['REV-CTR', 'REVENUE'],
 ].map(([code, category], i) => ({ id: i + 1, code, name: code, category }))
@@ -16,7 +16,7 @@ const input = (over: Partial<VersionsInput>): VersionsInput => ({
 
 // Real data: budget-v1-0X225-from-cost-sheet.xlsx (20 lines incl. revenue) + actual-2026-11-from-accounting.xlsx.
 const BUDGET_0X225 = [
-  B('MAT-PLT', 1550786.96, 66110.173, 'kg'), B('MAT-STL', 7670184.28), B('MAT-SEC', 547093.74), B('MAT-PNT', 1232692.83),
+  B('56515', 1550786.96, 66110.173, 'kg'), B('MAT-STL', 7670184.28), B('MAT-SEC', 547093.74), B('MAT-PNT', 1232692.83),
   B('MAT-STL', 4660202.07), B('PRJ-INS', 61256.25), B('LOG-TRN', 104500), B('LOG-TRN', 768040), B('SUB-FAB', 24966.1),
   B('SUB-FAB', 3264092.49), B('SUB-FAB', 396358.48), B('SUB-PNT', 584791.2), B('SUB-PNT', 307863.51), B('ERC-LAB', 2280629.33),
   B('ENG-DES', 63813.01), B('PRJ-INS', 9500), B('LOG-TRN', 44100), B('ENG-DES', 22224.2), B('LOG-TRN', 4000), B('REV-CTR', 25250000),
@@ -51,7 +51,7 @@ describe('computeVersions — 0X225 real data (V1 cost sheet, Nov actual)', () =
     expect(row('LAB-DIR')).toMatchObject({ v1: 0, v4: 325099.06, var_total: 325099.06, flags: ['NO_BUDGET'], var_price: null })
     expect(row('MCH-ENR')).toMatchObject({ v4: 76650.1, flags: ['NO_BUDGET'] })
     expect(row('MCH-DEP')).toMatchObject({ v4: 113594.58, flags: ['NO_BUDGET'] })
-    expect(row('MAT-PLT')).toMatchObject({ v1: 1550786.96, v1_qty: 66110.17, v1_uom: 'kg', v1_unit_price: 23.46, v3_source: 'V1', v4: 0, flags: [] })
+    expect(row('56515')).toMatchObject({ v1: 1550786.96, v1_qty: 66110.17, v1_uom: 'kg', v1_unit_price: 23.46, v3_source: 'V1', v4: 0, flags: [] })
     expect(out.plate).toMatchObject({ v1_kg: 66110.17, price_thb_per_kg: 23.46, v3_kg: null, bom_parts: 0 })
   })
 })
@@ -68,7 +68,7 @@ describe('computeVersions — projects without a budget', () => {
 describe('computeVersions — plate V3 from BOM and usage from nesting', () => {
   const bom = { net_kg: 1045, parts: 3, parts_no_weight: 1, by_zone: new Map([[5, 1045]]) }
   const out = computeVersions(input({
-    lines: [B('MAT-PLT', 20000, 1000, 'kg')], planLossPct: 5, bom,
+    lines: [B('56515', 20000, 1000, 'kg')], planLossPct: 5, bom,
     nested: { net_kg: 475, gross_kg: 520, plates: 4 }, zones: [{ id: 5, code: 'Z1', label: 'Zone 1' }],
   }))
 
@@ -77,8 +77,15 @@ describe('computeVersions — plate V3 from BOM and usage from nesting', () => {
       v1_kg: 1000, price_thb_per_kg: 20, bom_net_kg: 1045, bom_parts: 3, bom_parts_no_weight: 1,
       v3_kg: 1100, v3_thb: 22000, design_var_kg: 100, design_var_thb: 2000,
     })
-    expect(out.by_element[0]).toMatchObject({ code: 'MAT-PLT', v3: 22000, v3_qty: 1100, v3_source: 'BOM' })
+    expect(out.by_element[0]).toMatchObject({ code: '56515', v3: 22000, v3_qty: 1100, v3_source: 'BOM' })
     expect(out.totals.v3_minus_v1).toBe(2000)
+  })
+
+  it('rows carry the element group (null when the element has none)', () => {
+    const els = [{ id: 1, code: '56515', name: 'Plate Usage', category: 'MATERIAL', group_code: 'MAT-PLT' }]
+    const o = computeVersions(input({ elements: els, lines: [{ kind: 'BUDGET', element_id: 1, qty: null, uom: null, amount: 5 }] }))
+    expect(o.by_element[0]).toMatchObject({ code: '56515', group_code: 'MAT-PLT' })
+    expect(out.by_element[0].group_code).toBeNull()
   })
 
   it('usage on the nested portion only; not added to V4 money', () => {
@@ -92,15 +99,15 @@ describe('computeVersions — plate V3 from BOM and usage from nesting', () => {
   })
 
   it('no BOM parts → V3 = V1', () => {
-    const o = computeVersions(input({ lines: [B('MAT-PLT', 20000, 1000, 'kg')], bom: { net_kg: 0, parts: 0, parts_no_weight: 0, by_zone: new Map() } }))
+    const o = computeVersions(input({ lines: [B('56515', 20000, 1000, 'kg')], bom: { net_kg: 0, parts: 0, parts_no_weight: 0, by_zone: new Map() } }))
     expect(o.by_element[0]).toMatchObject({ v3: 20000, v3_qty: 1000, v3_source: 'V1' })
     expect(o.plate!.v3_kg).toBeNull()
   })
 })
 
 describe('computeVersions — variance split', () => {
-  const v1 = B('MAT-PLT', 20000, 1000, 'kg')
-  const v4 = A('MAT-PLT', 24200, 1100, 'กก.')
+  const v1 = B('56515', 20000, 1000, 'kg')
+  const v4 = A('56515', 24200, 1100, 'กก.')
 
   it('FULL with V3: design + usage + price = v4 − v1', () => {
     const bom = { net_kg: 1050 * 0.95, parts: 1, parts_no_weight: 0, by_zone: new Map([[1, 1050 * 0.95]]) }

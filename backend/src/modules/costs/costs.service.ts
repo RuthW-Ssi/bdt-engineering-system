@@ -5,7 +5,7 @@ import { PrismaService } from '../../prisma/prisma.service'
 import { zoneTotalWeightKg } from '../projects/progress-excel'
 import { buildCostTemplate, CostLookups, parseCostWorkbook, ParsedCostRow } from './cost-import-parser'
 import { BatchInfo, CostKind, countingBatches, LineGroup, rollup, round2 } from './cost-rollup'
-import { actualPeriods, labourGroups, PeriodGroup, summarize } from './cost-summary'
+import { actualPeriods, groupTotals, labourGroups, PeriodGroup, summarize } from './cost-summary'
 import { bomPlateNet, computeVersions, PLATE_ELEMENT, REVENUE, VersionLine } from './cost-versions'
 import { effectiveQty } from '../projects/progress-shared'
 import { OutputRow, parseProductionReport } from './production-report-parser'
@@ -15,9 +15,11 @@ import { PlateLine, summarizePlateUsage } from './plate-usage'
 import { parseRateRegister, RateRow } from './rate-register-parser'
 import { parseMaterialProgress } from './material-progress-parser'
 import { parseOracleBudget, type OracleSummary } from './oracle-budget-parser'
+import { CostCenterRow, CostCenterSummary, parseOracleCostCenter } from './oracle-cost-center-parser'
 
 interface StagedOutputRow extends OutputRow { project_id: number }
 interface StagedUsageRow extends UsageRow { project_id: number }
+export interface StagedCostCenterRow extends CostCenterRow { element_id: number | null; project_id: number | null }
 /** Counting rows carry their project and batch (the dashboards read every project at once). */
 export interface CountingOutputLine extends OutputLine { project_id: number; batch_id: number }
 export interface CountingPlate extends PlateLine { project_id: number; batch_id: number }
@@ -34,8 +36,12 @@ const BATCH_LIST_SELECT = {
 export class CostsService {
   constructor(private readonly prisma: PrismaService) {}
 
+  /** Active elements (accounts + pending placeholders) with their group and sub-codes. */
   listElements() {
-    return this.prisma.cost_element.findMany({ where: { active: true }, orderBy: [{ seq: 'asc' }, { code: 'asc' }] })
+    return this.prisma.cost_element.findMany({
+      where: { active: true }, orderBy: [{ seq: 'asc' }, { code: 'asc' }],
+      include: { subs: { orderBy: [{ seq: 'asc' }, { code: 'asc' }], select: { code: true, name: true, group_code: true } } },
+    })
   }
 
   async template(): Promise<Buffer> {
@@ -46,18 +52,22 @@ export class CostsService {
     const [projects, zones, elements] = await Promise.all([
       this.prisma.project.findMany({ select: { id: true, project_code: true } }),
       this.prisma.project_zone.findMany({ where: { active: true }, select: { id: true, project_id: true, code: true } }),
-      this.prisma.cost_element.findMany({ where: { active: true }, select: { id: true, code: true } }),
+      this.prisma.cost_element.findMany({ select: { id: true, code: true, active: true, pending: true, subs: { select: { code: true } } } }),
     ])
+    const active = elements.filter(e => e.active)
     return {
       projects: new Map(projects.map(p => [p.project_code.toUpperCase(), p.id])),
       zones: new Map(zones.map(z => [`${z.project_id}|${z.code.toUpperCase()}`, z.id])),
-      elements: new Map(elements.map(e => [e.code.toUpperCase(), e.id])),
+      elements: new Map(active.map(e => [e.code.toUpperCase(), e.id])),
+      pending: new Set(active.filter(e => e.pending).map(e => e.code.toUpperCase())),
+      retired: new Set(elements.filter(e => !e.active).map(e => e.code.toUpperCase())),
+      subs: new Map(active.map(e => [e.code.toUpperCase(), new Set(e.subs.map(x => x.code.toUpperCase()))])),
     }
   }
 
   /** Parse + validate the file and keep it as a STAGED batch (nothing counts until post). */
   async stage(kind: CostKind, file: { originalname: string; buffer: Buffer }, uid: number) {
-    const { rows, errors } = parseCostWorkbook(file.buffer, await this.lookups())
+    const { rows, errors, warnings } = parseCostWorkbook(file.buffer, await this.lookups())
     const checksum = createHash('sha256').update(file.buffer).digest('hex')
     const duplicate = await this.prisma.cost_import_batch.findFirst({
       where: { checksum, status: { in: ['STAGED', 'POSTED'] } },
@@ -68,12 +78,16 @@ export class CostsService {
       data: {
         kind, file_name: file.originalname.slice(0, 255), checksum,
         row_count: rows.length, error_count: errors.length, total_amount: total,
-        rows: rows as unknown as Prisma.InputJsonValue, errors: errors as unknown as Prisma.InputJsonValue,
+        rows: rows as unknown as Prisma.InputJsonValue,
+        errors: [...errors, ...warnings.map(w => ({ ...w, level: 'warn' }))] as unknown as Prisma.InputJsonValue,
         create_uid: uid,
       },
       select: BATCH_LIST_SELECT,
     })
-    return { ...batch, total_amount: Number(batch.total_amount), duplicate_of: duplicate, errors: errors.slice(0, 200) }
+    return {
+      ...batch, total_amount: Number(batch.total_amount), duplicate_of: duplicate,
+      errors: errors.slice(0, 200), warnings: warnings.map(w => w.message).slice(0, 200),
+    }
   }
 
   async listBatches() {
@@ -110,6 +124,17 @@ export class CostsService {
         })
         return
       }
+      if (b.kind === 'CCENTER') {
+        const cc = b.rows as unknown as StagedCostCenterRow[]
+        await tx.cost_center_line.createMany({
+          data: cc.map(r => ({
+            batch_id: id, cost_center: r.cost_center, period: r.period, source: r.source, account_code: r.account_code,
+            element_id: r.element_id, activity_code: r.activity_code, project_id: r.project_id, work_center: r.work_center,
+            amount: r.amount, line_count: r.line_count,
+          })),
+        })
+        return
+      }
       if (b.kind === 'USAGE') {
         const usage = b.rows as unknown as StagedUsageRow[]
         await tx.material_usage.createMany({
@@ -123,11 +148,21 @@ export class CostsService {
         return
       }
       const rows = b.rows as unknown as ParsedCostRow[]
+      // A batch staged before the account-code migration may still point at a retired element.
+      const ids = [...new Set(rows.map(r => r.element_id))]
+      const retired = ids.length ? await tx.cost_element.findMany({ where: { id: { in: ids }, active: false }, select: { code: true } }) : []
+      if (retired.length) {
+        throw new BadRequestException(`batch ${id} ใช้ cost element ที่เลิกใช้แล้ว (${retired.map(e => e.code).join(', ')}) — อัปโหลดไฟล์ใหม่`)
+      }
+      // Staged before the account migration: gl_account still 'ACC.56521' → posting would break the gl = element code rule.
+      if (rows.some(r => /^\s*ACC\./i.test(r.gl_account ?? ''))) {
+        throw new BadRequestException(`batch ${id} ถูก stage ก่อนปรับระบบเป็นรหัสบัญชี (gl_account ยังเป็น "ACC.…") — กรุณา stage ไฟล์ใหม่อีกครั้งแล้วค่อย post`)
+      }
       await tx.cost_line.createMany({
         data: rows.map(r => ({
           batch_id: id, project_id: r.project_id, zone_id: r.zone_id, element_id: r.element_id, period: r.period,
           description: r.description, qty: r.qty, uom: r.uom, amount: r.amount,
-          gl_account: r.gl_account, source_doc: r.source_doc, remark: r.remark,
+          gl_account: r.gl_account, sub_code: r.sub_code ?? null, source_doc: r.source_doc, remark: r.remark,
         })),
       })
     })
@@ -218,8 +253,9 @@ export class CostsService {
   }
 
   /** Supply-chain "Material Progress" workbook → STAGED PURCHASE batch for the chosen project. */
-  stageMaterialProgress(file: { originalname: string; buffer: Buffer }, projectCode: string, uid: number) {
-    return this.stagePurchase(file, projectCode, uid, code => parseMaterialProgress(file.buffer, file.originalname, code))
+  async stageMaterialProgress(file: { originalname: string; buffer: Buffer }, projectCode: string, uid: number) {
+    const accounts = new Set((await this.prisma.cost_element.findMany({ where: { active: true, pending: false }, select: { code: true } })).map(e => e.code))
+    return this.stagePurchase(file, projectCode, uid, code => parseMaterialProgress(file.buffer, file.originalname, code, accounts))
   }
 
   /** Oracle budget-control export (PR + PO) → STAGED PURCHASE batch for the chosen project; the summary rides on the response. */
@@ -255,10 +291,19 @@ export class CostsService {
         .map(e => [e.code.toUpperCase(), e.id]),
     )
     const rows: ParsedCostRow[] = []
+    const unknown = new Map<string, { row: number; n: number }>()
     for (const r of parsed.rows) {
       const elementId = elements.get(r.element_code.toUpperCase())
-      if (elementId === undefined) { errors.push({ row: r.row, message: `ไม่พบ cost element ${r.element_code}` }); continue }
+      if (elementId === undefined) {
+        const u = unknown.get(r.element_code) ?? { row: r.row, n: 0 }
+        u.n++
+        unknown.set(r.element_code, u)
+        continue
+      }
       rows.push({ ...r, project_id: project.id, element_id: elementId, zone_id: null, zone_code: null })
+    }
+    for (const [acct, u] of unknown) {
+      errors.push({ row: u.row, message: `เพิ่มบัญชี ${acct || '(ว่าง)'} ใน cost element ก่อนนำเข้า (${u.n} รายการ)` })
     }
     const warnings = parsed.warnings.map(message => ({ row: 0, message, level: 'warn' }))
     const checksum = createHash('sha256').update(file.buffer).digest('hex')
@@ -280,6 +325,52 @@ export class CostsService {
     return {
       ...batch, total_amount: Number(batch.total_amount), duplicate_of: duplicate,
       errors: errors.slice(0, 200), warnings: parsed.warnings.slice(0, 200),
+    }
+  }
+
+  /**
+   * Oracle cost-center export (e.g. CC811) → STAGED CCENTER batch of aggregated rows (cost_center_line on post).
+   * Accounts that are not cost elements still load (element_id null) with one warning; an Activity Code that is a
+   * project code gets project_id. Bad date / amount rows block (no rows staged); zero rows → unpostable.
+   */
+  async stageCostCenter(file: { originalname: string; buffer: Buffer }, costCenter: string, uid: number) {
+    const parsed = parseOracleCostCenter(file.buffer, costCenter)
+    const [elements, projects] = await Promise.all([
+      this.prisma.cost_element.findMany({ where: { active: true }, select: { id: true, code: true } }),
+      this.prisma.project.findMany({ select: { id: true, project_code: true } }),
+    ])
+    const elementOf = new Map(elements.map(e => [e.code, e.id]))
+    const projectOf = new Map(projects.map(p => [p.project_code.toUpperCase(), p.id]))
+    const rows: StagedCostCenterRow[] = parsed.rows.map(r => ({
+      ...r, element_id: elementOf.get(r.account_code) ?? null,
+      project_id: r.activity_code ? projectOf.get(r.activity_code.toUpperCase()) ?? null : null,
+    }))
+    const unknown = [...new Set(rows.filter(r => r.element_id == null).map(r => r.account_code))].sort()
+    const warnings = [...parsed.warnings]
+    if (unknown.length) {
+      warnings.unshift(`บัญชีที่ยังไม่มีใน cost element ${unknown.length} บัญชี: ${unknown.join(', ')} — นำเข้าได้ แสดงตามเลขบัญชี`)
+    }
+    const errors = parsed.errors
+    const stagedRows = errors.length ? [] : rows
+    const checksum = createHash('sha256').update(file.buffer).digest('hex')
+    const duplicate = await this.prisma.cost_import_batch.findFirst({
+      where: { checksum, status: { in: ['STAGED', 'POSTED'] } }, select: { id: true, status: true },
+    })
+    const batch = await this.prisma.cost_import_batch.create({
+      data: {
+        kind: 'CCENTER', file_name: file.originalname.slice(0, 255), checksum,
+        row_count: stagedRows.length, error_count: errors.length,
+        total_amount: round2(stagedRows.filter(r => r.source === 'BUDGET').reduce((t, r) => t + r.amount, 0)),
+        rows: stagedRows as unknown as Prisma.InputJsonValue,
+        errors: [...errors, ...warnings.map(message => ({ row: 0, message, level: 'warn' }))] as unknown as Prisma.InputJsonValue,
+        create_uid: uid,
+      },
+      select: BATCH_LIST_SELECT,
+    })
+    const summary: CostCenterSummary = parsed.summary
+    return {
+      ...batch, total_amount: Number(batch.total_amount), duplicate_of: duplicate,
+      errors: errors.slice(0, 200), warnings: warnings.slice(0, 200), summary,
     }
   }
 
@@ -514,16 +605,32 @@ export class CostsService {
     const perEl = tree.get(project.id)
     const kg = (await this.weightKg([project.id])).get(project.id) ?? 0
     const revenueIds = elements.filter(e => e.category === REVENUE).map(e => e.id)
-    const periods = await this.actualPeriodGroups(batches, revenueIds, project.id)
+    const mine = counting.get(project.id)
+    const [periods, subGroups, groups, subs] = await Promise.all([
+      this.actualPeriodGroups(batches, revenueIds, project.id),
+      mine?.size
+        ? this.prisma.cost_line.groupBy({ by: ['batch_id', 'element_id', 'sub_code'], where: { project_id: project.id, batch_id: { in: [...mine] } }, _sum: { amount: true } })
+        : Promise.resolve([]),
+      this.prisma.cost_group.findMany({ orderBy: [{ seq: 'asc' }, { code: 'asc' }] }),
+      this.prisma.cost_element_sub.findMany({ orderBy: [{ seq: 'asc' }, { code: 'asc' }], select: { element_id: true, code: true, name: true, group_code: true } }),
+    ])
+    const grouped = groupTotals({
+      lines: subGroups.map(g => ({ batch_id: g.batch_id, element_id: g.element_id, sub_code: g.sub_code ?? null, amount: Number(g._sum.amount ?? 0) })),
+      kindOf: new Map(batches.map(b => [b.id, b.kind])), counting: mine, elements, groups, subs,
+    })
+    const groupRef = new Map(groups.map(g => [g.code, g]))
 
     const byElement = elements
       .filter(e => perEl?.has(e.id))
       .map(e => {
         const t = perEl!.get(e.id)!
+        const g = e.group_code ? groupRef.get(e.group_code) : undefined
         return {
           element_id: e.id, code: e.code, name: e.name, category: e.category, is_erection: e.is_erection,
+          group_code: e.group_code ?? null, group_name: g?.name ?? null, rollup: g?.rollup ?? null, pending: e.pending ?? false,
           estimate: round2(t.ESTIMATE), budget: round2(t.BUDGET), actual: round2(t.ACTUAL), purchase: round2(t.PURCHASE),
           variance: round2(t.ACTUAL - t.BUDGET), actual_periods: actualPeriods(periods, e.id),
+          subs: grouped.subsOf(e.id),
         }
       })
 
@@ -562,6 +669,7 @@ export class CostsService {
       output,
       plate_usage: summarizePlateUsage(plates, planLossPct, platePrice),
       by_element: byElement,
+      by_group: grouped.byGroup,
       actual_by_zone: zoneGroups.map(g => ({
         zone_id: g.zone_id,
         code: g.zone_id ? zoneById.get(g.zone_id)?.code ?? null : null,

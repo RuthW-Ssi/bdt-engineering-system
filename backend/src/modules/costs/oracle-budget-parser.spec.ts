@@ -21,7 +21,7 @@ const ln = (o: { src: string; no?: string; acct?: string; act?: string; item?: s
 const parse = (rows: unknown[][], code = '0X225') => parseOracleBudget(book(rows), code)
 
 describe('parseOracleBudget', () => {
-  it('maps accounts to elements; 56521 splits on BDTA item prefix', () => {
+  it('element = account code; sub_code 56521 ACC by BDTA item prefix (no hint → null + one grouped warning), 67212/67213 BIF/BOF by description', () => {
     const r = parse([
       ln({ src: PO, acct: '56515', amt: 1 }),
       ln({ src: PO, acct: '56521', item: 'BDTH000740', amt: 2 }),
@@ -42,12 +42,24 @@ describe('parseOracleBudget', () => {
       ln({ src: PO, acct: '61412', amt: 17 }),
       ln({ src: PO, acct: '69337', amt: 18 }),
       ln({ src: PO, acct: '62102', amt: 19 }),
+      ln({ src: PO, acct: '67212', amt: 20, desc: 'Fabrication BIF' }),
+      ln({ src: PO, acct: '67213', amt: 21, desc: 'Paint BOF' }),
+      ln({ src: PO, acct: '99999', amt: 22 }), // unknown accounts pass through — staging blocks them
     ])
     expect(r.errors).toEqual([])
     expect(r.rows.map(x => x.element_code)).toEqual([
-      'MAT-PLT', 'MAT-STL', 'MAT-SEC', 'MAT-STL', 'MAT-PNT', 'MAT-CON', 'MCH-ENR', 'SUB-FAB', 'SUB-FAB', 'SUB-PNT', 'ERC-LAB',
-      'LOG-TRN', 'LOG-TRN', 'PRJ-INS', 'PRJ-INS', 'ENG-DES', 'PRJ-MGT', 'PRJ-MGT', 'ERC-EQP',
+      '56515', '56521', '56521', '56524', '56523', '56130', '56170', '67212', '67210', '67213', '67216',
+      '66122', '66903', '62201', '69324', '67299', '61412', '69337', '62102', '67212', '67213', '99999',
     ])
+    expect(r.rows.every(x => x.gl_account === x.element_code)).toBe(true)
+    expect(r.warnings.filter(w => w.includes('56521'))).toHaveLength(1)
+    expect(r.warnings.find(w => w.includes('56521'))).toContain('1 แถว')
+    expect(r.rows.map(x => x.sub_code ?? '').join(',')).toBe(',,ACC,,,,,,,,,,,,,,,,,BIF,BOF,')
+  })
+
+  it('Account Code is normalised (ACC. prefix / blanks) before the element lookup', () => {
+    const r = parse([ln({ src: PO, acct: 'ACC.56524', amt: 4 }), ln({ src: PO, acct: ' acc.56515 ', amt: 5 })])
+    expect(r.rows.map(x => [x.element_code, x.gl_account])).toEqual([['56524', '56524'], ['56515', '56515']])
   })
 
   it('PO and PR lines carry doc type, source_doc, dates, remark, qty/unit; negatives kept', () => {
@@ -59,7 +71,7 @@ describe('parseOracleBudget', () => {
     expect(r.errors).toEqual([])
     expect(r.rows[0]).toMatchObject({
       doc_type: 'PO', source_doc: 'PO 42608014', po_date: '2026-09-30', pr_date: null, period: '2026-09', amount: 100.5,
-      qty: 4, uom: 'Each', gl_account: 'ACC.56524', remark: null, project_code: '0X225', description: 'plate',
+      qty: 4, uom: 'Each', gl_account: '56524', remark: null, project_code: '0X225', description: 'plate',
     })
     expect(r.rows[1]).toMatchObject({ doc_type: 'PR', source_doc: 'PR 12614599', pr_date: '2026-12-03', po_date: null, remark: 'PR ยังไม่ออก PO', period: '2026-12' })
     expect(r.rows[2].amount).toBe(-20)
@@ -121,13 +133,6 @@ describe('parseOracleBudget', () => {
     expect(parse([ln({ src: PO, amt: 1, no: 'X'.repeat(80) })]).rows[0].source_doc).toHaveLength(60)
   })
 
-  it('unknown account blocks, grouped with a count', () => {
-    const r = parse([ln({ src: PO, acct: '99999', amt: 1 }), ln({ src: PR, acct: '99999', amt: 2 }), ln({ src: PO, amt: 3 })])
-    expect(r.errors).toHaveLength(1)
-    expect(r.errors[0].message).toContain('99999')
-    expect(r.errors[0].message).toContain('2 รายการ')
-  })
-
   it('unreadable amount text blocks; numeric text and blanks/zeros are handled', () => {
     const r = parse([
       ln({ src: PO, amt: 'abc' }),
@@ -158,7 +163,15 @@ maybe(REAL)('parseOracleBudget — real 0X225 export', () => {
     const r = parseOracleBudget(fs.readFileSync(REAL), '0X225')
     expect(r.errors).toEqual([])
     expect(r.rows).toHaveLength(213)
-    const by = (t: 'PO' | 'PR', e: string) => sum(r.rows.filter(x => x.doc_type === t && x.element_code === e))
+    // Old element totals (oracle-commitments-plan.md) re-expressed through account (+ sub) → old group.
+    const OLD: Record<string, string> = {
+      '56515': 'MAT-PLT', '56521/null': 'MAT-STL', '56521/ACC': 'MAT-SEC', '56524': 'MAT-STL', '56523': 'MAT-PNT', '56130': 'MAT-CON',
+      '56170': 'MCH-ENR', '67212': 'SUB-FAB', '67210': 'SUB-FAB', '67213': 'SUB-PNT', '67216': 'ERC-LAB', '66122': 'LOG-TRN',
+      '66903': 'LOG-TRN', '62201': 'PRJ-INS', '69324': 'PRJ-INS', '67299': 'ENG-DES', '61412': 'PRJ-MGT', '69337': 'PRJ-MGT',
+    }
+    const oldOf = (x: { element_code: string; sub_code?: string | null }) => OLD[x.element_code === '56521' ? `56521/${x.sub_code}` : x.element_code]
+    expect(r.rows.every(x => oldOf(x))).toBe(true)
+    const by = (t: 'PO' | 'PR', e: string) => sum(r.rows.filter(x => x.doc_type === t && oldOf(x) === e))
     const expected: Record<string, [number, number]> = {
       'MAT-STL': [10317958.10, 42520], 'MAT-SEC': [511482.80, 10070.50], 'MAT-PLT': [0, 1376009.50], 'MAT-PNT': [1214277, 0],
       'MAT-CON': [9880, 0], 'MCH-ENR': [22429.92, 7476.64], 'SUB-FAB': [3210532.50, 24000], 'SUB-PNT': [892624, 0],
@@ -183,7 +196,7 @@ maybe(CC811)('parseOracleBudget — real CC811 cost-center export for 0X204', ()
     expect(r.warnings.some(w => w.includes('Cost Center'))).toBe(true)
     expect(r.warnings.some(w => w.includes('Activity Code อื่น'))).toBe(true)
     expect(r.errors).toEqual([])
-    const erc = r.rows.filter(x => x.element_code === 'ERC-EQP' && x.doc_type === 'PO')
+    const erc = r.rows.filter(x => x.element_code === '62102' && x.doc_type === 'PO')
     expect(erc).toHaveLength(4)
     expect(sum(erc)).toBe(520541.67)
   })

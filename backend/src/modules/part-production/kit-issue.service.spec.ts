@@ -5,7 +5,7 @@ import { markKey } from '../cutting-plan-plate-test/nc-plate'
 
 // In-memory fake of the tables KitIssueService touches. Each $transaction keeps an undo journal (rollback on throw)
 // and the advisory lock is a real mutex per project, so concurrent calls behave like Postgres READ COMMITTED + lock.
-type Tag = { id: number; qty: number; qty_sorted: number; qty_issued: number; kit_location: string | null; mark: string; cut_at: Date | null }
+type Tag = { id: number; qty: number; qty_sorted: number; qty_issued: number; kit_location: string | null; mark: string; cut_at: Date | null; qc_hold?: boolean }
 type Piece = { id: number; project_id: number; zone_id: number; assembly_mark: string; kit_issue_id: number; status: string; location: string; done_at: Date | null }
 type Issue = { id: number; project_id: number; zone_id: number; assembly_mark: string; stage: string; sets: number; status: string; to_location: string }
 type Line = { id: number; issue_id: number; tag_id: number | null; bu_piece_id: number | null; part_mark: string; qty: number }
@@ -22,7 +22,7 @@ function world(opts: { lock?: boolean } = {}) {
   const locks = new Map<number, Promise<void>>()
   const yieldNow = () => new Promise(r => setImmediate(r))
 
-  const tagRow = (t: Tag) => ({ id: t.id, qty: t.qty, qty_sorted: t.qty_sorted, qty_issued: t.qty_issued, co: { id: t.id, status: 'CUT' }, order_part: { drawing_part_no_version_no: t.mark, project_code: 'P1', order_number: null } })
+  const tagRow = (t: Tag) => ({ id: t.id, qty: t.qty, qty_sorted: t.qty_sorted, qty_issued: t.qty_issued, co: { id: t.id, status: 'CUT', qc_100: !!t.qc_hold, qc_100_done_at: null }, order_part: { drawing_part_no_version_no: t.mark, project_code: 'P1', order_number: null } })
   const kits = {
     projectKits: jest.fn(async () => {
       await yieldNow() // let a concurrent call interleave here
@@ -36,7 +36,7 @@ function world(opts: { lock?: boolean } = {}) {
           issued: { bu: issued('BU'), fit: issued('FIT') },
           bu_pieces: { in_process: own('IN_PROCESS'), in_stock: own('IN_STOCK'), issued: own('ISSUED'), scrapped: own('SCRAPPED') },
         }
-      }), st.tags.map(t => ({ tag_id: t.id, co_id: t.id, co_status: 'CUT' as const, mark: t.mark, qty: t.qty, qty_sorted: t.qty_sorted, qty_issued: t.qty_issued })), [])
+      }), st.tags.map(t => ({ tag_id: t.id, co_id: t.id, co_status: 'CUT' as const, mark: t.mark, qty: t.qty, qty_sorted: t.qty_sorted, qty_issued: t.qty_issued, qc_hold: !!t.qc_hold })), [])
       return { project: { id: 1, project_code: 'P1', name: 'P' }, result, tags: new Map(st.tags.map(t => [t.id, tagRow(t)])) }
     }),
   }
@@ -114,7 +114,7 @@ function world(opts: { lock?: boolean } = {}) {
   }
   const svc = new KitIssueService(prisma, kits as any, gate as any)
   let tagId = 0
-  const addTag = (mark: string, qty: number, qty_sorted = qty, cut = '2026-12-01') => { const t = { id: ++tagId, qty, qty_sorted, qty_issued: 0, kit_location: 'KIT/Area', mark, cut_at: new Date(cut) }; st.tags.push(t); return t }
+  const addTag = (mark: string, qty: number, qty_sorted = qty, cut = '2026-12-01') => { const t: Tag = { id: ++tagId, qty, qty_sorted, qty_issued: 0, kit_location: 'KIT/Area', mark, cut_at: new Date(cut) }; st.tags.push(t); return t }
   return { st, svc, gate, addTag }
 }
 
@@ -223,5 +223,47 @@ describe('KitIssueService', () => {
     expect([w.st.pieces[0].status, w.st.tags[2].qty_issued]).toEqual(['ISSUED', 1])
     await w.svc.void(fit.id, 'oops', 8)
     expect([w.st.pieces[0].status, w.st.pieces[0].location, w.st.tags[2].qty_issued]).toEqual(['IN_STOCK', 'BU/Stock', 0])
+  })
+
+  describe('QC 100% hold (S30-QC100)', () => {
+    const body = (e: unknown) => (e as ConflictException).getResponse() as { code: string; message: string; tags: { tag_id: number; co_code: string }[] }
+
+    it('a scanned tag of a Cutting Order waiting for 100% QC → 409 QC100_PENDING, nothing written', async () => {
+      const w = world({ lock: true })
+      const tw = w.addTag('w', 1), tf = w.addTag('f', 2)
+      tf.qc_hold = true
+      const err = await w.svc.issue({ assembly_id: 10, stage: 'BU', sets: 1, lines: [{ tag_id: tw.id }, { tag_id: tf.id }] }, 7).catch(e => e)
+      expect(err).toBeInstanceOf(ConflictException)
+      expect(body(err)).toMatchObject({ code: 'QC100_PENDING', tags: [{ tag_id: tf.id, co_id: tf.id, co_code: expect.stringMatching(/^CO-/) }] })
+      expect(body(err).message).toMatch(/until QC presses 100% QC done/)
+      expect(w.st.issues).toHaveLength(0)
+      expect(w.st.tags.every(t => t.qty_issued === 0)).toBe(true)
+    })
+
+    it('FIFO skips held tags; short only because of held pieces → 409 QC100_PENDING listing them', async () => {
+      const w = world({ lock: true })
+      w.addTag('w', 2)
+      const held = w.addTag('f', 2, 2, '2026-11-01') // oldest cut, but held
+      const free = w.addTag('f', 2, 2, '2026-12-05')
+      held.qc_hold = true
+      const r = await w.svc.issue({ assembly_id: 10, stage: 'BU', sets: 1 }, 7)
+      expect(r.lines.filter(l => l.part_mark === 'f')).toEqual([{ tag_id: free.id, part_mark: 'f', qty: 2 }])
+      expect(held.qty_issued).toBe(0)
+      const err = await w.svc.issue({ assembly_id: 10, stage: 'BU', sets: 1 }, 7).catch(e => e)
+      expect(err).toBeInstanceOf(ConflictException)
+      expect(body(err)).toMatchObject({ code: 'QC100_PENDING', tags: [{ tag_id: held.id }] })
+      expect(body(err).message).toMatch(/1 more set\(s\) of Kit-BU/)
+      // QC done → the held pieces can go
+      held.qc_hold = false
+      await expect(w.svc.issue({ assembly_id: 10, stage: 'BU', sets: 1 }, 7)).resolves.toMatchObject({ lines: expect.arrayContaining([{ tag_id: held.id, part_mark: 'f', qty: 2 }]) })
+    })
+
+    it('short for another reason (no held pieces would help) keeps the plain 409', async () => {
+      const w = world({ lock: true })
+      w.addTag('w', 2); w.addTag('f', 2)
+      const err = await w.svc.issue({ assembly_id: 10, stage: 'BU', sets: 2 }, 7).catch(e => e)
+      expect(err).toBeInstanceOf(ConflictException)
+      expect(err.getResponse()).not.toMatchObject({ code: 'QC100_PENDING' })
+    })
   })
 })

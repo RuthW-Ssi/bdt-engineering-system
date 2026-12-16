@@ -1,4 +1,5 @@
 import { markKey } from '../cutting-plan-plate-test/nc-plate'
+import { coCode } from './co-rules'
 import { LOCATION, LOCATION_KIND, LocationKind } from './locations'
 import type { KitStage, StageKit } from './kit-allocation'
 
@@ -39,6 +40,16 @@ export function setsError(kit: StageKit, stage: KitStage, sets: number): string 
   if (sets > left) return `Only ${left} set(s) of Kit-${stage} are left to issue`
   if (sets > kit.sets_ready) return `Only ${kit.sets_ready} set(s) of Kit-${stage} are ready (sorted${kit.bu_in_stock != null ? ' + BU pieces in stock' : ''}) — no partial kits`
   return null
+}
+
+/** Body of the 409 { code: 'QC100_PENDING' }: the listed tags' Cutting Orders still wait for their 100% QC (S30-QC100). */
+export function qc100Pending(tags: { id: number; co: { id: number } }[], what: string) {
+  const cos = [...new Set(tags.map(t => coCode(t.co.id)))]
+  return {
+    code: 'QC100_PENDING',
+    message: `Parts of ${cos.join(', ') || 'a Cutting Order'} ${what}`,
+    tags: tags.map(t => ({ tag_id: t.id, co_id: t.co.id, co_code: coCode(t.co.id) })),
+  }
 }
 
 export interface TagCandidate {

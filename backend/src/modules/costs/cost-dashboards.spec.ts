@@ -309,6 +309,26 @@ describe('portfolio (D1)', () => {
   })
 })
 
+describe('overBudgetElements / employee labour on account elements', () => {
+  const AC = [
+    { id: 1, code: '56521', name: 'Steel Accessories Usage', category: 'MATERIAL', group_code: 'MAT-STL' },
+    { id: 2, code: 'LAB-DIR', name: 'ค่าแรงทางตรง', category: 'LABOR', group_code: 'LAB-DIR' },
+  ]
+  it('returns the element name', () => {
+    const t = new Map([[1, { ESTIMATE: 0, BUDGET: 100, ACTUAL: 0, PURCHASE: 150 }]])
+    expect(overBudgetElements(t, AC)).toEqual([{ code: '56521', name: 'Steel Accessories Usage', budget: 100, purchase: 150 }])
+  })
+  it('D8 labour_employee matches the element group, not its code', () => {
+    const renamed = [{ ...AC[1], code: '61201' }] // placeholder turned into an account later (runbook case A)
+    const c = completeness({
+      month: '2026-11', projects: [{ id: 1, project_code: '0X225', name: 'P' }], elements: renamed, tree: new Map(), v1Status: new Map(),
+      actual: [{ project_id: 1, element_id: 2, period: '2026-11', amount: 10 }], output: [], purchaseBatch: new Map(), countingBatches: [],
+      plates: new Map(), bomPlate: new Map(), rates: [],
+    })
+    expect(c.projects[0].cells.labour_employee.state).toBe('ok')
+  })
+})
+
 describe('purchases (D4) — today 2026-12-16', () => {
   const base = { supplier: null, mor_date: null, pr_date: null, po_date: null, plan_delivery: null, actual_delivery: null }
   const rows = [
@@ -347,6 +367,15 @@ describe('purchases (D4) — today 2026-12-16', () => {
     expect(old.has_dates).toBe(false)
     expect(old.kpis).toEqual({ items: 1, late_items: null, late_amount: null, on_time_pct: null, pr_stuck: null, lead_days: { mor_pr: null, pr_po: null, po_delivery: null } })
     expect(old.items[0]).toMatchObject({ status: 'unknown', supplier: null })
+  })
+
+  it('account = gl_account without ACC., else element_code', () => {
+    const x = purchases([
+      { row: 1, element_code: 'MAT-STL', gl_account: 'ACC.56521', amount: 1 },
+      { row: 2, element_code: '56524', gl_account: '56524', amount: 1 },
+      { row: 3, element_code: 'MAT-SEC', gl_account: null, amount: 1 },
+    ], '2026-12-16')
+    expect(x.items.map(i => [i.element_code, i.account])).toEqual([['MAT-STL', '56521'], ['56524', '56524'], ['MAT-SEC', 'MAT-SEC']])
   })
 
   it('nothing delivered → on_time null', () => {

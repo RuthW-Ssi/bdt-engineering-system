@@ -10,7 +10,7 @@ from the web's **remnant**) → sort at a kit location → kit gate BLOCK (OP-00
 release passes → two parallel issues for the last set (one 409) → void (refused when a released WO relies on the set,
 allowed otherwise) → BU done → transfers (plate, tag, BU, invalid ones) → Kit-FIT issue (consumes the BU piece) →
 fit-up WO release → override (403 without `part-production:delete`, admin + reason passes) → WARN → trace by heat and by
-assembly → stock move ledger → viewer 403 on every write. 133 checks. Then re-run the P1 e2e to show it still passes.
+assembly → stock move ledger → viewer 403 on every write, plus the QC 100% kit hold (S30-QC100). 142 checks. Then re-run the P1 e2e to show it still passes.
 
 Files (all in `docs/test-scripts/part-production-p2/`):
 
@@ -57,7 +57,7 @@ when the local DB has none (a real DB already has them; nothing existing is chan
    ```bash
    cd /tmp && python3 -I <repo>/docs/test-scripts/part-production-p2/e2e_part_production_p2.py --base http://localhost:3100/api/v1
    ```
-   Expect `133/133 checks passed`. Exit code 1 on any FAIL.
+   Expect `142/142 checks passed`. Exit code 1 on any FAIL.
 4. **P1 still passes** — re-seed P1, then run its script against the same backend:
    ```bash
    psql -h /tmp -p 5433 -U postgres -d bdt -v ON_ERROR_STOP=1 -f docs/test-scripts/part-production-p1/seed-e2e.sql
@@ -107,6 +107,7 @@ WOs of `MO-PPE2EP2`: A, B, D, E on OP-000 (1 set each), F on OP-004, G fit-up OP
 | Roles | GET: H-1 high, nothing stored; viewer PUT → 403; `accept_suggestions` creates 3 rows (AUTO); kits before cutting: BU and FIT `NOT_STARTED`, 2 sets |
 | Cut | 4 COs / 4 tags; web CO cut → 1 remnant 1000×1524 16 mm with heat `H-P2-W`; stiffener CO reserves that remnant; BU kit `CUT` before sorting |
 | Sort | location must be a KIT location (else 400); after sorting BU `READY` ready 2; FIT `PARTIAL`, ready 0, `bu_in_stock` 0 |
+| QC 100% hold | flange CO 1 flagged `qc_100` by SQL: BU kit `CUT` ready 1 `sets_qc_hold` 1, tag `qc_hold` true; 2 sets → 409 `QC100_PENDING` listing the flange tag; scanned held tag → 409 `QC100_PENDING`; nothing written; planner qc100-done → 403; admin qc100-done → 200; BU kit `READY` ready 2, hold 0 |
 | Gate OFF | release WO F (OP-004): 201, no `kit_gate` key, no EDIT event. Viewer / planner cannot set the mode (403) |
 | Gate BLOCK | release WO A (OP-000) → 409 `KIT_GATE`, stage `BU`, shortage `{H-1, need 1, issued 0, released 0}`, `can_override` true for admin / false for planner |
 | Kit-BU issue 1 | 3 sets → 409; viewer → 403; 1 set → `KI-…` ISSUED at `BU/Line`, lines F-1 ×2 (older tag first) + W-1 ×1, 1 BU piece; kit BU `ISSUED_PARTIAL` issued 1 ready 1; WO A releases (`kit_gate.result` PASS); void of that issue → 409 |

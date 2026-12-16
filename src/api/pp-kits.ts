@@ -17,6 +17,7 @@ export interface StageKitSummary {
   sets_total: number
   sets_issued: number
   sets_ready: number
+  sets_qc_hold?: number // extra sets that become ready once every pending 100% QC is done (S30-QC100)
   lines_total: number
   bu_in_stock?: number // FIT only
 }
@@ -52,6 +53,7 @@ export interface KitLineTag {
   co_status: CoStatus
   cuttingplan_number: string
   seq: number
+  qc_hold?: boolean // the Cutting Order waits for its 100% QC: these pieces cannot be issued to a kit yet
 }
 
 // Pieces still missing for this assembly sit in waiting_plate (DRAFT CO), reserved, issued or not_nested.
@@ -70,7 +72,7 @@ export interface KitLine {
   tags: KitLineTag[]
 }
 
-export interface StageKitLine { key: string; mark: string; role: 'WEB' | 'FLANGE' | 'FIT' | string; qty_per_set: number; demand: number; issued: number; open: number; sorted: number; cut: number }
+export interface StageKitLine { key: string; mark: string; role: 'WEB' | 'FLANGE' | 'FIT' | string; qty_per_set: number; demand: number; issued: number; open: number; sorted: number; cut: number; qc_hold?: number }
 export interface StageKitDetail extends StageKitSummary { lines: StageKitLine[] }
 export interface KitDetail extends KitAssemblyRow {
   project: KitProject
@@ -113,6 +115,7 @@ export interface PartTagDTO {
   sorted_uid: number | null
   sorted_at: string | null
   can_sort: boolean
+  qc_hold?: boolean // sorted pieces cannot be issued to a kit until the Cutting Order's 100% QC is done
   mark: string | null
   project_code: string | null
   order_part_id: number

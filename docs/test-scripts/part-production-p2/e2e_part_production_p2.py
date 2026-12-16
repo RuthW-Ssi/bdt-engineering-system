@@ -154,6 +154,25 @@ check('4 kits', 'BU kit READY, 2 sets ready', ('READY', 0, 2), kit_nums('bu'))
 check('4 kits', 'FIT kit not ready: stiffeners sorted but no BU piece in stock', ('PARTIAL', 0, 0), kit_nums('fit'))
 check('4 kits', 'FIT kit waits for BU pieces (bu_in_stock 0)', 0, kit('fit').get('bu_in_stock'))
 
+# ---------------- 4b. QC 100% hold (S30-QC100): parts of a CO flagged QC 100% wait for qc100-done ----------------
+# The capability override that sets qc_100 is covered by /test-cnc-capability; here the flag is set straight in the DB.
+sql(f'update pp_cutting_order set qc_100=true, qc_100_done_at=null, qc_100_done_uid=null where id={CO_F1}')
+k = kit('bu')
+check('4b qc100', 'flange CO flagged QC 100%: BU kit CUT, 1 ready, 1 waiting QC', ('CUT', 1, 1), (k['status'], k['sets_ready'], k.get('sets_qc_hold')))
+check('4b qc100', 'tag scan shows qc_hold', True, get(f'{PP}/tags/{TAG["F1"]}').json().get('qc_hold'))
+r = post(f'{PP}/kits/issue', {'assembly_id': ASM, 'stage': 'BU', 'sets': 2})
+check('4b qc100', 'issue 2 sets -> 409 QC100_PENDING listing the held flange tag', (409, 'QC100_PENDING', [TAG['F1']]),
+      (r.status_code, r.json().get('code'), [t['tag_id'] for t in r.json().get('tags', [])]))
+r = post(f'{PP}/kits/issue', {'assembly_id': ASM, 'stage': 'BU', 'sets': 1, 'lines': [{'tag_id': TAG['W']}, {'tag_id': TAG['F1']}]})
+check('4b qc100', 'issue 1 set with the held tag scanned -> 409 QC100_PENDING', (409, 'QC100_PENDING'), (r.status_code, r.json().get('code')))
+check('4b qc100', 'refused issues wrote nothing', ('0', '0'), (sql(f'select count(*) from pp_kit_issue where project_id={PID}'), sql(f'select coalesce(sum(qty_issued),0) from pp_part_tag where id in ({TAG["W"]},{TAG["F1"]},{TAG["F2"]})')))
+check('4b qc100', 'planner without machine-capability:update cannot close QC 100% (403)', 403, post(f'{PP}/cutting-orders/{CO_F1}/qc100-done', None, HP).status_code)
+r = post(f'{PP}/cutting-orders/{CO_F1}/qc100-done')
+check('4b qc100', 'admin presses qc100-done -> 200', 200, r.status_code)
+k = kit('bu')
+check('4b qc100', 'after QC done: BU kit READY, 2 ready, 0 waiting QC (issue in step 6 passes)', ('READY', 2, 0), (k['status'], k['sets_ready'], k.get('sets_qc_hold')))
+check('4b qc100', 'tag scan qc_hold cleared', False, get(f'{PP}/tags/{TAG["F1"]}').json().get('qc_hold'))
+
 # ---------------- 5. kit gate: OFF = no change, then BLOCK ----------------
 r = post(f"/wo/{WO['F']}/release", {})
 check('5 gate', 'gate OFF (default): release OP-004 WO passes, response has no kit_gate', (201, 'RELEASED', False), (r.status_code, r.json()['status'], 'kit_gate' in r.json()))

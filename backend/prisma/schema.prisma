@@ -365,6 +365,7 @@ model project {
   production_outputs      production_output[]
   material_usages         material_usage[]
   cost_versions           cost_version[]
+  cost_center_lines       cost_center_line[]
   cost_aliases            project_alias[]
   pp_part_roles           pp_part_role[]
   pp_kit_issues           pp_kit_issue[]
@@ -2728,22 +2729,90 @@ model project_fab_stage_change {
 // project wins (a re-upload replaces it); ACTUAL = sum of every POSTED batch.
 // Draft cost elements — the accounting department confirms them at UAT.
 model cost_element {
-  id          Int      @id @default(autoincrement())
-  code        String   @unique @db.VarChar(20)
-  name        String   @db.VarChar(120)
-  category    String   @db.VarChar(20) // MATERIAL | LABOR | MACHINE | OVERHEAD | SUBCON | LOGISTICS | ERECTION | ENGINEERING | PROJECT | QUALITY | REVENUE
-  is_erection Boolean  @default(false)
-  gl_account  String?  @db.VarChar(40)
-  seq         Int      @default(0)
-  active      Boolean  @default(true)
-  create_date DateTime @default(now()) @db.Timestamptz
+  id          Int         @id @default(autoincrement())
+  code        String      @unique @db.VarChar(20)
+  name        String      @db.VarChar(120)
+  category    String      @db.VarChar(20) // MATERIAL | LABOR | MACHINE | OVERHEAD | SUBCON | LOGISTICS | ERECTION | ENGINEERING | PROJECT | QUALITY | REVENUE
+  is_erection Boolean     @default(false)
+  gl_account  String?     @db.VarChar(40)
+  seq         Int         @default(0)
+  active      Boolean     @default(true)
+  create_date DateTime    @default(now()) @db.Timestamptz
+  // 2026-12-20: code = GL account (e.g. '56515'); the old codes (MAT-PLT …) are groups for roll-ups.
+  // pending = placeholder with no GL account yet (LAB-DIR, MCH-DEP …) — re-pointed later by runbook SQL.
+  group_code  String?     @db.VarChar(20)
+  group       cost_group? @relation(fields: [group_code], references: [code])
+  pending     Boolean     @default(false)
 
-  lines cost_line[]
+  lines        cost_line[]
+  subs         cost_element_sub[]
+  center_lines cost_center_line[]
+}
+
+// Roll-up group of cost elements (the old element codes). rollup = MATERIAL | PLANT | SUBCON | LOGISTICS |
+// ERECTION | ENGINEERING | PROJECT | QUALITY | REVENUE.
+model cost_group {
+  code   String @id @db.VarChar(20)
+  name   String @db.VarChar(120)
+  rollup String @db.VarChar(20)
+  seq    Int    @default(0)
+
+  elements cost_element[]
+  subs     cost_element_sub[]
+}
+
+// Optional split inside one account (67212 BIF / BOF, 56521 SHP / ACC). group_code overrides the element's group.
+model cost_element_sub {
+  id         Int          @id @default(autoincrement())
+  element_id Int
+  element    cost_element @relation(fields: [element_id], references: [id])
+  code       String       @db.VarChar(12)
+  name       String       @db.VarChar(120)
+  group_code String?      @db.VarChar(20)
+  group      cost_group?  @relation(fields: [group_code], references: [code])
+  seq        Int          @default(0)
+
+  @@unique([element_id, code])
+}
+
+// Rollback safety copy made by migration 20261220100100_costing_account_elements_data. Declared only so
+// `prisma migrate dev` does not generate a DROP for it; @@ignore keeps it out of the client. Keep it until UAT
+// sign-off, then drop it in a dedicated migration (docs/runbooks/costing-account-elements-rollback.md).
+model cost_line_backup_20261220 {
+  id         Int     @id
+  element_id Int
+  gl_account String? @db.VarChar(40)
+
+  @@ignore
+}
+
+// Oracle budget-control export at cost-center scope (CCENTER batch), aggregated per
+// (period, source, account, activity, work center). No vendor / description / document no is stored.
+// Per (cost_center, year) the latest POSTED CCENTER batch counts.
+model cost_center_line {
+  id            Int               @id @default(autoincrement())
+  batch_id      Int
+  batch         cost_import_batch @relation(fields: [batch_id], references: [id], onDelete: Cascade)
+  cost_center   String            @db.VarChar(10)
+  period        String            @db.VarChar(7) // YYYY-MM (Transaction Date)
+  source        String            @db.VarChar(6) // BUDGET | PR | PO | GL
+  account_code  String            @db.VarChar(10)
+  element_id    Int?
+  element       cost_element?     @relation(fields: [element_id], references: [id])
+  activity_code String?           @db.VarChar(20)
+  project_id    Int?
+  project       project?          @relation(fields: [project_id], references: [id])
+  work_center   String?           @db.VarChar(20)
+  amount        Decimal           @db.Decimal(16, 2)
+  line_count    Int               @default(1)
+
+  @@index([cost_center, period])
+  @@index([batch_id])
 }
 
 model cost_import_batch {
   id           Int       @id @default(autoincrement())
-  kind         String    @db.VarChar(10) // ESTIMATE | BUDGET | ACTUAL | OUTPUT (Production Report, level 2) | USAGE (nesting Material usage) | PURCHASE (commitments: Oracle PR+PO or Material Progress; latest posted batch per project wins)
+  kind         String    @db.VarChar(10) // ESTIMATE | BUDGET | ACTUAL | OUTPUT (Production Report, level 2) | USAGE (nesting Material usage) | PURCHASE (commitments: Oracle PR+PO or Material Progress; latest posted batch per project wins) | CCENTER (Oracle cost-center export → cost_center_line)
   file_name    String    @db.VarChar(255)
   checksum     String    @db.VarChar(64) // sha256 of the file — warns on a re-upload of the same file
   status       String    @default("STAGED") @db.VarChar(10) // STAGED | POSTED | REVERTED
@@ -2763,6 +2832,7 @@ model cost_import_batch {
   outputs  production_output[]
   usages   material_usage[]
   versions cost_version[]
+  centers  cost_center_line[]
 
   @@index([kind, status])
 }
@@ -2829,6 +2899,7 @@ model cost_line {
   uom         String?           @db.VarChar(20)
   amount      Decimal           @db.Decimal(16, 2)
   gl_account  String?           @db.VarChar(40)
+  sub_code    String?           @db.VarChar(12) // cost_element_sub.code of this element (BIF / BOF / SHP / ACC)
   source_doc  String?           @db.VarChar(60)
   remark      String?           @db.VarChar(255)
 

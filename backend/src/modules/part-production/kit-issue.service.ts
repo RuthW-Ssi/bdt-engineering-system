@@ -3,11 +3,11 @@ import type { Prisma } from '@prisma/client'
 import { PrismaService } from '../../prisma/prisma.service'
 import { markKey } from '../cutting-plan-plate-test/nc-plate'
 import { coCode, plateCode } from './co-rules'
-import { KitService, KIT_DISPATCH_SOURCES } from './kit.service'
+import { KitService, KIT_DISPATCH_SOURCES, qcHold } from './kit.service'
 import { KitGateService } from './kit-gate.service'
 import {
   BU_STATUS, buPieceCode, KIT_ISSUE_STATUS, kitIssueCode, pickBuPieces, planTagLines, PP_KIT_LOCK, setsError,
-  STAGE_TO_DEFAULT, STAGE_TO_KIND, TagCandidate, voidError,
+  qc100Pending, STAGE_TO_DEFAULT, STAGE_TO_KIND, TagCandidate, voidError,
 } from './kit-issue-rules'
 import { LOCATION } from './locations'
 import { logPpChanges, PP_ENTITY, PpChange } from './pp-history'
@@ -54,12 +54,20 @@ export class KitIssueService {
       const kitAsm = result.assemblies.find(a => a.id === asm.id)
       if (!kitAsm) throw new NotFoundException(`Assembly ${dto.assembly_id} not found or not ACTIVE`)
       const kit = stage === 'BU' ? kitAsm.kits.bu : kitAsm.kits.fit
+      const keys = new Set(kit.lines.map(l => l.key))
+      // QC 100% hold: pieces of a Cutting Order cut under a capability override wait for its 100% QC (S30-QC100).
+      const scannedHeld = (dto.lines ?? []).map(l => tags.get(l.tag_id)).filter((t): t is NonNullable<typeof t> => t != null && qcHold(t.co))
+      if (scannedHeld.length) throw new ConflictException(qc100Pending(scannedHeld, 'cannot be issued to a kit until QC presses 100% QC done'))
       const setsErr = setsError(kit, stage, dto.sets)
+      if (setsErr && kit.status !== 'NA' && kit.sets_qc_hold > 0) {
+        const held = [...tags.values()].filter(t => t.co.status === 'CUT' && qcHold(t.co) && t.qty_sorted - (t.qty_issued ?? 0) > 0 && keys.has(markKey(t.order_part.drawing_part_no_version_no ?? '')))
+        throw new ConflictException(qc100Pending(held, `are waiting for 100% QC: ${kit.sets_qc_hold} more set(s) of Kit-${stage} can be issued once QC is done. ${setsErr}`))
+      }
       if (setsErr) throw kit.status === 'NA' ? new BadRequestException(setsErr) : new ConflictException(setsErr)
 
       // Tags of the kit marks on CUT Cutting Orders, fresh from the DB (cut time for FIFO, counters for the update).
-      const keys = new Set(kit.lines.map(l => l.key))
-      const ids = [...tags.values()].filter(t => t.co.status === 'CUT' && keys.has(markKey(t.order_part.drawing_part_no_version_no ?? ''))).map(t => t.id)
+      // QC-held tags are left out, so FIFO never picks them.
+      const ids = [...tags.values()].filter(t => t.co.status === 'CUT' && !qcHold(t.co) && keys.has(markKey(t.order_part.drawing_part_no_version_no ?? ''))).map(t => t.id)
       const fresh = ids.length
         ? await tx.pp_part_tag.findMany({ where: { id: { in: ids } }, select: { id: true, qty_sorted: true, qty_issued: true, kit_location: true, order_part: { select: { drawing_part_no_version_no: true } }, co: { select: { cut_at: true } } } })
         : []

@@ -8,6 +8,7 @@ import {
   ActualGroup, completeness, DashProject, ImportBatch, overBudgetElements, portfolio, production, purchases,
 } from './cost-dashboards'
 import { PlateLine } from './plate-usage'
+import { CostCenterCandidate, countingCostCenterBatch, plant, PlantRate } from './cost-plant'
 
 /** Today's date in the plant's time zone, 'YYYY-MM-DD'. */
 export const bangkokToday = (now = new Date()) =>
@@ -122,6 +123,71 @@ export class CostDashboardsService {
     } catch {
       return null
     }
+  }
+
+  /**
+   * D9 plant: the counting CCENTER batch of (cost center, year) + D5 output / conversion + approved plant rate.
+   * Year = the requested month's year, else the latest year that has posted lines for the cost center.
+   */
+  async plant(costCenter = '811', month?: string) {
+    const groups = await this.prisma.cost_center_line.groupBy({
+      by: ['batch_id', 'period'], where: { cost_center: costCenter, batch: { status: 'POSTED', kind: 'CCENTER' } },
+    })
+    const batchRows = groups.length
+      ? await this.prisma.cost_import_batch.findMany({
+        where: { id: { in: [...new Set(groups.map(g => g.batch_id))] } }, select: { id: true, posted_at: true },
+      })
+      : []
+    const postedAt = new Map(batchRows.map(b => [b.id, b.posted_at]))
+    const seen = new Set<string>()
+    const cands: CostCenterCandidate[] = []
+    for (const g of groups) {
+      const year = g.period.slice(0, 4)
+      if (seen.has(`${g.batch_id}|${year}`)) continue
+      seen.add(`${g.batch_id}|${year}`)
+      cands.push({ batch_id: g.batch_id, posted_at: postedAt.get(g.batch_id) ?? null, cost_center: costCenter, year })
+    }
+    const year = month?.slice(0, 4) ?? (cands.length ? cands.map(c => c.year).sort().at(-1)! : null)
+    const batchId = year ? countingCostCenterBatch(cands, costCenter, year) : null
+    const wc = `CC${costCenter}`
+    const [base, batch, lines, rates] = await Promise.all([
+      this.load(),
+      batchId == null ? null : this.prisma.cost_import_batch.findUnique({ where: { id: batchId }, select: { id: true, file_name: true, posted_at: true, rows: true } }),
+      batchId == null ? [] : this.prisma.cost_center_line.findMany({
+        where: { batch_id: batchId, cost_center: costCenter },
+        select: { period: true, source: true, account_code: true, element_id: true, activity_code: true, project_id: true, amount: true },
+      }),
+      // ponytail: rate picked by workcenter / rate_type / uom text, upgrade = a cost_center column on cost_rate
+      this.prisma.cost_rate.findMany({
+        where: {
+          workcenter: { equals: wc, mode: 'insensitive' }, rate_type: { equals: 'plant absorption', mode: 'insensitive' },
+          uom: { equals: 'THB/kg', mode: 'insensitive' },
+          OR: [{ status: 'APPROVED' }, { status: 'RETIRED', effective_to: { not: null } }], // retired with an end date = was approved
+        },
+        select: { value: true, effective_from: true, effective_to: true },
+      }),
+    ])
+    const rows = Array.isArray(batch?.rows) ? (batch!.rows as { account_code?: unknown; account_name?: unknown; as_of?: unknown }[]) : []
+    const accountNames = new Map<string, string>()
+    for (const r of rows) {
+      if (typeof r?.account_code === 'string' && typeof r.account_name === 'string' && r.account_name) accountNames.set(r.account_code, r.account_name)
+    }
+    const asOf = rows.find(r => typeof r?.as_of === 'string')?.as_of as string | undefined
+    const missing = [...new Set(lines.map(l => l.project_id).filter((id): id is number => id != null && !base.projects.some(p => p.id === id)))]
+    const extra = missing.length
+      ? await this.prisma.project.findMany({ where: { id: { in: missing } }, select: { id: true, project_code: true, name: true } })
+      : []
+    const day = (d: Date | null) => (d ? d.toISOString().slice(0, 10) : null)
+    return plant({
+      costCenter, year, month,
+      batch: batch ? { id: batch.id, file_name: batch.file_name, posted_at: batch.posted_at } : null,
+      asOf: asOf ?? null,
+      lines: lines.map(l => ({ ...l, amount: Number(l.amount) })),
+      elements: base.elements, accountNames,
+      projects: [...base.projects, ...extra],
+      output: base.output, actual: base.actual,
+      rates: rates.map(r => ({ value: Number(r.value), effective_from: day(r.effective_from)!, effective_to: day(r.effective_to) }) as PlantRate),
+    })
   }
 
   async purchases(code: string, today = bangkokToday()) {
