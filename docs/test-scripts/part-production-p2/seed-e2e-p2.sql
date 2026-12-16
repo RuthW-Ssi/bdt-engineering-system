@@ -47,9 +47,11 @@ DELETE FROM cutting_plan_change WHERE
   OR (entity = 'PP_TAG' AND entity_id IN (SELECT id FROM e2e_tag))
   OR (entity = 'PP_KIT_ISSUE' AND entity_id IN (SELECT id FROM e2e_issue))
   OR (entity = 'PP_BU' AND entity_id IN (SELECT id FROM e2e_bu))
+  OR (entity = 'PP_ASM_PIECE' AND entity_id IN (SELECT id FROM pp_assembly_piece WHERE project_id IN (SELECT id FROM project WHERE project_code = 'PPE2EP2')))
   OR (entity = 'PP_WO_GATE' AND entity_id IN (SELECT id FROM e2e_wo))
   OR (entity IN ('PP_ROLE', 'PP_SETTING') AND entity_id IN (SELECT id FROM project WHERE project_code = 'PPE2EP2'));
 DELETE FROM pp_stock_move WHERE plate_id IN (SELECT id FROM e2e_plate) OR tag_id IN (SELECT id FROM e2e_tag) OR bu_piece_id IN (SELECT id FROM e2e_bu);
+DELETE FROM pp_assembly_piece WHERE project_id IN (SELECT id FROM project WHERE project_code = 'PPE2EP2');   -- Kit-FIT issue creates assembly pieces (S30-ASMQR)
 DELETE FROM pp_kit_issue_line WHERE issue_id IN (SELECT id FROM e2e_issue);
 DELETE FROM pp_bu_piece WHERE id IN (SELECT id FROM e2e_bu);
 DELETE FROM pp_kit_issue WHERE id IN (SELECT id FROM e2e_issue);
