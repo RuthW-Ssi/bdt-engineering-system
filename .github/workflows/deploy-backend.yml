@@ -1,8 +1,13 @@
 name: Deploy Backend to Cloud Run
 
+# Which service each branch deploys (2026-12-16):
+#   dev     -> qa-bdt-engineering-service       (QA database bdt-qa; only once vars.QA_ENABLED == 'true')
+#   staging -> staging-bdt-engineering-service  (PRODUCTION - the live web app calls this one; name is historical)
+# Setup: docs/runbooks/qa-environment.md
+
 on:
   push:
-    branches: [staging]
+    branches: [staging, dev]
     paths:
       - 'backend/**'
       - '.github/workflows/deploy-backend.yml'
@@ -11,18 +16,61 @@ env:
   PROJECT_ID: building-technology-493907
   REGION: asia-northeast1
   AR_REGION: asia-southeast1
-  SERVICE: staging-bdt-engineering-service
-  IMAGE: asia-southeast1-docker.pkg.dev/building-technology-493907/bdt-backend/staging-bdt-engineering-service
+
+# One deploy per service at a time; a newer push waits rather than racing it.
+concurrency:
+  group: deploy-backend-${{ github.ref_name }}
+  cancel-in-progress: false
 
 jobs:
   deploy:
-    name: Build and deploy to Cloud Run
+    name: Build and deploy to Cloud Run (${{ github.ref_name == 'dev' && 'QA' || 'production' }})
+    if: github.ref_name == 'staging' || vars.QA_ENABLED == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      # Every per-environment value is set here, by branch, so QA can never pick up a production secret.
+      # QA: no SCHEDULER_API_URL - the scheduler service reads and writes the PRODUCTION database.
+      - name: Select environment
+        env:
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          case "$BRANCH" in
+            staging)
+              P=staging
+              {
+                echo "SERVICE=staging-bdt-engineering-service"
+                echo "DB_SECRET_POOLER=supabase-staging-pooler-url"
+                echo "DB_SECRET_DIRECT=supabase-staging-direct-url"
+                echo "GCS_BUCKET=bdt-file-storage-staging"
+                echo "APS_BIM_BUCKET=bdt-bim-staging"
+                echo "APS_DRAWING_BUCKET=bdt-drawing-staging"
+                echo "FRONTEND_URL=https://bdt-engineering-system.vercel.app"
+                echo "SCHEDULER_ENV=--set-env-vars SCHEDULER_API_URL=https://bdt-scheduler-service-489818756412.asia-northeast1.run.app"
+              } >> "$GITHUB_ENV" ;;
+            dev)
+              P=qa
+              {
+                echo "SERVICE=qa-bdt-engineering-service"
+                echo "DB_SECRET_POOLER=supabase-qa-pooler-url"
+                echo "DB_SECRET_DIRECT=supabase-qa-direct-url"
+                echo "GCS_BUCKET=bdt-file-storage-qa"
+                echo "APS_BIM_BUCKET=bdt-bim-qa"
+                echo "APS_DRAWING_BUCKET=bdt-drawing-qa"
+                echo "FRONTEND_URL=https://bdt-engineering-system-git-dev-building-technology.vercel.app"
+                echo "SCHEDULER_ENV="  # --set-env-vars replaces the whole set, so leaving it out unsets it
+              } >> "$GITHUB_ENV" ;;
+            *) echo "::error::no environment for branch $BRANCH"; exit 1 ;;
+          esac
+          {
+            echo "JWT_SECRET_NAME=$P-bdt-engineering-jwt-secret"
+            echo "ADMIN_SECRET_NAME=$P-bdt-engineering-admin-seed-password"
+          } >> "$GITHUB_ENV"
+          echo "IMAGE=asia-southeast1-docker.pkg.dev/building-technology-493907/bdt-backend/$( [ "$P" = qa ] && echo qa || echo staging )-bdt-engineering-service" >> "$GITHUB_ENV"
 
       - name: Authenticate to GCP
         uses: google-github-actions/auth@v2
@@ -38,34 +86,34 @@ jobs:
       - name: Build and push image
         run: |
           docker build \
-            -t ${{ env.IMAGE }}:${{ github.sha }} \
-            -t ${{ env.IMAGE }}:latest \
+            -t "$IMAGE":${{ github.sha }} \
+            -t "$IMAGE":latest \
             ./backend
-          docker push ${{ env.IMAGE }}:${{ github.sha }}
-          docker push ${{ env.IMAGE }}:latest
+          docker push "$IMAGE":${{ github.sha }}
+          docker push "$IMAGE":latest
 
       - name: Deploy to Cloud Run
         run: |
-          gcloud run deploy ${{ env.SERVICE }} \
-            --image ${{ env.IMAGE }}:${{ github.sha }} \
+          gcloud run deploy "$SERVICE" \
+            --image "$IMAGE":${{ github.sha }} \
             --platform managed \
             --region ${{ env.REGION }} \
             --project ${{ env.PROJECT_ID }} \
-            --set-secrets DATABASE_URL=supabase-staging-pooler-url:latest \
-            --set-secrets DIRECT_URL=supabase-staging-direct-url:latest \
-            --set-secrets JWT_SECRET=staging-bdt-engineering-jwt-secret:latest \
-            --set-secrets ADMIN_SEED_PASSWORD=staging-bdt-engineering-admin-seed-password:latest \
+            --set-secrets DATABASE_URL=$DB_SECRET_POOLER:latest \
+            --set-secrets DIRECT_URL=$DB_SECRET_DIRECT:latest \
+            --set-secrets JWT_SECRET=$JWT_SECRET_NAME:latest \
+            --set-secrets ADMIN_SEED_PASSWORD=$ADMIN_SECRET_NAME:latest \
             --set-secrets APS_CLIENT_ID=staging-bdt-engineering-aps-client-id:latest \
             --set-secrets APS_CLIENT_SECRET=staging-bdt-engineering-aps-client-secret:latest \
             --set-secrets FILE_STORAGE_GCS_CREDENTIALS_JSON=staging-bdt-engineering-gcs-credentials:latest \
             --set-env-vars NODE_ENV=production \
             --set-env-vars FILE_STORAGE_DRIVER=gcs \
-            --set-env-vars FILE_STORAGE_GCS_BUCKET=bdt-file-storage-staging \
+            --set-env-vars FILE_STORAGE_GCS_BUCKET=$GCS_BUCKET \
             --set-env-vars FILE_STORAGE_LOCAL_PATH=/tmp/storage \
-            --set-env-vars APS_BIM_BUCKET_KEY=bdt-bim-staging \
-            --set-env-vars APS_DRAWING_BUCKET_KEY=bdt-drawing-staging \
-            --set-env-vars FRONTEND_BASE_URL=https://bdt-engineering-system.vercel.app \
-            --set-env-vars SCHEDULER_API_URL=https://bdt-scheduler-service-489818756412.asia-northeast1.run.app \
+            --set-env-vars APS_BIM_BUCKET_KEY=$APS_BIM_BUCKET \
+            --set-env-vars APS_DRAWING_BUCKET_KEY=$APS_DRAWING_BUCKET \
+            --set-env-vars FRONTEND_BASE_URL=$FRONTEND_URL \
+            $SCHEDULER_ENV \
             --set-env-vars CUTTING_PLAN_API_URL=https://bdt-cutting-plan-service-jr5hvzmn5q-an.a.run.app \
             --set-env-vars DB_CONNECTION_LIMIT=5 \
             --set-env-vars DB_POOL_TIMEOUT=20 \
@@ -78,14 +126,14 @@ jobs:
 
       - name: Route traffic to new revision
         run: |
-          gcloud run services update-traffic ${{ env.SERVICE }} \
+          gcloud run services update-traffic "$SERVICE" \
             --to-latest \
             --region ${{ env.REGION }} \
             --project ${{ env.PROJECT_ID }}
 
       - name: Show service URL
         run: |
-          gcloud run services describe ${{ env.SERVICE }} \
+          gcloud run services describe "$SERVICE" \
             --region ${{ env.REGION }} \
             --project ${{ env.PROJECT_ID }} \
             --format "value(status.url)"
