@@ -41,11 +41,12 @@ describe('parseOracleBudget', () => {
       ln({ src: PO, acct: '67299', amt: 16 }),
       ln({ src: PO, acct: '61412', amt: 17 }),
       ln({ src: PO, acct: '69337', amt: 18 }),
+      ln({ src: PO, acct: '62102', amt: 19 }),
     ])
     expect(r.errors).toEqual([])
     expect(r.rows.map(x => x.element_code)).toEqual([
       'MAT-PLT', 'MAT-STL', 'MAT-SEC', 'MAT-STL', 'MAT-PNT', 'MAT-CON', 'MCH-ENR', 'SUB-FAB', 'SUB-FAB', 'SUB-PNT', 'ERC-LAB',
-      'LOG-TRN', 'LOG-TRN', 'PRJ-INS', 'PRJ-INS', 'ENG-DES', 'PRJ-MGT', 'PRJ-MGT',
+      'LOG-TRN', 'LOG-TRN', 'PRJ-INS', 'PRJ-INS', 'ENG-DES', 'PRJ-MGT', 'PRJ-MGT', 'ERC-EQP',
     ])
   })
 
@@ -116,6 +117,10 @@ describe('parseOracleBudget', () => {
     expect(r.errors).toHaveLength(1)
   })
 
+  it('source_doc is cut to 60 chars (cost_line.source_doc VarChar(60))', () => {
+    expect(parse([ln({ src: PO, amt: 1, no: 'X'.repeat(80) })]).rows[0].source_doc).toHaveLength(60)
+  })
+
   it('unknown account blocks, grouped with a count', () => {
     const r = parse([ln({ src: PO, acct: '99999', amt: 1 }), ln({ src: PR, acct: '99999', amt: 2 }), ln({ src: PO, amt: 3 })])
     expect(r.errors).toHaveLength(1)
@@ -177,7 +182,9 @@ maybe(CC811)('parseOracleBudget — real CC811 cost-center export for 0X204', ()
     expect(r.rows.every(x => x.project_code === '0X204')).toBe(true)
     expect(r.warnings.some(w => w.includes('Cost Center'))).toBe(true)
     expect(r.warnings.some(w => w.includes('Activity Code อื่น'))).toBe(true)
-    // the only blocking errors are unmapped accounts (never a silent drop)
-    expect(r.errors.every(e => e.message.includes('Account Code'))).toBe(true)
+    expect(r.errors).toEqual([])
+    const erc = r.rows.filter(x => x.element_code === 'ERC-EQP' && x.doc_type === 'PO')
+    expect(erc).toHaveLength(4)
+    expect(sum(erc)).toBe(520541.67)
   })
 })

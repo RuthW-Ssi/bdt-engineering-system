@@ -483,6 +483,18 @@ describe('CostsService.stageOracleBudget', () => {
     await expect(new CostsService(p2).post(7, 5)).rejects.toBeInstanceOf(BadRequestException)
   })
 
+  it('source_doc longer than 60 chars stages and posts (cut to VarChar(60))', async () => {
+    const { prisma, create } = oPrisma({ id: 1, project_code: '0X225' })
+    const longLine = line(PO, '56524', 10); longLine[4] = 'Z'.repeat(90)
+    await new CostsService(prisma).stageOracleBudget(file(oBook([longLine])), '0X225', 3)
+    const data = create.mock.calls[0][0].data
+    expect(data).toMatchObject({ row_count: 1, error_count: 0 })
+    expect(data.rows[0].source_doc).toHaveLength(60)
+    const { prisma: p2, createMany } = makePrisma(batchRow({ kind: 'PURCHASE', rows: data.rows.map((r: any) => ({ ...r })) }))
+    await new CostsService(p2).post(7, 5)
+    expect(createMany).toHaveBeenCalledTimes(1)
+  })
+
   it('unknown account blocks staging of rows', async () => {
     const { prisma, create } = oPrisma({ id: 1, project_code: '0X225' })
     await new CostsService(prisma).stageOracleBudget(file(oBook([line(PO, '99999', 10), line(PO, '56524', 5)])), '0X225', 3)

@@ -28,6 +28,7 @@ const ACCOUNT_ELEMENT: Record<string, string> = {
   '56515': 'MAT-PLT', '56521': 'MAT-STL', '56524': 'MAT-STL', '56523': 'MAT-PNT', '56130': 'MAT-CON', '56170': 'MCH-ENR',
   '67212': 'SUB-FAB', '67210': 'SUB-FAB', '67213': 'SUB-PNT', '67216': 'ERC-LAB', '66122': 'LOG-TRN', '66903': 'LOG-TRN',
   '62201': 'PRJ-INS', '69324': 'PRJ-INS', '67299': 'ENG-DES', '61412': 'PRJ-MGT', '69337': 'PRJ-MGT',
+  '62102': 'ERC-EQP', // pending costing-owner confirmation
 }
 const COMPANY_RE = /CO\.|LTD|LIMITED|PCL|PUBLIC|บริษัท|จำกัด|หจก|ห้างหุ้นส่วน|ร้าน/i
 const PR_REMARK = 'PR ยังไม่ออก PO'
@@ -159,7 +160,7 @@ export function parseOracleBudget(
       uom: str(cell(r, 'unit')).slice(0, 20) || null,
       amount: amt,
       gl_account: `ACC.${acct}`,
-      source_doc: `${kind} ${str(cell(r, 'source header number'))}`.slice(0, 100),
+      source_doc: `${kind} ${str(cell(r, 'source header number'))}`.slice(0, 60),
       remark: kind === 'PR' ? PR_REMARK : null,
       supplier,
       doc_type: kind,
