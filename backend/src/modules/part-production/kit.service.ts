@@ -1,36 +1,47 @@
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common'
+import type { Prisma } from '@prisma/client'
 import { PrismaService } from '../../prisma/prisma.service'
 import { markKey } from '../cutting-plan-plate-test/nc-plate'
-import { logPpChanges, PP_ENTITY } from './pp-history'
+import { logPpChanges, PP_ENTITY, PpChange } from './pp-history'
 import { coCode, fitCheck, plateCode } from './co-rules'
-import { allocateKits, CoStatus, KitResult, KitStatus, KitTagInput, orderProjectCode, UNMATCHED_TEXT } from './kit-allocation'
+import { allocateKits, CoStatus, KitAssemblyInput, KitResult, KitStatus, KitTagInput, orderProjectCode, StageKit, UNMATCHED_TEXT } from './kit-allocation'
+import type { PartRole } from './bu-role-suggest'
+import { BU_STATUS, KIT_ISSUE_STATUS } from './kit-issue-rules'
+import { LOCATION, LOCATION_KIND } from './locations'
+import { writeStockMoves, StockMoveInput } from './stock-moves'
 import { tagQrDataUrl, tagScanUrl } from './tag-label'
 import { KitListQueryDto } from './dto/kit.dto'
 
 const num = (v: unknown) => (v == null ? null : Number(v))
 
+/** Assemblies that carry kits: ACTIVE rows of real BOM uploads and of the pre-shop BOM (P2 widened scope). */
+export const KIT_DISPATCH_SOURCES = ['BOM_UPLOAD', 'PRE_SHOP']
+export const asmKey = (zoneId: number, assemblyMark: string) => `${zoneId}|${markKey(assemblyMark)}`
+type Db = Prisma.TransactionClient
+
 const TAG_SELECT = {
-  id: true, qty: true, qty_sorted: true,
+  id: true, qty: true, qty_sorted: true, qty_issued: true,
   co: { select: { id: true, status: true } },
   order_part: { select: { drawing_part_no_version_no: true, project_code: true, order_number: true } },
 } as const
 
-interface ProjectKits { project: { id: number; project_code: string; name: string }; result: KitResult; tags: Map<number, TagRow> }
-type TagRow = { id: number; qty: number; qty_sorted: number; co: { id: number; status: string }; order_part: { drawing_part_no_version_no: string | null; project_code: string | null; order_number: string | null } }
+export interface ProjectKits { project: { id: number; project_code: string; name: string }; result: KitResult; tags: Map<number, TagRow> }
+export type TagRow = { id: number; qty: number; qty_sorted: number; qty_issued?: number; co: { id: number; status: string }; order_part: { drawing_part_no_version_no: string | null; project_code: string | null; order_number: string | null } }
 
 // Kit status (computed on read, never stored), part tags (scan, sort, labels) and the plate shortage list.
 @Injectable()
 export class KitService {
   constructor(private readonly prisma: PrismaService) {}
 
-  /** Everything the allocation needs for one project, read straight from the BOM and Part Production tables. */
-  private async projectKits(projectId: number): Promise<ProjectKits> {
-    const project = await this.prisma.project.findUnique({ where: { id: projectId }, select: { id: true, project_code: true, name: true } })
+  /** Everything the allocation needs for one project, read straight from the BOM and Part Production tables.
+   *  `db` = a transaction client when the caller must see its own locked snapshot (kit issue). */
+  async projectKits(projectId: number, db: Db = this.prisma): Promise<ProjectKits> {
+    const project = await db.project.findUnique({ where: { id: projectId }, select: { id: true, project_code: true, name: true } })
     if (!project) throw new NotFoundException(`Project ${projectId} not found`)
     const code = project.project_code.trim().toUpperCase()
-    const bomScope = { status: 'ACTIVE', dispatch: { project_id: projectId, source: 'BOM_UPLOAD' } }
-    const [assemblies, bomParts, tagRows] = await Promise.all([
-      this.prisma.bom_assembly.findMany({
+    const bomScope = { status: 'ACTIVE', dispatch: { project_id: projectId, source: { in: KIT_DISPATCH_SOURCES } } }
+    const [assemblies, bomParts, tagRows, roles, issues, pieces] = await Promise.all([
+      db.bom_assembly.findMany({
         where: bomScope,
         select: {
           id: true, assembly_mark: true, name: true, qty: true,
@@ -38,9 +49,9 @@ export class KitService {
           assembly_parts: { where: { part: { status: 'ACTIVE' } }, select: { qty: true, part: { select: { part_mark: true, profile: true } } } },
         },
       }),
-      this.prisma.bom_part.findMany({ where: bomScope, select: { part_mark: true, profile: true } }),
+      db.bom_part.findMany({ where: bomScope, select: { part_mark: true, profile: true } }),
       // Candidates by project code; the exact rule (curated code, else order number without "-n") is applied below.
-      this.prisma.pp_part_tag.findMany({
+      db.pp_part_tag.findMany({
         where: {
           order_part: {
             OR: [
@@ -51,14 +62,41 @@ export class KitService {
         },
         select: TAG_SELECT,
       }),
+      db.pp_part_role.findMany({ where: { project_id: projectId }, select: { zone_id: true, assembly_mark: true, part_mark: true, role: true } }),
+      db.pp_kit_issue.groupBy({ by: ['zone_id', 'assembly_mark', 'stage'], where: { project_id: projectId, status: KIT_ISSUE_STATUS.ISSUED }, _sum: { sets: true } }),
+      db.pp_bu_piece.groupBy({ by: ['zone_id', 'assembly_mark', 'status'], where: { project_id: projectId }, _count: { _all: true } }),
     ])
     const tags = new Map<number, TagRow>()
     for (const t of tagRows) if (orderProjectCode(t.order_part) === code) tags.set(t.id, t)
+    const roleOf = new Map<string, PartRole>()
+    for (const r of roles ?? []) roleOf.set(`${asmKey(r.zone_id, r.assembly_mark)}|${markKey(r.part_mark)}`, r.role as PartRole)
+    const issuedOf = new Map<string, { bu: number; fit: number }>()
+    for (const i of issues ?? []) {
+      const k = asmKey(i.zone_id, i.assembly_mark)
+      const v = issuedOf.get(k) ?? { bu: 0, fit: 0 }
+      v[i.stage === 'BU' ? 'bu' : 'fit'] += i._sum.sets ?? 0
+      issuedOf.set(k, v)
+    }
+    const piecesOf = new Map<string, NonNullable<KitAssemblyInput['bu_pieces']>>()
+    for (const p of pieces ?? []) {
+      const k = asmKey(p.zone_id, p.assembly_mark)
+      const v = piecesOf.get(k) ?? { in_process: 0, in_stock: 0, issued: 0, scrapped: 0 }
+      const n = p._count._all
+      if (p.status === BU_STATUS.IN_PROCESS) v.in_process += n
+      else if (p.status === BU_STATUS.IN_STOCK) v.in_stock += n
+      else if (p.status === BU_STATUS.ISSUED) v.issued += n
+      else if (p.status === BU_STATUS.SCRAPPED) v.scrapped += n
+      piecesOf.set(k, v)
+    }
     const result = allocateKits(
-      assemblies.map(a => ({
-        id: a.id, mark: a.assembly_mark, name: a.name, qty: a.qty, zone: a.dispatch.zone,
-        parts: a.assembly_parts.map(ap => ({ part_mark: ap.part.part_mark, profile: ap.part.profile, qty: ap.qty })),
-      })),
+      assemblies.map(a => {
+        const k = asmKey(a.dispatch.zone.id, a.assembly_mark)
+        return {
+          id: a.id, mark: a.assembly_mark, name: a.name, qty: a.qty, zone: a.dispatch.zone,
+          parts: a.assembly_parts.map(ap => ({ part_mark: ap.part.part_mark, profile: ap.part.profile, qty: ap.qty, role: roleOf.get(`${k}|${markKey(ap.part.part_mark)}`) ?? null })),
+          issued: issuedOf.get(k), bu_pieces: piecesOf.get(k),
+        }
+      }),
       [...tags.values()].map(toTagInput),
       bomParts,
     )
@@ -66,15 +104,19 @@ export class KitService {
   }
 
   async listKits(q: KitListQueryDto) {
-    const { project, result } = await this.projectKits(q.project_id)
+    const [{ project, result }, setting] = await Promise.all([
+      this.projectKits(q.project_id),
+      this.prisma.pp_project_setting.findUnique({ where: { project_id: q.project_id }, select: { kit_gate_mode: true } }),
+    ])
     const inZone = q.zone_id ? result.assemblies.filter(a => a.zone.id === q.zone_id) : result.assemblies
     const counts = Object.fromEntries(['NO_PLATE_PARTS', 'NOT_STARTED', 'PARTIAL', 'CUT', 'COMPLETE'].map(s => [s, 0])) as Record<KitStatus, number>
     for (const a of inZone) counts[a.status]++
     const shown = q.status ? inZone.filter(a => a.status === q.status) : inZone
     return {
       project,
+      kit_gate_mode: setting?.kit_gate_mode ?? 'OFF',
       counts,
-      assemblies: shown.map(({ lines, ...a }) => a),
+      assemblies: shown.map(({ lines, kits, ...a }) => ({ ...a, kits: { bu: stageSummary(kits.bu), fit: stageSummary(kits.fit) } })),
       unmatched: result.unmatched.map(u => ({ ...u, co_code: coCode(u.co_id), reason_text: UNMATCHED_TEXT[u.reason] })),
       surplus: result.surplus,
     }
@@ -82,7 +124,7 @@ export class KitService {
 
   async getKit(assemblyId: number) {
     const asm = await this.prisma.bom_assembly.findFirst({
-      where: { id: assemblyId, status: 'ACTIVE', dispatch: { source: 'BOM_UPLOAD' } },
+      where: { id: assemblyId, status: 'ACTIVE', dispatch: { source: { in: KIT_DISPATCH_SOURCES } } },
       select: { dispatch: { select: { project_id: true } } },
     })
     if (!asm) throw new NotFoundException(`Assembly ${assemblyId} not found or not ACTIVE`)
@@ -95,7 +137,7 @@ export class KitService {
     const sources = tagIds.length
       ? await this.prisma.pp_part_tag.findMany({
           where: { id: { in: tagIds } },
-          select: { id: true, qty: true, qty_sorted: true, order_part: { select: { drawing_part_no_version_no: true } }, co: { select: { id: true, status: true, seq: true, nesting: { select: { cuttingplan_number: true } } } } },
+          select: { id: true, qty: true, qty_sorted: true, qty_issued: true, kit_location: true, order_part: { select: { drawing_part_no_version_no: true } }, co: { select: { id: true, status: true, seq: true, nesting: { select: { cuttingplan_number: true } } } } },
           orderBy: { id: 'asc' },
         })
       : []
@@ -105,7 +147,7 @@ export class KitService {
       lines: kit.lines.map(l => ({
         ...l,
         tags: sources.filter(s => markKey(s.order_part.drawing_part_no_version_no ?? '') === l.key).map(s => ({
-          tag_id: s.id, qty: s.qty, qty_sorted: s.qty_sorted, co_id: s.co.id, co_code: coCode(s.co.id), co_status: s.co.status,
+          tag_id: s.id, qty: s.qty, qty_sorted: s.qty_sorted, qty_issued: s.qty_issued ?? 0, kit_location: s.kit_location ?? null, co_id: s.co.id, co_code: coCode(s.co.id), co_status: s.co.status,
           cuttingplan_number: s.co.nesting.cuttingplan_number, seq: s.co.seq,
         })),
       })),
@@ -116,7 +158,7 @@ export class KitService {
     const t = await this.prisma.pp_part_tag.findUnique({
       where: { id },
       select: {
-        id: true, qty: true, qty_sorted: true, sorted_uid: true, sorted_at: true,
+        id: true, qty: true, qty_sorted: true, qty_issued: true, kit_location: true, sorted_uid: true, sorted_at: true,
         order_part: { select: { id: true, drawing_part_no_version_no: true, project_code: true, order_number: true, length_mm: true, width_mm: true, weight_kg: true } },
         co: {
           select: {
@@ -147,7 +189,8 @@ export class KitService {
     }
     const op = t.order_part
     return {
-      id: t.id, qty: t.qty, qty_sorted: t.qty_sorted, sorted_uid: t.sorted_uid, sorted_at: t.sorted_at,
+      id: t.id, qty: t.qty, qty_sorted: t.qty_sorted, qty_issued: t.qty_issued ?? 0, kit_location: t.kit_location ?? null,
+      sorted_uid: t.sorted_uid, sorted_at: t.sorted_at,
       can_sort: t.co.status === 'CUT',
       mark: op.drawing_part_no_version_no, project_code: code, order_part_id: op.id,
       length_mm: num(op.length_mm), width_mm: num(op.width_mm), weight_kg: num(op.weight_kg),
@@ -161,20 +204,47 @@ export class KitService {
     }
   }
 
-  /** Absolute count of pieces sorted into kits, 0..qty, only once the Cutting Order is CUT. History row in the same transaction. */
-  async sortTag(id: number, qtySorted: number, uid: number) {
+  /** Absolute count of pieces sorted into kits, qty_issued..qty, only once the Cutting Order is CUT. Optional
+   *  location_code (an active KIT location) sets where the sorted pieces lie. History + stock moves in the same tx. */
+  async sortTag(id: number, qtySorted: number, uid: number, locationCode?: string | null) {
     return this.prisma.$transaction(async tx => {
-      const t = await tx.pp_part_tag.findUnique({ where: { id }, select: { id: true, qty: true, qty_sorted: true, co: { select: { status: true } } } })
+      const t = await tx.pp_part_tag.findUnique({ where: { id }, select: { id: true, qty: true, qty_sorted: true, qty_issued: true, kit_location: true, co: { select: { status: true } } } })
       if (!t) throw new NotFoundException(`Part tag ${id} not found`)
       if (t.co.status !== 'CUT') throw new ConflictException(`Cutting Order is ${t.co.status}: parts can be sorted only after the plate is cut`)
       if (!Number.isInteger(qtySorted) || qtySorted < 0 || qtySorted > t.qty) throw new BadRequestException(`qty_sorted must be 0..${t.qty}`)
-      if (qtySorted === t.qty_sorted) return { id, qty: t.qty, qty_sorted: t.qty_sorted, changed: false }
+      const issued = t.qty_issued ?? 0
+      if (qtySorted < issued) throw new ConflictException(`${issued} piece(s) of this tag are already issued to kits: qty_sorted cannot go below ${issued}`)
+      const oldLoc = t.kit_location ?? null
+      let newLoc = oldLoc
+      if (locationCode != null && locationCode !== '') {
+        const loc = await tx.pp_location.findUnique({ where: { code: locationCode }, select: { code: true, kind: true, active: true } })
+        if (!loc || !loc.active || loc.kind !== LOCATION_KIND.KIT) throw new BadRequestException(`Location ${locationCode} is not an active KIT location`)
+        newLoc = loc.code
+      }
+      if (qtySorted > t.qty_sorted && newLoc == null) newLoc = LOCATION.KIT // pieces added with no location yet → default kit area
+      const locChanged = newLoc !== oldLoc && t.qty_sorted > 0
+      if (qtySorted === t.qty_sorted && !locChanged) return { id, qty: t.qty, qty_sorted: t.qty_sorted, qty_issued: issued, kit_location: oldLoc, changed: false }
       // Conditional on the value just read: a concurrent sort of the same tag gets 409 instead of a lost update.
+      // Going down also needs qty_issued still ≤ the new count (a kit issue may have run in between).
       const now = new Date()
-      const res = await tx.pp_part_tag.updateMany({ where: { id, qty_sorted: t.qty_sorted }, data: { qty_sorted: qtySorted, sorted_uid: uid, sorted_at: now } })
+      const where = qtySorted < t.qty_sorted ? { id, qty_sorted: t.qty_sorted, qty_issued: { lte: qtySorted } } : { id, qty_sorted: t.qty_sorted }
+      const res = await tx.pp_part_tag.updateMany({ where, data: { qty_sorted: qtySorted, sorted_uid: uid, sorted_at: now, ...(newLoc !== oldLoc && { kit_location: newLoc }) } })
       if (res.count === 0) throw new ConflictException('The tag was changed by someone else — reload and try again')
-      await logPpChanges(tx, uid, { entity: PP_ENTITY.TAG, entityId: id, field: 'qty_sorted', oldValue: t.qty_sorted, newValue: qtySorted })
-      return { id, qty: t.qty, qty_sorted: qtySorted, sorted_uid: uid, sorted_at: now, changed: true }
+      const changes: PpChange[] = []
+      if (qtySorted !== t.qty_sorted) changes.push({ entity: PP_ENTITY.TAG, entityId: id, field: 'qty_sorted', oldValue: t.qty_sorted, newValue: qtySorted })
+      // The implicit default (first sort without a location → KIT/Area) is in the stock move, not in the history.
+      if (newLoc !== oldLoc && locationCode) changes.push({ entity: PP_ENTITY.TAG, entityId: id, field: 'kit_location', oldValue: oldLoc, newValue: newLoc })
+      await logPpChanges(tx, uid, changes)
+      // Moves: free pieces already sorted follow a location change; the delta comes from / goes back to part WIP.
+      const moves: StockMoveInput[] = []
+      const ref = { type: PP_ENTITY.TAG, id }
+      const freeBefore = t.qty_sorted - issued
+      if (locChanged && freeBefore > 0 && oldLoc) moves.push({ tag_id: id, qty: freeBefore, from: oldLoc, to: newLoc, reason: 'SORT', ref, uid, at: now })
+      const delta = qtySorted - t.qty_sorted
+      if (delta > 0) moves.push({ tag_id: id, qty: delta, from: LOCATION.PART_WIP, to: newLoc, reason: 'SORT', ref, uid, at: now })
+      if (delta < 0) moves.push({ tag_id: id, qty: -delta, from: newLoc ?? LOCATION.KIT, to: LOCATION.PART_WIP, reason: 'SORT', ref, uid, at: now })
+      if (moves.length) await writeStockMoves(tx, moves)
+      return { id, qty: t.qty, qty_sorted: qtySorted, qty_issued: issued, kit_location: newLoc, sorted_uid: uid, sorted_at: now, changed: true }
     })
   }
 
@@ -253,5 +323,10 @@ export class KitService {
 }
 
 function toTagInput(t: TagRow): KitTagInput {
-  return { tag_id: t.id, co_id: t.co.id, co_status: t.co.status as CoStatus, mark: t.order_part.drawing_part_no_version_no, qty: t.qty, qty_sorted: t.qty_sorted }
+  return { tag_id: t.id, co_id: t.co.id, co_status: t.co.status as CoStatus, mark: t.order_part.drawing_part_no_version_no, qty: t.qty, qty_sorted: t.qty_sorted, qty_issued: t.qty_issued ?? 0 }
+}
+
+/** Stage kit without its lines (list view). */
+export function stageSummary({ lines, ...k }: StageKit) {
+  return { ...k, lines_total: lines.filter(l => l.demand > 0).length }
 }

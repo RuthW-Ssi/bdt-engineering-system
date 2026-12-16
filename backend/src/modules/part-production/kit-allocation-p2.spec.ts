@@ -1,0 +1,90 @@
+import { allocateKits, KitAssemblyInput, KitTagInput, stageKit } from './kit-allocation'
+
+// P2 stage kits (Kit-BU / Kit-FIT) on top of the P1 allocation; P1 cases stay in kit-allocation.spec.ts.
+const zone = (id: number, seq: number | null) => ({ id, code: `Z${id}`, label: `Zone ${id}`, erection_sequence: seq })
+type Part = [string, string, number, ('WEB' | 'FLANGE' | 'FIT' | null)?]
+const asm = (id: number, mark: string, qty: number, parts: Part[], extra: Partial<KitAssemblyInput> = {}): KitAssemblyInput => ({
+  id, mark, name: null, qty, zone: zone(1, id), parts: parts.map(([part_mark, profile, q, role]) => ({ part_mark, profile, qty: q, role: role ?? null })), ...extra,
+})
+let n = 0
+const tag = (mark: string, qty: number, qty_sorted: number, qty_issued = 0, co_status: KitTagInput['co_status'] = 'CUT'): KitTagInput =>
+  ({ tag_id: ++n, co_id: n, co_status, mark, qty, qty_sorted, qty_issued })
+const BH: Part[] = [['w', 'PL8*300', 1, 'WEB'], ['f', 'PL12*150', 2, 'FLANGE'], ['s', 'PL10*100', 4]]
+
+describe('kit-allocation P2 stage kits', () => {
+  beforeEach(() => { n = 0 })
+
+  it('splits plates by role: WEB/FLANGE → Kit-BU, the rest → Kit-FIT; no roles → BU NA and FIT without BU piece', () => {
+    const r = allocateKits([asm(1, 'A1', 2, BH), asm(2, 'A2', 1, [['s', 'PL10*100', 4]])], [], [])
+    const [a1, a2] = r.assemblies
+    expect(a1.kits.bu.lines.map(l => [l.mark, l.role, l.demand])).toEqual([['f', 'FLANGE', 4], ['w', 'WEB', 2]])
+    expect(a1.kits.fit.lines.map(l => [l.mark, l.role])).toEqual([['s', 'FIT']])
+    expect(a1.kits.fit.bu_in_stock).toBe(0)
+    expect(a2.kits.bu.status).toBe('NA')
+    expect(a2.kits.fit.bu_in_stock).toBeUndefined()
+    expect(a1.lines.map(l => l.mark)).toEqual(['f', 's', 'w']) // P1 lines unchanged
+  })
+
+  it('sets_ready = min over lines of floor(free sorted ÷ qty per set), assembly qty 35', () => {
+    const r = allocateKits([asm(1, 'IP1-1', 35, [['w', 'PL8*300', 1, 'WEB'], ['f', 'PL12*150', 2, 'FLANGE']])],
+      [tag('w', 35, 20), tag('f', 70, 25), tag('f', 10, 10, 0, 'CUT')], [])
+    const bu = r.assemblies[0].kits.bu
+    expect(bu.sets_total).toBe(35)
+    expect(bu.sets_ready).toBe(17) // w 20 / 1, f 35 / 2 = 17
+    expect(bu.status).toBe('CUT') // every open piece is cut, not all sorted
+  })
+
+  it('issued pieces belong to their assembly: free pool = sorted − issued, open demand = demand − issued (shared mark)', () => {
+    // K1 (erected first) and K2 share the flange mark. K2 already got 1 Kit-BU set issued (w ×1, f ×2 from tag 2).
+    const r = allocateKits([
+      asm(1, 'K1', 2, [['w1', 'PL8*300', 1, 'WEB'], ['f', 'PL12*150', 2, 'FLANGE']]),
+      asm(2, 'K2', 2, [['w2', 'PL8*300', 1, 'WEB'], ['f', 'PL12*150', 2, 'FLANGE']], { issued: { bu: 1, fit: 0 } }),
+    ], [tag('w1', 2, 2), tag('f', 8, 8, 2), tag('w2', 2, 2, 1)], [])
+    const [k1, k2] = r.assemblies
+    expect(k1.kits.bu).toMatchObject({ sets_issued: 0, sets_ready: 2, status: 'READY' })
+    expect(k1.kits.bu.lines.find(l => l.mark === 'f')).toMatchObject({ demand: 4, issued: 0, open: 4, sorted: 4 })
+    expect(k2.kits.bu).toMatchObject({ sets_issued: 1, sets_ready: 1, status: 'ISSUED_PARTIAL' })
+    expect(k2.kits.bu.lines.find(l => l.mark === 'f')).toMatchObject({ demand: 4, issued: 2, open: 2, sorted: 2 })
+    // P1 numbers count issued pieces as sorted
+    expect(k2.lines.find(l => l.mark === 'f')).toMatchObject({ demand: 4, sorted: 4, cut: 4 })
+    expect(k2.status).toBe('COMPLETE')
+  })
+
+  it('a scrapped BU piece reduces effective Kit-BU sets issued: its plates are needed again', () => {
+    const parts: Part[] = [['w', 'PL8*300', 1, 'WEB'], ['f', 'PL12*150', 2, 'FLANGE']]
+    const pieces = { in_process: 0, in_stock: 1, issued: 0, scrapped: 1 }
+    const r = allocateKits([asm(1, 'A', 2, parts, { issued: { bu: 2, fit: 0 }, bu_pieces: pieces })], [tag('w', 2, 2, 2), tag('f', 4, 4, 4)], [])
+    const k = r.assemblies[0].kits
+    expect(k.bu).toMatchObject({ sets_issued: 1, sets_ready: 0, status: 'ISSUED_PARTIAL' })
+    expect(k.bu.lines.map(l => l.open)).toEqual([2, 1])
+    expect(k.fit).toMatchObject({ sets_total: 2, sets_ready: 1, bu_in_stock: 1 }) // FIT kit = BU piece only here
+  })
+
+  it('Kit-FIT ready is capped by IN_STOCK BU pieces; fully issued → ISSUED', () => {
+    const r = allocateKits([asm(1, 'A', 3, BH, { issued: { bu: 3, fit: 0 }, bu_pieces: { in_process: 2, in_stock: 1, issued: 0, scrapped: 0 } })],
+      [tag('s', 12, 12)], [])
+    const k = r.assemblies[0].kits
+    expect(k.bu.status).toBe('ISSUED')
+    expect(k.fit).toMatchObject({ sets_ready: 1, status: 'PARTIAL' })
+    const done = allocateKits([asm(1, 'A', 3, BH, { issued: { bu: 3, fit: 3 }, bu_pieces: { in_process: 0, in_stock: 0, issued: 3, scrapped: 0 } })], [tag('s', 12, 12, 12)], [])
+    expect(done.assemblies[0].kits.fit).toMatchObject({ sets_issued: 3, sets_ready: 0, status: 'ISSUED' })
+  })
+
+  it('kit numbers do not depend on input order (deterministic)', () => {
+    const as = [asm(1, 'A', 2, BH), asm(2, 'B', 2, BH, { issued: { bu: 1, fit: 0 } })]
+    const ts = [tag('w', 3, 3, 1), tag('f', 6, 5, 2), tag('s', 8, 8)]
+    expect(allocateKits([...as].reverse(), [...ts].reverse(), [])).toEqual(allocateKits(as, ts, []))
+  })
+
+  it('stageKit status ladder', () => {
+    const line = (o: Partial<{ demand: number; issued: number; open: number; sorted: number; cut: number }>) => ({ key: 'P', mark: 'p', role: 'FIT' as const, qty_per_set: 1, demand: 2, issued: 0, open: 2, sorted: 0, cut: 0, ...o })
+    expect(stageKit([], 2, 0, null).status).toBe('NA')
+    expect(stageKit([line({})], 2, 0, null).status).toBe('NOT_STARTED')
+    expect(stageKit([line({ cut: 1 })], 2, 0, null).status).toBe('PARTIAL')
+    expect(stageKit([line({ cut: 2, sorted: 1 })], 2, 0, null)).toMatchObject({ status: 'CUT', sets_ready: 1 })
+    expect(stageKit([line({ cut: 2, sorted: 2 })], 2, 0, null)).toMatchObject({ status: 'READY', sets_ready: 2 })
+    expect(stageKit([line({ issued: 1, open: 1, cut: 1, sorted: 1 })], 2, 1, null)).toMatchObject({ status: 'ISSUED_PARTIAL', sets_ready: 1 })
+    expect(stageKit([line({ issued: 2, open: 0 })], 2, 2, null)).toMatchObject({ status: 'ISSUED', sets_ready: 0 })
+    expect(stageKit([line({ cut: 2, sorted: 2 })], 2, 0, 1)).toMatchObject({ status: 'PARTIAL', sets_ready: 1 })
+  })
+})

@@ -13,3 +13,13 @@ export function tagScanUrl(tagId: number, base = process.env.FRONTEND_BASE_URL |
 export function tagQrDataUrl(url: string): Promise<string> {
   return QRCode.toDataURL(url, { type: 'image/png', margin: 1, width: 240, errorCorrectionLevel: 'M' })
 }
+
+/** P2: BU piece label → BU scan page (phone). */
+export function buScanUrl(buPieceId: number, base = process.env.FRONTEND_BASE_URL || DEFAULT_BASE_URL): string {
+  return `${base.replace(/\/+$/, '')}/part-production/bu/${buPieceId}`
+}
+
+/** P2: kit issue label → kit issue page. */
+export function kitIssueScanUrl(issueId: number, base = process.env.FRONTEND_BASE_URL || DEFAULT_BASE_URL): string {
+  return `${base.replace(/\/+$/, '')}/part-production/kit-issues/${issueId}`
+}
