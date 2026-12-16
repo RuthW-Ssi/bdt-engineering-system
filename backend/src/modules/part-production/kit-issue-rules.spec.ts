@@ -1,9 +1,9 @@
-import { buTransitionError, pickBuPieces, planTagLines, setsError, voidError } from './kit-issue-rules'
+import { buTransitionError, pickBuPieces, planTagLines, qc100Pending, setsError, voidError } from './kit-issue-rules'
 import type { StageKit } from './kit-allocation'
 
 const kitLines = [{ key: 'W', mark: 'w', qty_per_set: 1, demand: 3 }, { key: 'F', mark: 'f', qty_per_set: 2, demand: 6 }]
 const c = (tag_id: number, mark: string, free: number, cut?: string) => ({ tag_id, mark, free, cut_at: cut ? new Date(cut) : null })
-const kit = (o: Partial<StageKit>): StageKit => ({ status: 'READY', sets_total: 3, sets_issued: 0, sets_ready: 3, lines: [], ...o })
+const kit = (o: Partial<StageKit>): StageKit => ({ status: 'READY', sets_total: 3, sets_issued: 0, sets_ready: 3, sets_qc_hold: 0, lines: [], ...o })
 
 describe('kit-issue-rules', () => {
   it('setsError: NA, more than left, more than ready (no partial kits)', () => {
@@ -60,5 +60,12 @@ describe('kit-issue-rules', () => {
     expect(buTransitionError('done', 'IN_STOCK')).toMatch(/Cannot done/)
     expect(buTransitionError('scrap', 'IN_STOCK')).toBeNull()
     expect(buTransitionError('scrap', 'ISSUED')).toMatch(/Cannot scrap/)
+  })
+
+  it('qc100Pending: 409 body lists every held tag and each Cutting Order once', () => {
+    const b = qc100Pending([{ id: 1, co: { id: 7 } }, { id: 2, co: { id: 7 } }, { id: 3, co: { id: 9 } }], 'wait for QC')
+    expect(b.code).toBe('QC100_PENDING')
+    expect(b.message).toMatch(/^Parts of CO-\S+7, CO-\S+9 wait for QC$/)
+    expect(b.tags.map(t => [t.tag_id, t.co_id])).toEqual([[1, 7], [2, 7], [3, 9]])
   })
 })

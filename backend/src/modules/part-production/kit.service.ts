@@ -21,12 +21,12 @@ type Db = Prisma.TransactionClient
 
 const TAG_SELECT = {
   id: true, qty: true, qty_sorted: true, qty_issued: true,
-  co: { select: { id: true, status: true } },
+  co: { select: { id: true, status: true, qc_100: true, qc_100_done_at: true } },
   order_part: { select: { drawing_part_no_version_no: true, project_code: true, order_number: true } },
 } as const
 
 export interface ProjectKits { project: { id: number; project_code: string; name: string }; result: KitResult; tags: Map<number, TagRow> }
-export type TagRow = { id: number; qty: number; qty_sorted: number; qty_issued?: number; co: { id: number; status: string }; order_part: { drawing_part_no_version_no: string | null; project_code: string | null; order_number: string | null } }
+export type TagRow = { id: number; qty: number; qty_sorted: number; qty_issued?: number; co: { id: number; status: string; qc_100?: boolean | null; qc_100_done_at?: Date | null }; order_part: { drawing_part_no_version_no: string | null; project_code: string | null; order_number: string | null } }
 
 // Kit status (computed on read, never stored), part tags (scan, sort, labels) and the plate shortage list.
 @Injectable()
@@ -137,7 +137,7 @@ export class KitService {
     const sources = tagIds.length
       ? await this.prisma.pp_part_tag.findMany({
           where: { id: { in: tagIds } },
-          select: { id: true, qty: true, qty_sorted: true, qty_issued: true, kit_location: true, order_part: { select: { drawing_part_no_version_no: true } }, co: { select: { id: true, status: true, seq: true, nesting: { select: { cuttingplan_number: true } } } } },
+          select: { id: true, qty: true, qty_sorted: true, qty_issued: true, kit_location: true, order_part: { select: { drawing_part_no_version_no: true } }, co: { select: { id: true, status: true, seq: true, qc_100: true, qc_100_done_at: true, nesting: { select: { cuttingplan_number: true } } } } },
           orderBy: { id: 'asc' },
         })
       : []
@@ -148,7 +148,7 @@ export class KitService {
         ...l,
         tags: sources.filter(s => markKey(s.order_part.drawing_part_no_version_no ?? '') === l.key).map(s => ({
           tag_id: s.id, qty: s.qty, qty_sorted: s.qty_sorted, qty_issued: s.qty_issued ?? 0, kit_location: s.kit_location ?? null, co_id: s.co.id, co_code: coCode(s.co.id), co_status: s.co.status,
-          cuttingplan_number: s.co.nesting.cuttingplan_number, seq: s.co.seq,
+          cuttingplan_number: s.co.nesting.cuttingplan_number, seq: s.co.seq, qc_hold: qcHold(s.co),
         })),
       })),
     }
@@ -192,6 +192,7 @@ export class KitService {
       id: t.id, qty: t.qty, qty_sorted: t.qty_sorted, qty_issued: t.qty_issued ?? 0, kit_location: t.kit_location ?? null,
       sorted_uid: t.sorted_uid, sorted_at: t.sorted_at,
       can_sort: t.co.status === 'CUT',
+      qc_hold: qcHold(t.co), // sorted pieces cannot be issued to a kit until the Cutting Order's 100% QC is done
       mark: op.drawing_part_no_version_no, project_code: code, order_part_id: op.id,
       length_mm: num(op.length_mm), width_mm: num(op.width_mm), weight_kg: num(op.weight_kg),
       co: {
@@ -324,8 +325,11 @@ export class KitService {
   }
 }
 
+/** QC 100% hold: the Cutting Order was cut under a capability override and its 100% QC is not done yet. */
+export const qcHold = (co: { qc_100?: boolean | null; qc_100_done_at?: Date | null }) => !!co.qc_100 && !co.qc_100_done_at
+
 function toTagInput(t: TagRow): KitTagInput {
-  return { tag_id: t.id, co_id: t.co.id, co_status: t.co.status as CoStatus, mark: t.order_part.drawing_part_no_version_no, qty: t.qty, qty_sorted: t.qty_sorted, qty_issued: t.qty_issued ?? 0 }
+  return { tag_id: t.id, co_id: t.co.id, co_status: t.co.status as CoStatus, mark: t.order_part.drawing_part_no_version_no, qty: t.qty, qty_sorted: t.qty_sorted, qty_issued: t.qty_issued ?? 0, qc_hold: qcHold(t.co) }
 }
 
 /** Stage kit without its lines (list view). */

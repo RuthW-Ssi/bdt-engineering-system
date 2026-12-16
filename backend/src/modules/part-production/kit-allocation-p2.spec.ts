@@ -95,8 +95,32 @@ describe('kit-allocation P2 stage kits', () => {
     expect(allocateKits([...as].reverse(), [...ts].reverse(), [])).toEqual(allocateKits(as, ts, []))
   })
 
+  it('QC 100% hold: held sorted pieces count as cut, not sorted, in stage kits; P1 numbers stay physical', () => {
+    const parts: Part[] = [['w', 'PL8*300', 1, 'WEB'], ['f', 'PL12*150', 2, 'FLANGE']]
+    const held = { ...tag('f', 2, 2), qc_hold: true }
+    const r = allocateKits([asm(1, 'A', 2, parts)], [tag('w', 2, 2), tag('f', 2, 2), held], [])
+    const a = r.assemblies[0]
+    expect(a.kits.bu).toMatchObject({ status: 'CUT', sets_ready: 1, sets_qc_hold: 1 })
+    expect(a.kits.bu.lines.find(l => l.mark === 'f')).toMatchObject({ demand: 4, sorted: 2, qc_hold: 2, cut: 4 })
+    expect(a.lines.find(l => l.mark === 'f')).toMatchObject({ sorted: 4, cut: 4 })
+    expect(a.status).toBe('COMPLETE')
+    // QC done → the same pieces make the kit READY
+    const done = allocateKits([asm(1, 'A', 2, parts)], [tag('w', 2, 2), tag('f', 2, 2), { ...held, qc_hold: false }], [])
+    expect(done.assemblies[0].kits.bu).toMatchObject({ status: 'READY', sets_ready: 2, sets_qc_hold: 0 })
+  })
+
+  it('QC 100% hold: free pieces are taken before held ones; held ones before cut-not-sorted', () => {
+    const r = allocateKits([asm(1, 'A', 1, [['s', 'PL10*100', 2]]), asm(2, 'B', 1, [['s', 'PL10*100', 2]])],
+      [{ ...tag('s', 2, 2), qc_hold: true }, tag('s', 2, 2), tag('s', 2, 0)], [])
+    const [a, b] = r.assemblies
+    expect(a.kits.fit.lines[0]).toMatchObject({ sorted: 2, qc_hold: 0 })
+    expect(a.kits.fit).toMatchObject({ status: 'READY', sets_qc_hold: 0 })
+    expect(b.kits.fit.lines[0]).toMatchObject({ sorted: 0, qc_hold: 2, cut: 2 })
+    expect(b.kits.fit).toMatchObject({ status: 'CUT', sets_ready: 0, sets_qc_hold: 1 })
+  })
+
   it('stageKit status ladder', () => {
-    const line = (o: Partial<{ demand: number; issued: number; open: number; sorted: number; cut: number }>) => ({ key: 'P', mark: 'p', role: 'FIT' as const, qty_per_set: 1, demand: 2, issued: 0, open: 2, sorted: 0, cut: 0, ...o })
+    const line = (o: Partial<{ demand: number; issued: number; open: number; sorted: number; cut: number; qc_hold: number }>) => ({ key: 'P', mark: 'p', role: 'FIT' as const, qty_per_set: 1, demand: 2, issued: 0, open: 2, sorted: 0, cut: 0, qc_hold: 0, ...o })
     expect(stageKit([], 2, 0, null).status).toBe('NA')
     expect(stageKit([line({})], 2, 0, null).status).toBe('NOT_STARTED')
     expect(stageKit([line({ cut: 1 })], 2, 0, null).status).toBe('PARTIAL')
