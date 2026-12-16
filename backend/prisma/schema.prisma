@@ -353,6 +353,7 @@ model project {
   cost_lines              cost_line[]
   production_outputs      production_output[]
   material_usages         material_usage[]
+  cost_versions           cost_version[]
   cost_aliases            project_alias[]
 }
 
@@ -2732,11 +2733,58 @@ model cost_import_batch {
   reverted_uid Int?
   reverted_at  DateTime? @db.Timestamptz
 
-  lines   cost_line[]
-  outputs production_output[]
-  usages  material_usage[]
+  lines    cost_line[]
+  outputs  production_output[]
+  usages   material_usage[]
+  versions cost_version[]
 
   @@index([kind, status])
+}
+
+// Frozen / open snapshots of a project's V1 budget (append-only; current = highest id per project + code).
+model cost_version {
+  id           Int                @id @default(autoincrement())
+  project_id   Int
+  project      project            @relation(fields: [project_id], references: [id], onDelete: Restrict)
+  code         String             @db.VarChar(4) // 'V1' (V2 later)
+  status       String             @db.VarChar(10) // FROZEN | OPEN
+  batch_id     Int?
+  batch        cost_import_batch? @relation(fields: [batch_id], references: [id], onDelete: Restrict)
+  total_amount Decimal?           @db.Decimal(16, 2) // cost total excl. revenue
+  note         String?            @db.VarChar(255) // required on unfreeze
+  create_uid   Int
+  create_date  DateTime           @default(now()) @db.Timestamptz
+
+  @@index([project_id, code, id])
+}
+
+// Standard-rate register: one row per rate version; value/uom/basis are never updated.
+model cost_rate {
+  id             Int       @id @default(autoincrement())
+  rate_code      String    @db.VarChar(20)
+  version        Int
+  product_type   String    @db.VarChar(80)
+  process        String    @db.VarChar(80)
+  workcenter     String?   @db.VarChar(120)
+  rate_type      String    @db.VarChar(30)
+  uom            String    @db.VarChar(20)
+  value          Decimal   @db.Decimal(18, 6)
+  basis          String    @db.VarChar(12) // ASSUMPTION | ACTUAL | STUDY | QUOTE
+  source_period  String?   @db.VarChar(7)
+  source_ref     String?   @db.VarChar(255)
+  sample_size    Int?
+  file_version   String?   @db.VarChar(20)
+  effective_from DateTime  @db.Date
+  effective_to   DateTime? @db.Date
+  status         String    @default("DRAFT") @db.VarChar(10) // DRAFT | APPROVED | RETIRED
+  change_note    String?   @db.VarChar(255)
+  changed_uid    Int
+  approved_uid   Int?
+  approved_at    DateTime? @db.Timestamptz
+  create_date    DateTime  @default(now()) @db.Timestamptz
+
+  @@unique([rate_code, version])
+  @@index([status])
 }
 
 model cost_line {

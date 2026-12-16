@@ -32,3 +32,36 @@ describe('rollup', () => {
     expect(t.size).toBe(0)
   })
 })
+
+describe('rollup with a pinned BUDGET batch (frozen V1)', () => {
+  const batches = [
+    { id: 1, kind: 'BUDGET', posted_at: d('2026-11-01') },
+    { id: 2, kind: 'BUDGET', posted_at: d('2026-12-01') },
+    { id: 3, kind: 'ACTUAL', posted_at: d('2026-11-30') },
+  ]
+  const groups = [
+    { batch_id: 1, project_id: 10, element_id: 100, amount: 999 },
+    { batch_id: 2, project_id: 10, element_id: 100, amount: 500 },
+    { batch_id: 3, project_id: 10, element_id: 100, amount: 120 },
+  ]
+
+  it('no pin → newest budget', () => {
+    expect(rollup(groups, batches, new Map()).get(10)!.get(100)!.BUDGET).toBe(500)
+  })
+
+  it('pin on the old batch → old batch counts, whatever the line order', () => {
+    expect(rollup(groups, batches, new Map([[10, 1]])).get(10)!.get(100)!.BUDGET).toBe(999)
+    expect(rollup([...groups].reverse(), batches, new Map([[10, 1]])).get(10)!.get(100)!.BUDGET).toBe(999)
+    expect(rollup(groups, batches, new Map([[10, 1]])).get(10)!.get(100)!.ACTUAL).toBe(120)
+  })
+
+  it('pin on a batch that is not posted (or has no lines for the project) → falls back to the newest', () => {
+    expect(rollup(groups, batches, new Map([[10, 77]])).get(10)!.get(100)!.BUDGET).toBe(500)
+    const posted = batches.filter(b => b.id !== 1) // batch 1 reverted
+    expect(rollup(groups, posted, new Map([[10, 1]])).get(10)!.get(100)!.BUDGET).toBe(500)
+  })
+
+  it('a pin for another project does not touch this one', () => {
+    expect(rollup(groups, batches, new Map([[20, 1]])).get(10)!.get(100)!.BUDGET).toBe(500)
+  })
+})
