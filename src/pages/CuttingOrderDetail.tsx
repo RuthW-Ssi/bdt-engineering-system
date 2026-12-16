@@ -14,6 +14,7 @@ import { coCode, isFitMismatchError, isValidOverrideReason, OVERRIDE_MIN, visibl
 import { CuttingOrderStatusPill } from '../components/partProduction/CuttingOrderStatusPill'
 import { CuttingOrderCutDialog } from '../components/partProduction/CuttingOrderCutDialog'
 import { CuttingOrderIssueDialog } from '../components/partProduction/CuttingOrderIssueDialog'
+import { CapabilityPlanBanner, readyToast } from '../components/partProduction/CapabilityPlanBanner'
 
 const th = { textAlign: 'left', padding: '6px 10px', fontSize: 12, color: '#616161', borderBottom: '1px solid #E0E0E0' } as const
 const td = { padding: '6px 10px', fontSize: 13, borderBottom: '1px solid #F0F0F0' } as const
@@ -40,7 +41,7 @@ export function CuttingOrderDetail() {
 
   const reserve = useMutation({
     mutationFn: (v: { plate: CuttingOrderCandidate; reason?: string }) => reserveCuttingOrder(id, { plate_id: v.plate.id, ...(v.reason ? { override_reason: v.reason } : {}) }),
-    onSuccess: () => { toast.success('Plate reserved'); setOverride(null); refresh() },
+    onSuccess: r => { toast.success('Plate reserved'); const w = readyToast(r.capability_plan); if (w) toast.warning(w); setOverride(null); refresh() },
     onError: (e, v) => {
       if (!v.reason && isFitMismatchError(e)) { setOverride({ plate: v.plate, reason: '' }); return }
       toast.error(getErrorMessage(e, 'Failed to reserve plate'))
@@ -90,6 +91,8 @@ export function CuttingOrderDetail() {
           {actions.includes('delete') && <button style={{ ...btn(), color: '#C8202A' }} disabled={del.isPending} onClick={onDelete}>Delete</button>}
         </div>
       </div>
+
+      <CapabilityPlanBanner plan={d.capability_plan} />
 
       <Section title="Nesting">
         <div className="grid" style={{ gridTemplateColumns: 'repeat(4, minmax(0, 1fr))', gap: 8, fontSize: 13 }}>

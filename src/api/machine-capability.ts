@@ -75,6 +75,7 @@ export interface CapabilityTest {
   technology: Technology
   thick_mm: number
   trigger?: Trigger
+  operator_uid?: number // who recorded the test (QC must be someone else)
   shift_date: string
   tested_at: string
   result: TestResult
@@ -146,10 +147,19 @@ export interface PresignedPhoto { key: string; url: string; method: 'PUT' | 'POS
 /** Cutting Order issue: configured machines for the nesting technology, each with its release decision. */
 export interface CoMachine {
   machine_id: number; code: string; name: string; current_status: string | null; mode: Mode; verdict: Verdict; reasons: Reason[]; status: TestResult | null
+  ready?: boolean // would pass the issue check today
 }
 export interface CoMachines {
-  co_id: number; code: string; technology: string | null; machine_required: boolean; max_part_length_mm: number | null; can_override: boolean; items: CoMachine[]
+  co_id: number; code: string; technology: string | null; machine_required: boolean; max_part_length_mm: number | null; can_override: boolean
+  context?: 'PLAN' | 'ISSUE'; ready?: number; total?: number; items: CoMachine[]
 }
+/** capability_plan on a DRAFT/RESERVED Cutting Order (null once issued): PLAN verdicts, never a BLOCK. */
+export interface CapabilityPlan {
+  technology: string | null; technology_raw?: string | null; context: 'PLAN'; machine_required: boolean; max_part_length_mm: number | null
+  ready: number; total: number
+  items: { machine_id: number; code: string; name: string; current_status: string | null; mode: Mode; verdict: Verdict; ready: boolean; reasons: Reason[]; status: TestResult | null }[]
+}
+export interface CapabilityReadiness { ready: number; total: number }
 /** 409 body of POST /cutting-orders/:id/issue when the check BLOCKs. */
 export interface CapabilityBlock { code: 'CAPABILITY_BLOCK'; message: string; machine_id: number; technology: string; reasons: Reason[]; can_override: boolean }
 

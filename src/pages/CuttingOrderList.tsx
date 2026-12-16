@@ -8,6 +8,7 @@ import { useCuttingPlans } from '../hooks/useCuttingPlan'
 import { usePermission } from '../hooks/usePermission'
 import { PaginationBar } from '../components/PaginationBar'
 import { planLabel } from '../lib/cuttingPlan/planLabel'
+import { noCncReady } from '../components/machineCapability/capabilityRules'
 import { coCode } from '../components/partProduction/CuttingOrderRules'
 import { CuttingOrderStatusPill } from '../components/partProduction/CuttingOrderStatusPill'
 import { CuttingOrderGenerateDialog } from '../components/partProduction/CuttingOrderGenerateDialog'
@@ -105,7 +106,8 @@ export function CuttingOrderList() {
                     <td style={td}>{co.nesting.quality ?? '-'}</td>
                     <td style={td}>{co.nesting.thick_mm != null ? Number(co.nesting.thick_mm) : '-'}</td>
                     <td style={td}>{co.plate ? (co.plate.source_plate_no ?? co.plate.code) : '-'}</td>
-                    <td style={td}><CuttingOrderStatusPill status={co.status} />{co.qc_100 && <span style={{ marginLeft: 6, fontSize: 11, fontWeight: 700, padding: '1px 6px', borderRadius: 8, background: co.qc_100_done_at ? '#E6F4EA' : '#FDE7E9', color: co.qc_100_done_at ? '#1E7B34' : '#C8202A' }}>QC 100%</span>}</td>
+                    <td style={td}><CuttingOrderStatusPill status={co.status} />{co.qc_100 && <span style={{ marginLeft: 6, fontSize: 11, fontWeight: 700, padding: '1px 6px', borderRadius: 8, background: co.qc_100_done_at ? '#E6F4EA' : '#FDE7E9', color: co.qc_100_done_at ? '#1E7B34' : '#C8202A' }}>QC 100%</span>}
+                      {(co.status === 'DRAFT' || co.status === 'RESERVED') && co.capability_technology && noCncReady(list.data?.capability_by_technology?.[co.capability_technology]) && <span style={{ marginLeft: 6, fontSize: 11, fontWeight: 700, padding: '1px 6px', borderRadius: 8, background: '#FFF4E0', color: '#B26A00' }} title={`No ${co.capability_technology} machine passes the capability check today`}>No CNC ready</span>}</td>
                   </tr>
                 ))}
               </tbody>

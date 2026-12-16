@@ -1,17 +1,22 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
-import { MemoryRouter } from 'react-router-dom'
+import { MemoryRouter, Route, Routes } from 'react-router-dom'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import * as mcap from '../../api/machine-capability'
 import * as co from '../../api/pp-cutting-orders'
 import { CapabilityTestForm } from '../../pages/CapabilityTestForm'
 import { TechChip } from '../../pages/CapabilityBoard'
 import { CuttingOrderIssueDialog } from '../partProduction/CuttingOrderIssueDialog'
-import { buildMeasurements, dueLabel, isValidCapabilityReason, techChipLabel } from './capabilityRules'
+import { CapabilityTestDetail } from '../../pages/CapabilityTestDetail'
+import { CapabilityPlanBanner, readyToast } from '../partProduction/CapabilityPlanBanner'
+import { buildMeasurements, capabilityErrorText, dueLabel, isValidCapabilityReason, noCncReady, techChipLabel } from './capabilityRules'
 
-const wrap = (ui: React.ReactNode) => {
+let authUser: unknown = null
+vi.mock('../../context/AuthContext', () => ({ useAuth: () => ({ user: authUser }) }))
+
+const wrap = (ui: React.ReactNode, entry = '/') => {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } })
-  return render(<QueryClientProvider client={qc}><MemoryRouter>{ui}</MemoryRouter></QueryClientProvider>)
+  return render(<QueryClientProvider client={qc}><MemoryRouter initialEntries={[entry]}>{ui}</MemoryRouter></QueryClientProvider>)
 }
 
 const board: mcap.Board = {
@@ -151,5 +156,63 @@ describe('CuttingOrderIssueDialog', () => {
     wrap(<CuttingOrderIssueDialog coId={1} onClose={() => {}} onIssued={() => {}} />)
     await screen.findByRole('option', { name: /CNC-1/ })
     expect(screen.getByRole('button', { name: 'Issue plate' })).toBeDisabled()
+  })
+})
+
+describe('CNC capability audit round (frontend)', () => {
+  beforeEach(() => vi.restoreAllMocks())
+  const plan: co.CuttingOrderDetailData['capability_plan'] = {
+    technology: 'PLASMA', context: 'PLAN', machine_required: true, max_part_length_mm: null, ready: 0, total: 1,
+    items: [{ machine_id: 3, code: 'CNC-1', name: 'Plasma 1', current_status: 'RUNNING', mode: 'ENFORCE', verdict: 'WARN', ready: false, status: null, reasons: [{ code: 'QUICK_NEVER', severity: 'WARN', message: 'No quick test yet' }] }],
+  }
+
+  it('banner lists machines that are not ready and says it never blocks', () => {
+    wrap(<CapabilityPlanBanner plan={plan} />)
+    expect(screen.getByText(/No CNC ready for PLASMA/)).toBeTruthy()
+    expect(screen.getByText(/CNC-1: No quick test yet/)).toBeTruthy()
+  })
+  it('banner is empty when every machine is ready or the plan is null', () => {
+    const ok = { ...plan!, ready: 1, items: [{ ...plan!.items[0], ready: true }] }
+    expect(wrap(<CapabilityPlanBanner plan={ok} />).container.textContent).toBe('')
+    expect(wrap(<CapabilityPlanBanner plan={null} />).container.textContent).toBe('')
+    expect(readyToast(plan)).toMatch(/No CNC ready/)
+    expect(readyToast(ok)).toBeNull()
+  })
+  it('chip rule: total>0 and ready===0 only', () => {
+    expect(noCncReady({ ready: 0, total: 2 })).toBe(true)
+    expect(noCncReady({ ready: 1, total: 2 })).toBe(false)
+    expect(noCncReady({ ready: 0, total: 0 })).toBe(false)
+    expect(noCncReady(undefined)).toBe(false)
+  })
+  it('maps the new error codes to readable text', () => {
+    const e = (data: object) => ({ response: { data } })
+    expect(capabilityErrorText(e({ code: 'QC_SAME_PERSON', message: 'x' }))).toMatch(/cannot QC it/)
+    expect(capabilityErrorText(e({ code: 'PHOTO_REUSED' }))).toMatch(/already on another test/)
+    expect(capabilityErrorText(e({ code: 'PHOTO_EMPTY' }))).toMatch(/empty/)
+    expect(capabilityErrorText(e({ code: 'PHOTO_TOO_LARGE', max_bytes: 8388608, size: 12582912 }))).toMatch(/12 MB, max 8 MB/)
+    expect(capabilityErrorText(e({ code: 'PHOTO_TYPE', content_type: 'image/gif' }))).toMatch(/image\/gif/)
+    expect(capabilityErrorText(e({ code: 'VOID_FAIL_NEEDS_RETEST' }))).toMatch(/Record a new test/)
+    expect(capabilityErrorText(e({ message: 'plain' }))).toBe('plain')
+    expect(capabilityErrorText({}, 'fb')).toBe('fb')
+  })
+  it('hides the QC re-measure form on your own test', async () => {
+    const t: mcap.CapabilityTest = {
+      id: 5, code: 'TP-000005', machine: { id: 3, code: 'CNC-1', name: 'P' }, level: 'WEEKLY', technology: 'PLASMA', thick_mm: 12, operator_uid: 7,
+      shift_date: '2026-12-16', tested_at: '2026-12-16T01:00:00Z', result: 'PASS', effective_result: 'PASS', qc_status: 'PENDING', suspect: null,
+      max_reliable_len_mm: null, voided: false, measurements: [{ id: 1, source: 'OPERATOR', metric: 'KERF', sample_no: 1, nominal: null, measured: 1.5, verdict: 'PASS' }],
+    }
+    vi.spyOn(mcap.mcapApi, 'getTest').mockResolvedValue(t)
+    const render1 = async (uid: number) => {
+      authUser = { id: uid, permissions: { 'machine-capability': { view: true, create: true, update: true, delete: false } } }
+      const r = wrap(<Routes><Route path="/t/:id" element={<CapabilityTestDetail />} /></Routes>, '/t/5')
+      await screen.findByText('TP-000005')
+      return r
+    }
+    const own = await render1(7)
+    expect(screen.queryByLabelText('QC re-measure')).toBeNull()
+    expect(screen.getByText(/You recorded this test/)).toBeTruthy()
+    own.unmount()
+    await render1(8)
+    expect(screen.getByLabelText('QC re-measure')).toBeTruthy()
   })
 })

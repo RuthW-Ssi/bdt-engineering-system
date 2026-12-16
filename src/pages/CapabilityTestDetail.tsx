@@ -3,13 +3,15 @@ import { Link, useParams } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { mcapApi, type MeasurementIn } from '../api/machine-capability'
 import { usePermission } from '../hooks/usePermission'
-import { apiErrorText } from '../components/partProduction/kitLabels'
+import { useAuth } from '../context/AuthContext'
+import { capabilityErrorText } from '../components/machineCapability/capabilityRules'
 import { ResultPill } from '../components/machineCapability/ResultPill'
 
 // Phone-friendly: the test-piece QR opens this page. QC re-measures the same piece (permission update); void needs delete.
 export function CapabilityTestDetail() {
   const id = Number(useParams().id)
   const qc = useQueryClient()
+  const { user } = useAuth()
   const canQc = usePermission('machine-capability', 'update')
   const canVoid = usePermission('machine-capability', 'delete')
   const q = useQuery({ queryKey: ['mcap', 'test', id], queryFn: () => mcapApi.getTest(id), enabled: Number.isInteger(id) && id > 0 })
@@ -33,6 +35,7 @@ export function CapabilityTestDetail() {
   if (q.isError || !q.data) return <div className="p-4 text-base text-red-600">Test not found.</div>
   const t = q.data
   const needQc = t.qc_status === 'PENDING' && !t.voided
+  const ownTest = user != null && t.operator_uid != null && t.operator_uid === user.id // QC must be someone else
   const deltas = doQc.data?.deltas
 
   return (
@@ -65,7 +68,7 @@ export function CapabilityTestDetail() {
       )}
       {deltas && <div className="text-sm text-gray-600">Differences from the operator: {deltas.map(d => `${d.metric} #${d.sample_no}: ${d.delta}`).join(', ')}</div>}
 
-      {needQc && canQc && (
+      {needQc && canQc && !ownTest && (
         <section className="space-y-2" aria-label="QC re-measure">
           <h2 className="font-semibold text-base">QC re-measure</h2>
           {operator.map(m => (
@@ -74,17 +77,18 @@ export function CapabilityTestDetail() {
               <input aria-label={`QC ${m.metric} #${m.sample_no}`} type="number" inputMode="decimal" className="flex-1 rounded border px-2 py-3 text-base" value={vals[key(m)] ?? ''} onChange={e => setVals({ ...vals, [key(m)]: e.target.value })} />
             </label>
           ))}
-          {doQc.isError && <div role="alert" className="text-base text-red-600">{apiErrorText(doQc.error)}</div>}
+          {doQc.isError && <div role="alert" className="text-base text-red-600">{capabilityErrorText(doQc.error)}</div>}
           <button type="button" className="w-full rounded bg-blue-600 py-4 text-lg font-semibold text-white disabled:opacity-40" disabled={!complete || doQc.isPending} onClick={() => doQc.mutate()}>Submit QC</button>
         </section>
       )}
-      {needQc && !canQc && <div className="text-base text-amber-800">Waiting for QC to re-measure this piece.</div>}
+      {needQc && ownTest && <div className="text-base text-amber-800">You recorded this test. Someone else must re-measure it for QC.</div>}
+      {needQc && !canQc && !ownTest && <div className="text-base text-amber-800">Waiting for QC to re-measure this piece.</div>}
 
       {canVoid && !t.voided && (
         voiding ? (
           <section className="space-y-2">
             <textarea aria-label="Void reason" rows={2} maxLength={200} className="w-full rounded border p-2 text-base" value={reason} onChange={e => setReason(e.target.value)} />
-            {doVoid.isError && <div role="alert" className="text-base text-red-600">{apiErrorText(doVoid.error)}</div>}
+            {doVoid.isError && <div role="alert" className="text-base text-red-600">{capabilityErrorText(doVoid.error)}</div>}
             <div className="flex gap-2">
               <button type="button" className="flex-1 rounded border py-3 text-base" onClick={() => setVoiding(false)}>Cancel</button>
               <button type="button" className="flex-1 rounded bg-red-600 py-3 text-base font-semibold text-white disabled:opacity-40" disabled={reason.trim().length < 5 || doVoid.isPending} onClick={() => doVoid.mutate()}>Void test</button>

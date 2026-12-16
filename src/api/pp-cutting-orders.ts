@@ -2,7 +2,7 @@
 // Shapes match backend/src/modules/part-production/cutting-orders.service.ts and kit.service.ts (checked in WP8).
 // Prisma Decimal columns arrive as strings ("12.00"); wrap with Number() when displaying.
 import { apiClient } from './client'
-import type { CoMachines } from './machine-capability'
+import type { CapabilityPlan, CapabilityReadiness, CoMachines } from './machine-capability'
 
 export type CoStatus = 'DRAFT' | 'RESERVED' | 'ISSUED' | 'CUT'
 export const CO_STATUSES: CoStatus[] = ['DRAFT', 'RESERVED', 'ISSUED', 'CUT']
@@ -57,13 +57,17 @@ export interface CuttingOrderListItem {
   capability_override_reason?: string | null
   qc_100?: boolean // an overridden capability BLOCK puts every part of this order on 100% QC
   qc_100_done_at?: string | null
+  capability_technology?: string | null // list: technology key used for capability_by_technology
   plate: PpPlateSummary | null
   nesting: CoNesting
   create_date?: string
   _count?: { tags: number }
 }
 
-export interface CuttingOrderListResponse { items: CuttingOrderListItem[]; total: number; page: number; page_size: number }
+export interface CuttingOrderListResponse {
+  items: CuttingOrderListItem[]; total: number; page: number; page_size: number
+  capability_by_technology?: Record<string, CapabilityReadiness>
+}
 
 export interface CuttingOrderTag {
   id: number
@@ -103,6 +107,7 @@ export interface CuttingOrderDetailData extends CuttingOrderListItem {
   remnants: PpPlateSummary[] // remnant plates created by Cut done
   planned_remnants: RemnantSize[] // what Cut done creates by default (one row per physical remnant)
   history: CuttingOrderHistoryRow[]
+  capability_plan?: CapabilityPlan | null // DRAFT/RESERVED only
 }
 
 export interface FitProblem { field: 'thickness' | 'grade' | 'size'; message: string; overridable: boolean }

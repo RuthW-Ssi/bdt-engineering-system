@@ -72,3 +72,34 @@ export function asCapabilityBlock(err: unknown): CapabilityBlock | null {
   return err.response.data as CapabilityBlock
 }
 
+
+/** "No CNC ready" chip: the technology has machines configured (total > 0) but none passes the check today. */
+export function noCncReady(r: { ready: number; total: number } | null | undefined): boolean {
+  return !!r && r.total > 0 && r.ready === 0
+}
+
+/** The machines of a PLAN that are not ready, for the warning banner. */
+export function planNotReady<T extends { ready: boolean }>(items: T[]): T[] {
+  return items.filter(i => !i.ready)
+}
+
+/** Readable (Thai + English) text for the new capability error codes; any other error falls back to the backend message. */
+export function capabilityErrorText(err: unknown, fallback = 'Could not save. Try again.'): string {
+  const d = (isAxiosError(err) ? err.response?.data : (err as { response?: { data?: unknown } })?.response?.data) as
+    { code?: string; message?: string | string[]; max_bytes?: number; size?: number; content_type?: string | null } | undefined
+  switch (d?.code) {
+    case 'QC_SAME_PERSON': return 'คนที่ทดสอบไม่สามารถทำ QC เองได้ — ต้องให้คนอื่นวัดซ้ำ / The person who recorded the test cannot QC it. Ask someone else to re-measure.'
+    case 'PHOTO_REUSED': return 'รูปนี้ถูกใช้กับการทดสอบอื่นแล้ว — ถ่ายรูปชิ้นทดสอบนี้ใหม่ / This photo is already on another test. Take a new photo of this test piece.'
+    case 'PHOTO_EMPTY': return 'ไฟล์รูปว่างเปล่า — ถ่ายรูปใหม่ / The photo file is empty. Take the photo again.'
+    case 'PHOTO_TOO_LARGE': {
+      const mb = (n?: number) => (n ? `${Math.round((n / 1024 / 1024) * 10) / 10} MB` : '')
+      return `รูปใหญ่เกินไป (${mb(d.size)}, สูงสุด ${mb(d.max_bytes) || '8 MB'}) — ลดความละเอียดแล้วถ่ายใหม่ / The photo is too large (${mb(d.size)}, max ${mb(d.max_bytes) || '8 MB'}). Take it at a lower resolution.`
+    }
+    case 'PHOTO_TYPE': return `ชนิดไฟล์รูปไม่รองรับ (${d.content_type ?? 'ไม่ทราบ'}) — ใช้ JPEG, PNG หรือ WebP / Unsupported photo type (${d.content_type ?? 'unknown'}). Use JPEG, PNG or WebP.`
+    case 'VOID_FAIL_NEEDS_RETEST': return 'ผลทดสอบนี้ FAIL — ต้องบันทึกการทดสอบใหม่ของเครื่องเดิมก่อน จึงจะยกเลิกอันนี้ได้ / This test failed. Record a new test on the same machine first, then void this one.'
+    default: {
+      const m = d?.message
+      return (Array.isArray(m) ? m.join(', ') : m) || fallback
+    }
+  }
+}

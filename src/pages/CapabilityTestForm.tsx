@@ -3,7 +3,7 @@ import { Link, useSearchParams } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { LEVELS, mcapApi, TRIGGERS, uploadTestPhoto, type CapabilityTest, type Level, type Technology, type Trigger } from '../api/machine-capability'
 import { apiErrorText } from '../components/partProduction/kitLabels'
-import { buildMeasurements, emptyDraft, limitText, submitError, type ReadingDraft } from '../components/machineCapability/capabilityRules'
+import { buildMeasurements, capabilityErrorText, emptyDraft, limitText, submitError, type ReadingDraft } from '../components/machineCapability/capabilityRules'
 import { ResultPill } from '../components/machineCapability/ResultPill'
 
 // Phone page (390px): record a capability test. The operator types the measured numbers and takes a photo; the SYSTEM
@@ -106,7 +106,7 @@ export function CapabilityTestForm() {
             <input aria-label="Photo" type="file" accept="image/jpeg,image/png,image/webp" capture="environment" className="w-full text-base" onChange={e => setPhoto(e.target.files?.[0] ?? null)} />
           </label>
           {blocker && <div className="text-sm text-amber-800">{blocker}</div>}
-          {submit.isError && <div role="alert" className="text-base text-red-600">{apiErrorText(submit.error, (submit.error as Error)?.message || 'Could not save the test')}</div>}
+          {submit.isError && <div role="alert" className="text-base text-red-600">{capabilityErrorText(submit.error, (submit.error as Error)?.message || 'Could not save the test')}</div>}
           <button type="button" className="w-full rounded bg-blue-600 py-4 text-lg font-semibold text-white disabled:opacity-40" disabled={!!blocker || submit.isPending} onClick={() => submit.mutate()}>
             {submit.isPending ? 'Saving...' : 'Submit test'}
           </button>
@@ -122,7 +122,7 @@ function Submitted({ t, onAgain }: { t: CapabilityTest; onAgain: () => void }) {
     <div className="mx-auto max-w-md p-4 space-y-4">
       <h1 className="text-xl font-semibold">{t.code} saved</h1>
       <div className="text-base">System result: <ResultPill result={t.effective_result} /></div>
-      {t.qc_status === 'PENDING' && <div className="text-base text-amber-800">QC must re-measure this test before it counts.</div>}
+      {t.qc_status === 'PENDING' && <div className="text-base text-amber-800">QC (someone else) should re-measure this test. A weekly or monthly test counts with a warning until then; QC can only lower the result, never raise it.</div>}
       {t.suspect && <div role="alert" className="rounded border border-amber-300 bg-amber-50 p-3 text-base text-amber-900">Flagged as suspect ({t.suspect}): the readings repeat the previous tests.</div>}
       {t.label && <div><div className="text-base mb-1">Write this code on the test piece and stick the label:</div><img src={t.label.qr} alt={`QR ${t.code}`} style={{ width: 160, height: 160 }} /></div>}
       <Link className="block text-base text-blue-600 underline" to={`/machine-capability/tests/${t.id}`}>Open test</Link>
