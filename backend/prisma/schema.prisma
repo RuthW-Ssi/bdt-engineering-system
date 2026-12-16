@@ -320,6 +320,7 @@ model res_partner {
   projects      project[]
   mail_messages mail_message[] @relation("PartnerMessages")
   users         res_users[]    @relation("PartnerUsers")
+  cap_vendors   cap_vendor[] // Capacity Planning
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -369,6 +370,7 @@ model project {
   pp_part_roles           pp_part_role[]
   pp_kit_issues           pp_kit_issue[]
   pp_bu_pieces            pp_bu_piece[]
+  cap_demand_lines        cap_demand_line[] // Capacity Planning (optional link)
   pp_setting              pp_project_setting?
 }
 
@@ -730,6 +732,7 @@ model mrp_workcenter {
   wip_storage_ios       wip_storage_io[]         @relation("WcWipIO")
   operator_workcenters  operator_workcenter[]    @relation("WcOperatorWC")
   mcap_machines         mcap_machine[] // CNC capability check
+  cap_stages            cap_stage[] // Capacity Planning (pointer only, not read in R1)
 }
 
 // ── 🟦 Routing Operation (Odoo mrp.routing.workcenter — Sprint 4.2: bound to template) ──
@@ -3268,4 +3271,147 @@ model mcap_measurement {
   verdict   String    @db.VarChar(8) // PASS | LIMITED | FAIL | INFO
 
   @@unique([test_id, source, metric, sample_no])
+}
+
+// ═══════════════════════════════════════════════════════════════
+// Capacity Planning R1 (S31-CP, plan capacity-planning/dev-plan-v1.md §3) — rough-cut, tons per month.
+// Never reads/writes MO/WO/prod_schedule. Std values live in cost_rate under CAP-* codes.
+// Status/method/basis columns are VARCHAR + CHECK (in SQL); one APPROVED per plant-year = partial unique index (SQL only).
+// ═══════════════════════════════════════════════════════════════
+
+model cap_stage {
+  id            Int             @id @default(autoincrement())
+  code          String          @unique @db.VarChar(12) // PLATE_CUT | PIPE_CUT | BUILD_UP | FIT_WELD | PAINT
+  name          String          @db.VarChar(60)
+  name_th       String          @db.VarChar(60)
+  seq           Int
+  department    String          @db.VarChar(30) // PART | ASSEMBLY | PAINT (view filter)
+  workcenter_id Int?
+  workcenter    mrp_workcenter? @relation(fields: [workcenter_id], references: [id], onDelete: SetNull)
+  active        Boolean         @default(true)
+
+  capacities cap_capacity[]
+  decisions  cap_decision[]
+}
+
+model cap_scenario {
+  id                 Int            @id @default(autoincrement())
+  plant              String         @default("BIF") @db.VarChar(10)
+  year               Int
+  version            Int
+  name               String         @db.VarChar(120)
+  description        String?        @db.Text
+  status             String         @default("DRAFT") @db.VarChar(12) // DRAFT | APPROVED | SUPERSEDED | ARCHIVED
+  period_from        String         @db.VarChar(7) // YYYY-MM
+  period_to          String         @db.VarChar(7)
+  prod_offset_months Int            @default(1) // production month = revenue month − offset
+  priority_rule      String         @default("GP_DESC") @db.VarChar(12) // GP_DESC | THBT_DESC | MANUAL
+  rate_as_of         DateTime       @db.Date
+  copied_from_id     Int?
+  copied_from        cap_scenario?  @relation("CapScenarioCopy", fields: [copied_from_id], references: [id], onDelete: SetNull)
+  copies             cap_scenario[] @relation("CapScenarioCopy")
+  source_file        String?        @db.VarChar(255)
+  source_sheet       String?        @db.VarChar(60)
+  source_checksum    String?        @db.VarChar(64)
+  imported_at        DateTime?      @db.Timestamptz
+  result_snapshot    Json? // written on approve/archive: rates used + totals + load
+  approved_uid       Int?
+  approved_at        DateTime?      @db.Timestamptz
+  create_uid         Int?
+  create_date        DateTime       @default(now()) @db.Timestamptz
+  write_uid          Int?
+  write_date         DateTime       @updatedAt @db.Timestamptz
+
+  lines      cap_demand_line[]
+  capacities cap_capacity[]
+
+  @@unique([plant, year, version])
+}
+
+model cap_demand_line {
+  id              Int          @id @default(autoincrement())
+  scenario_id     Int
+  scenario        cap_scenario @relation(fields: [scenario_id], references: [id], onDelete: Cascade)
+  line_no         Int
+  origin          String       @db.VarChar(8) // IMPORT | MANUAL
+  project_id      Int?
+  project         project?     @relation(fields: [project_id], references: [id], onDelete: SetNull)
+  name            String       @db.VarChar(200)
+  customer_name   String?      @db.VarChar(200)
+  product_type    String       @db.VarChar(20) // AirPEB | AirTruss | AirBuild | AirDesign
+  stage_profile   String       @db.VarChar(20) // key into CAP-SHR rates; default = product_type, e.g. BU-only
+  firmness        String       @db.VarChar(8) // FIRM | TARGET
+  tons_total      Decimal?     @db.Decimal(14, 3)
+  value_mb_total  Decimal?     @db.Decimal(14, 4)
+  value_mb_plan   Decimal?     @db.Decimal(14, 4)
+  gp_pct          Decimal?     @db.Decimal(6, 4) // 0.133 = 13.3%
+  tons_plan       Decimal?     @db.Decimal(14, 3) // authoritative only when tons_basis = MANUAL; otherwise last computed value
+  tons_basis      String?      @db.VarChar(12) // FILE_RATIO | THB_PER_TON | MANUAL
+  tons_source     String?      @db.VarChar(255)
+  // ponytail: monthly revenue as JSON ({"2027-01": 13.325}), ≤ 13 numbers, read whole; upgrade = child table if per-month manual tons are needed
+  monthly_revenue Json         @default("{}")
+  priority_rank   Int?
+  note            String?      @db.VarChar(255)
+  write_uid       Int?
+  write_date      DateTime     @updatedAt @db.Timestamptz
+
+  decisions cap_decision[]
+
+  @@index([scenario_id, line_no])
+}
+
+model cap_capacity {
+  id              Int          @id @default(autoincrement())
+  scenario_id     Int
+  scenario        cap_scenario @relation(fields: [scenario_id], references: [id], onDelete: Cascade)
+  stage_id        Int
+  stage           cap_stage    @relation(fields: [stage_id], references: [id])
+  period          String       @default("ALL") @db.VarChar(7) // ALL | YYYY-MM (month row beats ALL)
+  method          String       @db.VarChar(6) // RATE | DIRECT
+  rate_kg_h       Decimal?     @db.Decimal(12, 3)
+  machines        Decimal?     @db.Decimal(5, 2)
+  shifts          Decimal?     @db.Decimal(3, 1)
+  hours_per_shift Decimal?     @db.Decimal(5, 2)
+  work_days       Decimal?     @db.Decimal(5, 2)
+  utilization     Decimal?     @db.Decimal(5, 4)
+  direct_ton      Decimal?     @db.Decimal(14, 3) // t/month
+  basis           String       @db.VarChar(12) // ASSUMPTION | ACTUAL | STUDY | QUOTE
+  source_ref      String       @db.VarChar(255)
+  note            String?      @db.VarChar(255)
+  write_uid       Int?
+  write_date      DateTime     @updatedAt @db.Timestamptz
+
+  @@unique([scenario_id, stage_id, period])
+}
+
+model cap_decision {
+  id          Int             @id @default(autoincrement())
+  line_id     Int
+  line        cap_demand_line @relation(fields: [line_id], references: [id], onDelete: Cascade)
+  stage_id    Int
+  stage       cap_stage       @relation(fields: [stage_id], references: [id])
+  period      String          @default("ALL") @db.VarChar(7)
+  inhouse_pct Decimal         @db.Decimal(7, 4) // 0–100; 100 = IN_HOUSE, 0 = OUTSOURCE, else SPLIT
+  vendor_id   Int?
+  vendor      cap_vendor?     @relation(fields: [vendor_id], references: [id], onDelete: SetNull)
+  origin      String          @db.VarChar(6) // MANUAL | AUTO
+  note        String?         @db.VarChar(255)
+  write_uid   Int?
+  write_date  DateTime        @updatedAt @db.Timestamptz
+
+  @@unique([line_id, stage_id, period])
+}
+
+model cap_vendor {
+  id                 Int          @id @default(autoincrement())
+  code               String       @unique @db.VarChar(12)
+  name               String       @db.VarChar(120)
+  partner_id         Int?
+  partner            res_partner? @relation(fields: [partner_id], references: [id], onDelete: SetNull)
+  capacity_ton_month Decimal?     @db.Decimal(14, 3) // whole-piece tons; warning only
+  basis              String?      @db.VarChar(12)
+  source_ref         String?      @db.VarChar(255)
+  active             Boolean      @default(true)
+
+  decisions cap_decision[]
 }
