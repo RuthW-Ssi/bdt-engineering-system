@@ -56,7 +56,7 @@ export function CuttingOrderDetail() {
   if (!co.data) return <div className="p-6" style={{ color: '#8E8E8E' }}>Cutting order not found</div>
   const d = co.data
   const actions = visibleActions(d.status, can)
-  const n = d.nesting_info
+  const n = d.nesting
 
   async function onRelease() {
     if (await confirm({ title: 'Release this plate?', message: 'The Cutting Order goes back to DRAFT and the plate becomes available again.', variant: 'warning', confirmLabel: 'Release' })) release.mutate()
@@ -84,14 +84,16 @@ export function CuttingOrderDetail() {
 
       <Section title="Nesting">
         <div className="grid" style={{ gridTemplateColumns: 'repeat(4, minmax(0, 1fr))', gap: 8, fontSize: 13 }}>
-          <Info k="Nesting" v={n?.cuttingplan_number ?? d.nesting?.cuttingplan_number} />
+          <Info k="Nesting" v={n.cuttingplan_number} />
           <Info k="Seq" v={d.seq} />
-          <Info k="Grade" v={n?.quality} />
-          <Info k="Thickness" v={n?.thick_mm != null ? `${Number(n.thick_mm)} mm` : null} />
-          <Info k="Width x Length" v={n?.width_mm != null ? `${Number(n.width_mm)} x ${Number(n.length_mm)} mm` : null} />
-          <Info k="NC file" v={n?.nc_file} />
-          <Info k="Technology" v={n?.technology} />
-          <Info k="Nesting %" v={n?.nesting_percent} />
+          <Info k="Grade" v={n.quality} />
+          <Info k="Thickness" v={n.thick_mm != null ? `${Number(n.thick_mm)} mm` : null} />
+          <Info k="Width x Length" v={n.width_mm != null ? `${Number(n.width_mm)} x ${Number(n.length_mm)} mm` : null} />
+          <Info k="NC file" v={n.nc_file} />
+          <Info k="Plates in nesting" v={n.count} />
+          <Info k="Nesting %" v={n.nesting_percent != null ? Number(n.nesting_percent) : null} />
+          <Info k="Project" v={n.upload?.project?.project_code} />
+          <Info k="Zone" v={n.upload?.zone?.code} />
         </div>
       </Section>
 
@@ -102,10 +104,13 @@ export function CuttingOrderDetail() {
             <Info k="Grade" v={d.plate.grade} />
             <Info k="Size" v={`${Number(d.plate.thick_mm)} x ${Number(d.plate.width_mm)} x ${Number(d.plate.length_mm)} mm`} />
             <Info k="Heat no." v={d.plate.heat_no} />
-            <Info k="Reserved" v={`${fmt(d.reserved_at)}${d.reserved_by ? ` by ${d.reserved_by.name}` : ''}`} />
-            <Info k="Issued" v={d.issued_at ? `${fmt(d.issued_at)}${d.issued_by ? ` by ${d.issued_by.name}` : ''}` : null} />
-            <Info k="Cut" v={d.cut_at ? `${fmt(d.cut_at)}${d.cut_by ? ` by ${d.cut_by.name}` : ''}` : null} />
+            <Info k="Plate" v={d.plate.code} />
+            <Info k="Location" v={d.plate.location} />
+            <Info k="Reserved" v={fmt(d.reserved_at)} />
+            <Info k="Issued" v={d.issued_at ? fmt(d.issued_at) : null} />
+            <Info k="Cut" v={d.cut_at ? fmt(d.cut_at) : null} />
             <Info k="Override reason" v={d.override_reason} />
+            <Info k="Remnants made" v={d.remnants.length ? d.remnants.map(r => `${r.code} ${Number(r.width_mm)} x ${Number(r.length_mm)}`).join(', ') : null} />
           </div>
         ) : <div style={{ fontSize: 13, color: '#8E8E8E' }}>No plate reserved yet.</div>}
       </Section>
@@ -120,14 +125,14 @@ export function CuttingOrderDetail() {
               <tbody>
                 {(candidates.data ?? []).map(p => (
                   <tr key={p.id}>
-                    <td style={td}>{p.source_plate_no ?? `#${p.id}`}</td>
+                    <td style={td}>{p.source_plate_no ?? p.code}</td>
                     <td style={td}>{p.grade}</td>
                     <td style={td}>{Number(p.thick_mm)}</td>
                     <td style={td}>{Number(p.width_mm)} x {Number(p.length_mm)}</td>
                     <td style={td}>{p.heat_no ?? '-'}</td>
                     <td style={td}>{p.location ?? '-'}</td>
-                    <td style={{ ...td, color: p.fits ? '#1E7B34' : '#B26A00' }}>{p.fits ? 'OK' : `Mismatch${p.mismatch?.length ? ` (${p.mismatch.join(', ')})` : ''}`}</td>
-                    <td style={td}><button style={btn(p.fits)} disabled={reserve.isPending} onClick={() => reserve.mutate({ plate: p })}>Reserve</button></td>
+                    <td style={{ ...td, color: p.problems.length === 0 ? '#1E7B34' : '#B26A00' }} title={p.problems.map(x => x.message).join('\n')}>{p.problems.length === 0 ? 'OK' : `Mismatch (${p.problems.map(x => x.field).join(', ')})`}</td>
+                    <td style={td}><button style={btn(p.problems.length === 0)} disabled={reserve.isPending} onClick={() => reserve.mutate({ plate: p })}>Reserve</button></td>
                   </tr>
                 ))}
               </tbody>
@@ -138,16 +143,15 @@ export function CuttingOrderDetail() {
 
       <Section title={`Tags (${d.tags?.length ?? 0})`}>
         <table style={{ width: '100%', borderCollapse: 'collapse' }}>
-          <thead><tr>{['Part mark', 'Tag part', 'Project', 'Qty', 'Sorted', 'BOM match'].map(h => <th key={h} style={th}>{h}</th>)}</tr></thead>
+          <thead><tr>{['Part mark', 'Tag part', 'Order', 'Qty', 'Sorted'].map(h => <th key={h} style={th}>{h}</th>)}</tr></thead>
           <tbody>
             {(d.tags ?? []).map(t => (
               <tr key={t.id}>
-                <td style={td}><Link to={`/part-production/tags/${t.id}`} style={{ color: '#C8202A' }}>{t.part_mark ?? `#${t.order_part_id}`}</Link></td>
-                <td style={td}>{t.tag_part ?? '-'}</td>
-                <td style={td}>{t.project_code ?? '-'}</td>
+                <td style={td}><Link to={`/part-production/tags/${t.id}`} style={{ color: '#C8202A' }}>{t.order_part.drawing_part_no_version_no ?? `#${t.order_part_id}`}</Link></td>
+                <td style={td}>{t.order_part.tag_part ?? '-'}</td>
+                <td style={td}>{t.order_part.project_code ?? t.order_part.order_number ?? '-'}</td>
                 <td style={td}>{t.qty}</td>
                 <td style={td}>{t.qty_sorted} / {t.qty}</td>
-                <td style={{ ...td, color: t.bom_matched === false ? '#B26A00' : '#616161' }}>{t.bom_matched === false ? `Unmatched${t.unmatched_reason ? `: ${t.unmatched_reason}` : ''}` : t.bom_matched ? 'Matched' : '-'}</td>
               </tr>
             ))}
           </tbody>
@@ -160,7 +164,7 @@ export function CuttingOrderDetail() {
             <thead><tr>{['When', 'Who', 'Field', 'From', 'To'].map(h => <th key={h} style={th}>{h}</th>)}</tr></thead>
             <tbody>
               {(d.history ?? []).map(h => (
-                <tr key={h.id}><td style={td}>{fmt(h.changed_at)}</td><td style={td}>{h.changed_by?.name ?? '-'}</td><td style={td}>{h.field}</td><td style={td}>{h.old_value ?? '-'}</td><td style={td}>{h.new_value ?? '-'}</td></tr>
+                <tr key={h.id}><td style={td}>{fmt(h.changed_at)}</td><td style={td}>{h.changed_by?.name ?? h.changed_by?.login ?? '-'}</td><td style={td}>{h.field}</td><td style={td}>{h.old_value ?? '-'}</td><td style={td}>{h.new_value ?? '-'}</td></tr>
               ))}
             </tbody>
           </table>

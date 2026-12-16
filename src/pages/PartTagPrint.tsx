@@ -2,14 +2,15 @@ import { Link, useParams } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
 import { Loader2, Printer } from 'lucide-react'
 import { getTagLabels } from '../api/pp-cutting-orders'
-import { normalizeLabels } from '../components/partProduction/CuttingOrderRules'
+import { coCode } from '../components/partProduction/CuttingOrderRules'
 import { PartTagLabelSheet } from '../components/partProduction/PartTagLabelSheet'
 
 // Print sheet of 50 x 30 mm labels (QR, part mark, project, CO code, tag part, qty) on A4 via the browser's print dialog.
 export function PartTagPrint() {
   const id = Number(useParams().id)
   const q = useQuery({ queryKey: ['pp-co', 'labels', id], queryFn: () => getTagLabels(id), enabled: !!id })
-  const labels = normalizeLabels(q.data)
+  const labels = q.data?.labels ?? []
+  const code = q.data?.co.code ?? coCode(id)
 
   return (
     <div style={{ padding: '16px 24px', background: '#F5F5F5', minHeight: 'calc(100vh - 56px)' }}>
@@ -28,7 +29,7 @@ export function PartTagPrint() {
       </div>
       {q.isLoading ? <Loader2 className="animate-spin" size={20} /> : labels.length === 0 ? (
         <div className="pt-noprint" style={{ color: '#8E8E8E', fontSize: 14 }}>This cutting order has no tags to print.</div>
-      ) : <PartTagLabelSheet labels={labels} />}
+      ) : <PartTagLabelSheet labels={labels} coCode={code} />}
     </div>
   )
 }

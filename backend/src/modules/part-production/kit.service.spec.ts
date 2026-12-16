@@ -174,7 +174,7 @@ describe('KitService', () => {
       })
       const r = await svc.labels(45)
       expect(r.co).toMatchObject({ code: 'CO-000045', plate_code: 'BP-000123', heat_no: 'H1', thick_mm: 5 })
-      expect(r.labels.map(l => [l.tag_id, l.mark, l.qty, l.project_code])).toEqual([[7, 'D3HR-p1', 173, '0X225'], [8, 'D3HR-p5', 46, '0X225']])
+      expect(r.labels.map(l => [l.tag_id, l.mark, l.tag_part, l.qty, l.project_code])).toEqual([[7, 'D3HR-p1', 1, 173, '0X225'], [8, 'D3HR-p5', 2, 46, '0X225']])
       expect(r.labels[0].url).toBe(tagScanUrl(7))
       expect(r.labels[0].qr).toMatch(/^data:image\/png;base64,/)
     })

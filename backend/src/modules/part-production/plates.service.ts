@@ -93,6 +93,7 @@ export class PlatesService {
       where: { entity: PP_ENTITY.PLATE, entity_id: id },
       orderBy: { id: 'desc' },
       take: 200,
+      select: { id: true, field: true, old_value: true, new_value: true, changed_at: true, changed_by: { select: { id: true, login: true, name: true } } },
     })
     const { parent_plate, child_plates, cutting_order, import: imp, ...rest } = p
     return {

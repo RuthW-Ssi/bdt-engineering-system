@@ -204,7 +204,16 @@ describe('CuttingOrdersService', () => {
     it('thickness mismatch → 400 even with an override reason', async () => {
       const { s, svc } = seed()
       await expect(svc.reserve(7, 45, { plate_id: 3, override_reason: 'boss approved it' })).rejects.toThrow('cannot be overridden')
+      // no FIT_MISMATCH code: the client must not offer an override for thickness
+      const err = await svc.reserve(7, 45, { plate_id: 3 }).catch(e => e)
+      expect((err as BadRequestException).getResponse()).not.toHaveProperty('code')
       expect(s.cos[0].status).toBe('DRAFT')
+    })
+    it('grade/size-only mismatch answers code FIT_MISMATCH with the problems', async () => {
+      const { svc } = seed()
+      const err = await svc.reserve(7, 45, { plate_id: 4 }).catch(e => e)
+      expect(err).toBeInstanceOf(BadRequestException)
+      expect((err as BadRequestException).getResponse()).toMatchObject({ code: 'FIT_MISMATCH', problems: [expect.objectContaining({ field: 'grade', overridable: true })] })
     })
     it('grade mismatch needs a reason; with one it is stored and logged', async () => {
       const { s, svc } = seed()
@@ -221,6 +230,15 @@ describe('CuttingOrdersService', () => {
       await expect(b.svc.reserve(7, 45, { plate_id: 2 })).rejects.toBeInstanceOf(ConflictException)
       await expect(b.svc.reserve(7, 99, { plate_id: 2 })).rejects.toBeInstanceOf(NotFoundException)
       await expect(a.svc.reserve(7, 45, { plate_id: 99 })).rejects.toBeInstanceOf(NotFoundException)
+    })
+  })
+
+  describe('detail', () => {
+    it('carries planned_remnants for one plate (nesting remnant count split over the nesting count)', async () => {
+      const { svc } = seed()
+      ;(svc.detail as jest.Mock).mockRestore()
+      const d = await svc.detail(45)
+      expect(d.planned_remnants).toEqual([{ length_mm: 2000, width_mm: 1524 }])
     })
   })
 

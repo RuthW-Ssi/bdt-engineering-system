@@ -6,7 +6,7 @@ import { projectZonesApi } from '../api/project-zones'
 import { KIT_STATUSES, ppKitsApi, type KitStatus as KitStatusT } from '../api/pp-kits'
 import { KitStatusBadge } from '../components/partProduction/KitStatusBadge'
 import { KitMissingPanel } from '../components/partProduction/KitMissingPanel'
-import { KIT_STATUS_LABEL } from '../components/partProduction/kitLabels'
+import { KIT_STATUS_LABEL, lineMissing } from '../components/partProduction/kitLabels'
 
 export function KitStatus() {
   const [projectId, setProjectId] = useState<number | null>(null)
@@ -26,9 +26,9 @@ export function KitStatus() {
     enabled: projectId != null,
   })
 
-  const counts = kits.data?.counts ?? {}
-  const unmatched = kits.data?.unmatched_tags ?? []
-  const items = useMemo(() => kits.data?.items ?? [], [kits.data])
+  const counts: Partial<Record<KitStatusT, number>> = kits.data?.counts ?? {}
+  const unmatched = kits.data?.unmatched ?? []
+  const items = useMemo(() => kits.data?.assemblies ?? [], [kits.data])
 
   return (
     <div className="p-6 space-y-4">
@@ -82,19 +82,19 @@ export function KitStatus() {
             <tbody>
               {items.length === 0 && <tr><td colSpan={8} className="px-3 py-4 text-center text-gray-500">No assemblies match.</td></tr>}
               {items.map(a => (
-                <Fragment key={a.assembly_id}>
-                  <tr className="border-t cursor-pointer hover:bg-gray-50" onClick={() => setOpen(open === a.assembly_id ? null : a.assembly_id)}>
-                    <td className="px-3 py-2 font-mono">{a.assembly_mark}</td>
-                    <td className="px-3 py-2">{a.zone_code ?? '-'}</td>
+                <Fragment key={a.id}>
+                  <tr className="border-t cursor-pointer hover:bg-gray-50" onClick={() => setOpen(open === a.id ? null : a.id)}>
+                    <td className="px-3 py-2 font-mono">{a.mark}</td>
+                    <td className="px-3 py-2">{a.zone.code}{a.zone.erection_sequence != null ? ` (#${a.zone.erection_sequence})` : ''}</td>
                     <td className="px-3 py-2 text-right">{a.qty}</td>
                     <td className="px-3 py-2"><KitStatusBadge status={a.status} /></td>
                     <td className="px-3 py-2 text-right">{a.demand}</td>
                     <td className="px-3 py-2 text-right">{a.cut}</td>
                     <td className="px-3 py-2 text-right">{a.sorted}</td>
-                    <td className="px-3 py-2 text-right">{a.missing}</td>
+                    <td className="px-3 py-2 text-right">{lineMissing(a)}</td>
                   </tr>
-                  {open === a.assembly_id && (
-                    <tr className="bg-gray-50"><td colSpan={8}><KitMissingPanel assemblyId={a.assembly_id} /></td></tr>
+                  {open === a.id && (
+                    <tr className="bg-gray-50"><td colSpan={8}><KitMissingPanel assemblyId={a.id} /></td></tr>
                   )}
                 </Fragment>
               ))}
@@ -110,10 +110,10 @@ export function KitStatus() {
                 <tbody>
                   {unmatched.map(t => (
                     <tr key={t.tag_id} className="border-t">
-                      <td className="px-3 py-1 font-mono">{t.part_mark}</td>
-                      <td className="px-3 py-1"><Link className="text-blue-600 underline" to={`/part-production/cutting-orders/${t.co_id}`}>{t.co_code ?? `CO-${String(t.co_id).padStart(6, '0')}`}</Link></td>
+                      <td className="px-3 py-1 font-mono">{t.mark ?? '-'}</td>
+                      <td className="px-3 py-1"><Link className="text-blue-600 underline" to={`/part-production/cutting-orders/${t.co_id}`}>{t.co_code}</Link> <span className="text-xs text-gray-500">{t.co_status}</span></td>
                       <td className="px-3 py-1 text-right">{t.qty}</td>
-                      <td className="px-3 py-1">{t.reason}</td>
+                      <td className="px-3 py-1">{t.reason_text}</td>
                     </tr>
                   ))}
                 </tbody>

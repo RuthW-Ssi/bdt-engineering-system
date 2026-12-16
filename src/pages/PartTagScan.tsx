@@ -29,20 +29,33 @@ export function PartTagScan() {
   if (tag.isLoading) return <div className="p-4 text-base">Loading...</div>
   if (tag.isError || !tag.data) return <div className="p-4 text-base text-red-600">Tag not found.</div>
   const t = tag.data
-  const notCut = t.co_status !== 'CUT'
+  const notCut = !t.can_sort
   const value = typed ?? String(defaultSortQty(t.qty, t.qty_sorted))
   const n = Number(value)
   const err = value === '' ? 'Enter a number' : sortQtyError(n, t.qty)
 
   return (
     <div className="mx-auto max-w-md p-4 space-y-4">
-      <h1 className="text-xl font-semibold font-mono">{t.part_mark}</h1>
+      <h1 className="text-xl font-semibold font-mono">{t.mark ?? `Tag #${t.id}`}</h1>
       <dl className="grid grid-cols-2 gap-y-2 text-base">
         <dt className="text-gray-500">Project</dt><dd>{t.project_code ?? '-'}</dd>
-        <dt className="text-gray-500">Cutting Order</dt><dd>{t.co_code ?? `CO-${String(t.co_id).padStart(6, '0')}`} ({t.co_status})</dd>
+        <dt className="text-gray-500">Cutting Order</dt><dd>{t.co.code} ({t.co.status})</dd>
+        <dt className="text-gray-500">Nesting</dt><dd>{t.co.cuttingplan_number}</dd>
+        <dt className="text-gray-500">Plate</dt><dd>{t.plate ? `${t.plate.code} ${t.plate.heat_no ?? t.plate.production_lot ?? ''}` : '-'}</dd>
         <dt className="text-gray-500">Qty on tag</dt><dd>{t.qty}</dd>
         <dt className="text-gray-500">Sorted so far</dt><dd>{t.qty_sorted}</dd>
       </dl>
+
+      <section className="text-base">
+        <h2 className="font-semibold">Goes to kit</h2>
+        {t.kit.matched ? (
+          <ul className="mt-1 space-y-1">
+            {t.kit.assemblies.map(a => (
+              <li key={a.assembly_id} className="flex justify-between"><span className="font-mono">{a.mark}</span><span className="text-gray-600">{a.zone.code} · sorted {a.sorted}/{a.demand}</span></li>
+            ))}
+          </ul>
+        ) : <div className="text-amber-800">Not matched to a BOM kit: {t.kit.reason_text}</div>}
+      </section>
 
       {notCut && <div role="alert" className="rounded border border-amber-300 bg-amber-50 p-3 text-base text-amber-900">The cutting order is not cut yet, so parts cannot be sorted.</div>}
 

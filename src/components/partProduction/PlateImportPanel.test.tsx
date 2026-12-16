@@ -9,7 +9,7 @@ vi.mock('sonner', () => ({ toast: { success: vi.fn(), error: vi.fn() } }))
 const perms = { create: true }
 vi.mock('../../hooks/usePermission', () => ({ usePermission: (_m: string, a: string) => a === 'create' && perms.create }))
 
-const base = { row_count: 2, created_count: 2, updated_count: 0, skipped_count: 0, warnings: [] }
+const base = { ok: true, import_id: null, row_count: 2, created_count: 2, updated_count: 0, skipped_count: 0, unchanged_count: 0, warnings: [], preview: [] }
 function setup() {
   const qc = new QueryClient({ defaultOptions: { mutations: { retry: false } } })
   return render(<QueryClientProvider client={qc}><PlateImportPanel /></QueryClientProvider>)

@@ -6,7 +6,14 @@ vi.mock('../hooks/usePermission', () => ({ usePermission: () => true }))
 import { PartTagScan } from './PartTagScan'
 import { ppKitsApi, type PartTagDTO } from '../api/pp-kits'
 
-const tag = (over: Partial<PartTagDTO> = {}): PartTagDTO => ({ id: 9, part_mark: 'P101', project_code: '0X1', co_id: 4, co_status: 'CUT', qty: 4, qty_sorted: 0, ...over })
+const tag = (over: Partial<PartTagDTO> = {}): PartTagDTO => ({
+  id: 9, mark: 'P101', project_code: '0X1', qty: 4, qty_sorted: 0, sorted_uid: null, sorted_at: null, can_sort: true,
+  order_part_id: 1, length_mm: 100, width_mm: 50, weight_kg: 0.4,
+  co: { id: 4, code: 'CO-000004', status: 'CUT', seq: 1, cut_at: null, nesting_id: 1, cuttingplan_number: 'N-1', upload_id: 1, grade: 'SS400', thick_mm: 12 },
+  plate: null,
+  kit: { matched: true, reason: null, reason_text: null, assemblies: [{ assembly_id: 1, mark: 'B1', zone: { id: 1, code: 'Z1', label: 'Z1', erection_sequence: 1 }, status: 'CUT', demand: 4, cut: 4, sorted: 0 }] },
+  ...over,
+})
 
 function renderPage() {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
@@ -24,7 +31,7 @@ describe('PartTagScan', () => {
 
   it('defaults the sorted qty to the tag qty and confirms it', async () => {
     vi.spyOn(ppKitsApi, 'getTag').mockResolvedValue(tag())
-    const sort = vi.spyOn(ppKitsApi, 'sortTag').mockResolvedValue(tag({ qty_sorted: 4 }))
+    const sort = vi.spyOn(ppKitsApi, 'sortTag').mockResolvedValue({ id: 9, qty: 4, qty_sorted: 4, changed: true })
     renderPage()
     const input = await screen.findByLabelText('Sorted qty')
     await waitFor(() => expect((input as HTMLInputElement).value).toBe('4'))
@@ -33,7 +40,7 @@ describe('PartTagScan', () => {
   })
 
   it('blocks sorting while the CO is not CUT', async () => {
-    vi.spyOn(ppKitsApi, 'getTag').mockResolvedValue(tag({ co_status: 'ISSUED' }))
+    vi.spyOn(ppKitsApi, 'getTag').mockResolvedValue(tag({ can_sort: false, co: { ...tag().co, status: 'ISSUED' } }))
     renderPage()
     expect(await screen.findByRole('alert')).toHaveTextContent('not cut yet')
     expect(screen.getByRole('button', { name: 'Confirm sorted' })).toBeDisabled()

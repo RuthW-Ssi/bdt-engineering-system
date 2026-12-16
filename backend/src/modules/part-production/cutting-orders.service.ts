@@ -73,7 +73,7 @@ export class CuttingOrdersService {
         remnants: { select: PLATE_SELECT, orderBy: { id: 'asc' } },
         tags: {
           orderBy: { id: 'asc' },
-          include: { order_part: { select: { id: true, drawing_part_no_version_no: true, order_number: true, project_code: true, nested: true, length_mm: true, width_mm: true, weight_kg: true } } },
+          include: { order_part: { select: { id: true, drawing_part_no_version_no: true, tag_part: true, order_number: true, project_code: true, nested: true, length_mm: true, width_mm: true, weight_kg: true } } },
         },
       },
     })
@@ -81,9 +81,13 @@ export class CuttingOrdersService {
     const history = await this.prisma.cutting_plan_change.findMany({
       where: { entity: PP_ENTITY.CO, entity_id: id },
       orderBy: { id: 'asc' },
-      select: { id: true, field: true, old_value: true, new_value: true, changed_at: true, changed_by: { select: { id: true, login: true } } },
+      select: { id: true, field: true, old_value: true, new_value: true, changed_at: true, changed_by: { select: { id: true, login: true, name: true } } },
     })
-    return { ...withCode(co), plate: plateOrNull(co.plate), remnants: co.remnants.map(r => plateOut(r)), history }
+    // planned_remnants: what Cut done creates when no body is sent (one row per physical remnant of this plate) — the cut dialog prefill.
+    return {
+      ...withCode(co), plate: plateOrNull(co.plate), remnants: co.remnants.map(r => plateOut(r)),
+      planned_remnants: defaultRemnants(co.nesting.remnants, co.nesting.count), history,
+    }
   }
 
   /** Idempotent: creates the missing COs (count ?? 1 per nesting) and their tags; existing COs are left alone. */
@@ -145,8 +149,13 @@ export class CuttingOrdersService {
     const plate = await this.prisma.pp_plate.findUnique({ where: { id: dto.plate_id }, select: PLATE_SELECT })
     if (!plate) throw new NotFoundException(`Plate ${dto.plate_id} not found`)
     if (plate.status !== PLATE_STATUS.AVAILABLE) throw new ConflictException(`Plate ${plateCode(plate.id)} is ${plate.status}, not AVAILABLE`)
-    const decision = reserveDecision(fitCheck(plate, co.nesting), dto.override_reason)
-    if (!decision.ok) throw new BadRequestException(decision.message)
+    const problems = fitCheck(plate, co.nesting)
+    const decision = reserveDecision(problems, dto.override_reason)
+    if (!decision.ok) {
+      // FIT_MISMATCH = only grade/size problems: the client may retry with an override reason. Thickness never gets the code.
+      const overridable = problems.every(p => p.overridable)
+      throw new BadRequestException({ message: decision.message, ...(overridable ? { code: 'FIT_MISMATCH' } : {}), problems })
+    }
 
     try {
       await this.prisma.$transaction(async tx => {

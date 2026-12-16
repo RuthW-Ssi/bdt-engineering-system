@@ -170,10 +170,10 @@ function PlateDrawer({ id, onClose, onOpen }: { id: number; onClose: () => void;
 
           <div style={{ fontSize: 13, fontWeight: 600, margin: '16px 0 4px' }}>สายเลือด (Lineage)</div>
           <div style={{ fontSize: 13 }}>
-            {p.parent ? <>แม่: <button onClick={() => onOpen(p.parent!.id)} style={{ color: '#C8202A', background: 'none', border: 'none', cursor: 'pointer' }}>{plateCode(p.parent)} {p.parent.source_plate_no ?? ''}</button></> : 'ไม่มีแผ่นแม่'}
+            {p.parent_plate ? <>แม่: <button onClick={() => onOpen(p.parent_plate!.id)} style={{ color: '#C8202A', background: 'none', border: 'none', cursor: 'pointer' }}>{plateCode(p.parent_plate)} {p.parent_plate.source_plate_no ?? ''}</button></> : 'ไม่มีแผ่นแม่'}
           </div>
           <div style={{ fontSize: 13, marginTop: 4 }}>
-            {p.children?.length ? p.children.map(c => (
+            {p.child_plates?.length ? p.child_plates.map(c => (
               <div key={c.id}>ลูก: <button onClick={() => onOpen(c.id)} style={{ color: '#C8202A', background: 'none', border: 'none', cursor: 'pointer' }}>{plateCode(c)}</button>
                 {c.length_mm ? ` ${c.length_mm}×${c.width_mm}` : ''} {c.status ?? ''}</div>
             )) : 'ไม่มีแผ่นลูก (remnant)'}
@@ -182,8 +182,8 @@ function PlateDrawer({ id, onClose, onOpen }: { id: number; onClose: () => void;
           <div style={{ fontSize: 13, fontWeight: 600, margin: '16px 0 4px' }}>ประวัติ</div>
           {p.history?.length ? p.history.map(h => (
             <div key={h.id} style={{ fontSize: 12, padding: '4px 0', borderBottom: '1px solid #F0F0F0' }}>
-              <span style={{ color: '#8E8E8E' }}>{new Date(h.create_date).toLocaleString('th-TH')}</span> {h.action ?? h.field ?? ''}
-              {h.old_value || h.new_value ? ` ${h.old_value ?? ''} → ${h.new_value ?? ''}` : ''}{h.reason ? ` — ${h.reason}` : ''}{h.user ? ` (${h.user})` : ''}
+              <span style={{ color: '#8E8E8E' }}>{new Date(h.changed_at).toLocaleString('th-TH')}</span> {h.field}
+              {h.old_value || h.new_value ? ` ${h.old_value ?? ''} → ${h.new_value ?? ''}` : ''}{h.changed_by ? ` (${h.changed_by.name || h.changed_by.login})` : ''}
             </div>
           )) : <div style={{ fontSize: 12, color: '#8E8E8E' }}>ยังไม่มีประวัติ</div>}
         </>

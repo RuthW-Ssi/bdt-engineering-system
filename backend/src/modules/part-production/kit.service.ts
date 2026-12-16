@@ -237,7 +237,7 @@ export class KitService {
       const url = tagScanUrl(t.id)
       return {
         tag_id: t.id, url, qr: await tagQrDataUrl(url),
-        mark: t.order_part.drawing_part_no_version_no, qty: t.qty, project_code: orderProjectCode(t.order_part),
+        mark: t.order_part.drawing_part_no_version_no, tag_part: t.order_part.tag_part, qty: t.qty, project_code: orderProjectCode(t.order_part),
         length_mm: num(t.order_part.length_mm), width_mm: num(t.order_part.width_mm), weight_kg: num(t.order_part.weight_kg),
       }
     }))

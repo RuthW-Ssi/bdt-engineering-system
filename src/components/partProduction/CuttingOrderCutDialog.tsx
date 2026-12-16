@@ -1,9 +1,9 @@
 import { useState } from 'react'
 import { buildCutBody, prefillRemnants, type RemnantDraft } from './CuttingOrderRules'
-import type { CuttingOrderRemnantPlan } from '../../api/pp-cutting-orders'
+import type { RemnantSize } from '../../api/pp-cutting-orders'
 
 interface Props {
-  planned: CuttingOrderRemnantPlan[] | undefined
+  planned: RemnantSize[] | undefined
   busy: boolean
   onCancel: () => void
   onSubmit: (body: CutBody) => void

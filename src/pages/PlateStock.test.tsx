@@ -17,7 +17,7 @@ function setup() {
 beforeEach(() => {
   vi.clearAllMocks(); perms.update = true
   vi.mocked(getPlates).mockResolvedValue({ items: [plate as never], total: 1, page: 1, page_size: 50 })
-  vi.mocked(getPlate).mockResolvedValue({ ...plate, parent: { id: 3, source_plate_no: 'P0' }, children: [{ id: 9, source_plate_no: null }], history: [] } as never)
+  vi.mocked(getPlate).mockResolvedValue({ ...plate, parent_plate: { id: 3, code: 'BP-000003', source_plate_no: 'P0' }, child_plates: [{ id: 9, code: 'BP-000009', length_mm: 1000, width_mm: 500, status: 'AVAILABLE' }], cutting_order: null, import: null, history: [{ id: 1, field: 'status', old_value: null, new_value: 'AVAILABLE (import 1)', changed_at: '2026-12-16T01:00:00Z', changed_by: { id: 1, login: 'admin', name: 'Admin' } }] } as never)
 })
 
 it('lists plates and passes filters to the API', async () => {

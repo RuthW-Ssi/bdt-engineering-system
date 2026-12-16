@@ -68,8 +68,8 @@ export function PlateImportPanel() {
       {result && (
         <div style={{ marginTop: 14, borderTop: '1px solid #F0F0F0', paddingTop: 12 }}>
           <div style={{ fontSize: 13 }}>
-            {result.dry_run ? 'ตรวจไฟล์' : 'นำเข้าแล้ว'} <b>{result.file_name ?? file?.name ?? ''}</b> — {result.row_count} แถว ·
-            เพิ่ม {result.created_count} · อัปเดต {result.updated_count} · ข้าม {result.skipped_count} ·{' '}
+            {result.dry_run ? 'ตรวจไฟล์' : 'นำเข้าแล้ว'} <b>{file?.name ?? ''}</b> — {result.row_count} แถว ·
+            เพิ่ม {result.created_count} · อัปเดต {result.updated_count} · ข้าม {result.skipped_count}{result.dry_run ? ` · ไม่เปลี่ยน ${result.unchanged_count}` : ''} ·{' '}
             <span style={{ color: errors.length ? '#C8202A' : '#1E7F4F' }}>{errors.length} ข้อผิดพลาด</span>
           </div>
           {(errors.length > 0 || warnings.length > 0) && (

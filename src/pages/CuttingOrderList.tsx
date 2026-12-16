@@ -12,7 +12,6 @@ import { coCode } from '../components/partProduction/CuttingOrderRules'
 import { CuttingOrderStatusPill } from '../components/partProduction/CuttingOrderStatusPill'
 import { CuttingOrderGenerateDialog } from '../components/partProduction/CuttingOrderGenerateDialog'
 
-const LIMIT = 20
 const sel = { height: 32, fontSize: 13, border: '1px solid #C2C2C2', borderRadius: 4, background: '#fff', padding: '0 8px' } as const
 const th = { textAlign: 'left', padding: '8px 12px', fontSize: 12, color: '#616161', borderBottom: '1px solid #E0E0E0' } as const
 const td = { padding: '8px 12px', fontSize: 13, borderBottom: '1px solid #F0F0F0' } as const
@@ -46,6 +45,8 @@ export function CuttingOrderList() {
   })
   const items = list.data?.items ?? []
   const total = list.data?.total ?? 0
+  const pageSize = list.data?.page_size ?? 50
+  const groups = shortage.data?.groups ?? []
 
   return (
     <div className="flex flex-col" style={{ height: 'calc(100vh - 56px)', overflow: 'hidden' }}>
@@ -93,40 +94,42 @@ export function CuttingOrderList() {
         {tab === 'orders' ? (
           list.isLoading ? <Spinner /> : items.length === 0 ? <Empty text="No cutting orders found" /> : (
             <table style={{ width: '100%', borderCollapse: 'collapse', background: '#fff' }}>
-              <thead><tr>{['CO', 'Nesting', 'Seq', 'Grade', 'Thk', 'Plate', 'Status'].map(h => <th key={h} style={th}>{h}</th>)}</tr></thead>
+              <thead><tr>{['CO', 'Project', 'Nesting', 'Seq', 'Grade', 'Thk', 'Plate', 'Status'].map(h => <th key={h} style={th}>{h}</th>)}</tr></thead>
               <tbody>
                 {items.map(co => (
                   <tr key={co.id}>
                     <td style={td}><Link to={`/part-production/cutting-orders/${co.id}`} style={{ color: '#C8202A', fontWeight: 600 }}>{co.code ?? coCode(co.id)}</Link></td>
-                    <td style={td}>{co.nesting?.cuttingplan_number ?? co.nesting_id}</td>
+                    <td style={td}>{co.nesting.upload?.project?.project_code ?? '-'}</td>
+                    <td style={td}>{co.nesting.cuttingplan_number}</td>
                     <td style={td}>{co.seq}</td>
-                    <td style={td}>{co.nesting?.quality ?? '-'}</td>
-                    <td style={td}>{co.nesting?.thick_mm != null ? Number(co.nesting.thick_mm) : '-'}</td>
-                    <td style={td}>{co.plate?.source_plate_no ?? (co.plate_id ? `#${co.plate_id}` : '-')}</td>
+                    <td style={td}>{co.nesting.quality ?? '-'}</td>
+                    <td style={td}>{co.nesting.thick_mm != null ? Number(co.nesting.thick_mm) : '-'}</td>
+                    <td style={td}>{co.plate ? (co.plate.source_plate_no ?? co.plate.code) : '-'}</td>
                     <td style={td}><CuttingOrderStatusPill status={co.status} /></td>
                   </tr>
                 ))}
               </tbody>
             </table>
           )
-        ) : shortage.isLoading ? <Spinner /> : (shortage.data ?? []).length === 0 ? <Empty text="No cutting orders are waiting for a plate" /> : (
+        ) : shortage.isLoading ? <Spinner /> : groups.length === 0 ? <Empty text="No cutting orders are waiting for a plate" /> : (
           <table style={{ width: '100%', borderCollapse: 'collapse', background: '#fff' }}>
-            <thead><tr>{['Grade', 'Thk (mm)', 'W x L (mm)', 'Draft COs', 'Plates available'].map(h => <th key={h} style={th}>{h}</th>)}</tr></thead>
+            <thead><tr>{['Grade', 'Thk (mm)', 'W x L (mm)', 'Draft COs', 'Plates available', 'Projects'].map(h => <th key={h} style={th}>{h}</th>)}</tr></thead>
             <tbody>
-              {(shortage.data ?? []).map((r, i) => (
-                <tr key={i} style={{ background: r.available_count < r.draft_count ? '#FFF4F4' : undefined }}>
-                  <td style={td}>{r.grade}</td>
-                  <td style={td}>{Number(r.thick_mm)}</td>
-                  <td style={td}>{Number(r.width_mm)} x {Number(r.length_mm)}</td>
-                  <td style={td}>{r.draft_count}</td>
-                  <td style={td}>{r.available_count}{r.available_count < r.draft_count && <span style={{ color: '#C8202A', marginLeft: 8, fontSize: 12 }}>short {r.draft_count - r.available_count}</span>}</td>
+              {groups.map((r, i) => (
+                <tr key={i} style={{ background: r.short > 0 ? '#FFF4F4' : undefined }}>
+                  <td style={td}>{r.grade ?? '-'}</td>
+                  <td style={td}>{r.thick_mm ?? '-'}</td>
+                  <td style={td}>{r.width_mm != null ? `${r.width_mm} x ${r.length_mm}` : '-'}</td>
+                  <td style={td} title={r.cutting_orders.map(c => c.code).join(', ')}>{r.co_count}</td>
+                  <td style={td}>{r.available_plates}{r.short > 0 && <span style={{ color: '#C8202A', marginLeft: 8, fontSize: 12 }}>short {r.short}</span>}</td>
+                  <td style={td}>{r.projects.join(', ') || '-'}</td>
                 </tr>
               ))}
             </tbody>
           </table>
         )}
       </div>
-      {tab === 'orders' && total > LIMIT && <PaginationBar page={page} totalPages={Math.ceil(total / LIMIT)} total={total} limit={LIMIT} onChange={setPage} />}
+      {tab === 'orders' && total > pageSize && <PaginationBar page={page} totalPages={Math.ceil(total / pageSize)} total={total} limit={pageSize} onChange={setPage} />}
       {genOpen && <CuttingOrderGenerateDialog onClose={() => setGenOpen(false)} />}
     </div>
   )
