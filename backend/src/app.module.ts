@@ -45,6 +45,7 @@ import { BimModule } from './modules/bim/bim.module'
 import { UsersModule } from './modules/users/users.module'
 import { DocumentsModule } from './modules/documents/documents.module'
 import { CostsModule } from './modules/costs/costs.module'
+import { PartProductionModule } from './modules/part-production/part-production.module'
 
 @Module({
   imports: [
@@ -93,6 +94,7 @@ import { CostsModule } from './modules/costs/costs.module'
     UsersModule,
     DocumentsModule,
     CostsModule,
+    PartProductionModule,
   ],
   // Customer users: default-deny + project scoping + weight/date stripping
   providers: [
