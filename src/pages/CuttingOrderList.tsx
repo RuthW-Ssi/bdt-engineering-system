@@ -1,8 +1,136 @@
-// Part Production P1 — placeholder; the page is built in WP6.
+import { useState } from 'react'
+import { Link, useSearchParams } from 'react-router-dom'
+import { useQuery } from '@tanstack/react-query'
+import { Loader2, Plus } from 'lucide-react'
+import { CO_STATUSES, getShortage, listCuttingOrders, type CoStatus } from '../api/pp-cutting-orders'
+import { useAllProjects } from '../hooks/useProjects'
+import { useCuttingPlans } from '../hooks/useCuttingPlan'
+import { usePermission } from '../hooks/usePermission'
+import { PaginationBar } from '../components/PaginationBar'
+import { planLabel } from '../lib/cuttingPlan/planLabel'
+import { coCode } from '../components/partProduction/CuttingOrderRules'
+import { CuttingOrderStatusPill } from '../components/partProduction/CuttingOrderStatusPill'
+import { CuttingOrderGenerateDialog } from '../components/partProduction/CuttingOrderGenerateDialog'
+
+const LIMIT = 20
+const sel = { height: 32, fontSize: 13, border: '1px solid #C2C2C2', borderRadius: 4, background: '#fff', padding: '0 8px' } as const
+const th = { textAlign: 'left', padding: '8px 12px', fontSize: 12, color: '#616161', borderBottom: '1px solid #E0E0E0' } as const
+const td = { padding: '8px 12px', fontSize: 13, borderBottom: '1px solid #F0F0F0' } as const
+
 export function CuttingOrderList() {
+  const [params, setParams] = useSearchParams()
+  const tab = params.get('tab') === 'shortage' ? 'shortage' : 'orders'
+  const [projectId, setProjectId] = useState('')
+  const [uploadId, setUploadId] = useState('')
+  const [status, setStatus] = useState<CoStatus | ''>('')
+  const [page, setPage] = useState(1)
+  const [genOpen, setGenOpen] = useState(false)
+  const canCreate = usePermission('part-production', 'create')
+
+  const { data: projects } = useAllProjects()
+  const { data: uploads } = useCuttingPlans({ plan_type: 'PLATE' })
+  const list = useQuery({
+    queryKey: ['pp-co', 'list', projectId, uploadId, status, page],
+    queryFn: () => listCuttingOrders({
+      project_id: projectId ? Number(projectId) : undefined,
+      upload_id: uploadId ? Number(uploadId) : undefined,
+      status: status || undefined,
+      page,
+    }),
+    enabled: tab === 'orders',
+  })
+  const shortage = useQuery({
+    queryKey: ['pp-co', 'shortage', projectId],
+    queryFn: () => getShortage({ project_id: projectId ? Number(projectId) : undefined }),
+    enabled: tab === 'shortage',
+  })
+  const items = list.data?.items ?? []
+  const total = list.data?.total ?? 0
+
   return (
-    <div className="p-6">
-      <h1 className="text-lg font-semibold">Cutting Orders</h1>
+    <div className="flex flex-col" style={{ height: 'calc(100vh - 56px)', overflow: 'hidden' }}>
+      <div className="bg-white flex items-center justify-between border-b border-chrome-100 px-6" style={{ height: 56, flexShrink: 0 }}>
+        <span style={{ fontSize: 18, fontWeight: 600, color: '#1F1F1F' }}>Cutting Orders</span>
+        {canCreate && (
+          <button
+            onClick={() => setGenOpen(true)}
+            className="flex items-center gap-1.5 rounded-md text-white"
+            style={{ height: 36, padding: '0 16px', fontSize: 13, fontWeight: 600, background: '#C8202A', border: 'none', cursor: 'pointer' }}
+          >
+            <Plus size={14} />Generate from cutting plan
+          </button>
+        )}
+      </div>
+
+      <div className="bg-white border-b border-chrome-100 px-6 flex items-end gap-1" style={{ height: 40, flexShrink: 0 }}>
+        {([['orders', 'Cutting Orders'], ['shortage', 'Shortage']] as const).map(([k, label]) => (
+          <button
+            key={k}
+            onClick={() => { setParams(k === 'orders' ? {} : { tab: k }); setPage(1) }}
+            style={{ height: 40, padding: '0 16px', fontSize: 13, fontWeight: 600, background: 'none', border: 'none', cursor: 'pointer', color: tab === k ? '#C8202A' : '#8E8E8E', borderBottom: tab === k ? '2px solid #C8202A' : '2px solid transparent' }}
+          >{label}</button>
+        ))}
+      </div>
+
+      <div className="border-b border-chrome-100 px-6 flex items-center gap-3" style={{ background: '#F5F5F5', flexShrink: 0, flexWrap: 'wrap', paddingTop: 8, paddingBottom: 8 }}>
+        <select aria-label="Project" value={projectId} onChange={e => { setProjectId(e.target.value); setPage(1) }} style={sel}>
+          <option value="">All projects</option>
+          {(projects ?? []).map(p => <option key={p.id} value={p.id}>{p.project_code} {p.name}</option>)}
+        </select>
+        {tab === 'orders' && <>
+          <select aria-label="Upload" value={uploadId} onChange={e => { setUploadId(e.target.value); setPage(1) }} style={{ ...sel, maxWidth: 320 }}>
+            <option value="">All uploads</option>
+            {(uploads ?? []).map(u => <option key={u.id} value={u.id}>{planLabel(u)}</option>)}
+          </select>
+          <select aria-label="Status" value={status} onChange={e => { setStatus(e.target.value as CoStatus | ''); setPage(1) }} style={sel}>
+            <option value="">All statuses</option>
+            {CO_STATUSES.map(s => <option key={s} value={s}>{s}</option>)}
+          </select>
+        </>}
+      </div>
+
+      <div style={{ flex: 1, overflowY: 'auto', padding: '16px 24px' }}>
+        {tab === 'orders' ? (
+          list.isLoading ? <Spinner /> : items.length === 0 ? <Empty text="No cutting orders found" /> : (
+            <table style={{ width: '100%', borderCollapse: 'collapse', background: '#fff' }}>
+              <thead><tr>{['CO', 'Nesting', 'Seq', 'Grade', 'Thk', 'Plate', 'Status'].map(h => <th key={h} style={th}>{h}</th>)}</tr></thead>
+              <tbody>
+                {items.map(co => (
+                  <tr key={co.id}>
+                    <td style={td}><Link to={`/part-production/cutting-orders/${co.id}`} style={{ color: '#C8202A', fontWeight: 600 }}>{co.code ?? coCode(co.id)}</Link></td>
+                    <td style={td}>{co.nesting?.cuttingplan_number ?? co.nesting_id}</td>
+                    <td style={td}>{co.seq}</td>
+                    <td style={td}>{co.nesting?.quality ?? '-'}</td>
+                    <td style={td}>{co.nesting?.thick_mm != null ? Number(co.nesting.thick_mm) : '-'}</td>
+                    <td style={td}>{co.plate?.source_plate_no ?? (co.plate_id ? `#${co.plate_id}` : '-')}</td>
+                    <td style={td}><CuttingOrderStatusPill status={co.status} /></td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )
+        ) : shortage.isLoading ? <Spinner /> : (shortage.data ?? []).length === 0 ? <Empty text="No cutting orders are waiting for a plate" /> : (
+          <table style={{ width: '100%', borderCollapse: 'collapse', background: '#fff' }}>
+            <thead><tr>{['Grade', 'Thk (mm)', 'W x L (mm)', 'Draft COs', 'Plates available'].map(h => <th key={h} style={th}>{h}</th>)}</tr></thead>
+            <tbody>
+              {(shortage.data ?? []).map((r, i) => (
+                <tr key={i} style={{ background: r.available_count < r.draft_count ? '#FFF4F4' : undefined }}>
+                  <td style={td}>{r.grade}</td>
+                  <td style={td}>{Number(r.thick_mm)}</td>
+                  <td style={td}>{Number(r.width_mm)} x {Number(r.length_mm)}</td>
+                  <td style={td}>{r.draft_count}</td>
+                  <td style={td}>{r.available_count}{r.available_count < r.draft_count && <span style={{ color: '#C8202A', marginLeft: 8, fontSize: 12 }}>short {r.draft_count - r.available_count}</span>}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
+      </div>
+      {tab === 'orders' && total > LIMIT && <PaginationBar page={page} totalPages={Math.ceil(total / LIMIT)} total={total} limit={LIMIT} onChange={setPage} />}
+      {genOpen && <CuttingOrderGenerateDialog onClose={() => setGenOpen(false)} />}
     </div>
   )
 }
+
+function Spinner() { return <div className="flex items-center justify-center" style={{ height: 200 }}><Loader2 size={20} className="animate-spin" style={{ color: '#C2C2C2' }} /></div> }
+function Empty({ text }: { text: string }) { return <div className="flex items-center justify-center" style={{ height: 200, color: '#8E8E8E', fontSize: 14 }}>{text}</div> }
