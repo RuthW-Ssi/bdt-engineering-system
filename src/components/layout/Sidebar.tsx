@@ -4,7 +4,7 @@ import {
   LayoutDashboard, FolderOpen, Package, GitBranch,
   Workflow, FileWarning, ShieldCheck, BarChart3,
   ChevronLeft, ChevronRight, ChevronDown, Boxes, MapPin, Users, BookOpen, Puzzle, Activity, Cog,
-  ClipboardList, Scissors, Cuboid, UserCog, FileText, CalendarClock, LifeBuoy, Wallet, Layers, PackageCheck, Hammer, Warehouse, Route } from 'lucide-react'
+  ClipboardList, Scissors, Cuboid, UserCog, FileText, CalendarClock, LifeBuoy, Wallet, Layers, PackageCheck, Hammer, Warehouse, Route, Gauge } from 'lucide-react'
 import { useAuth } from '../../context/AuthContext'
 import { canViewAny, customerCanOpen, isCustomer } from '../../lib/moduleAccess'
 
@@ -71,6 +71,7 @@ export const SECTIONS: { title: string; items: NavItem[] }[] = [
       { label: 'Order', icon: <ClipboardList size={18} />, path: '/order', viewModules: ['orders'] },
       { label: 'Production Schedule', icon: <CalendarClock size={18} />, path: '/production-schedule', viewModules: ['orders'] },
       { label: 'Machine & Resources', icon: <Cog size={18} />, path: '/resources', viewModules: ['machines'] },
+      { label: 'CNC Capability', icon: <Gauge size={18} />, path: '/machine-capability', viewModules: ['machine-capability'] },
     ],
   },
   {

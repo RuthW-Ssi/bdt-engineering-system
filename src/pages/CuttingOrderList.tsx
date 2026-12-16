@@ -105,7 +105,7 @@ export function CuttingOrderList() {
                     <td style={td}>{co.nesting.quality ?? '-'}</td>
                     <td style={td}>{co.nesting.thick_mm != null ? Number(co.nesting.thick_mm) : '-'}</td>
                     <td style={td}>{co.plate ? (co.plate.source_plate_no ?? co.plate.code) : '-'}</td>
-                    <td style={td}><CuttingOrderStatusPill status={co.status} /></td>
+                    <td style={td}><CuttingOrderStatusPill status={co.status} />{co.qc_100 && <span style={{ marginLeft: 6, fontSize: 11, fontWeight: 700, padding: '1px 6px', borderRadius: 8, background: co.qc_100_done_at ? '#E6F4EA' : '#FDE7E9', color: co.qc_100_done_at ? '#1E7B34' : '#C8202A' }}>QC 100%</span>}</td>
                   </tr>
                 ))}
               </tbody>

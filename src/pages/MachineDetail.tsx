@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { useParams, useNavigate } from 'react-router-dom'
+import { Link, useParams, useNavigate } from 'react-router-dom'
 import { ChevronLeft, Wrench, ClipboardCheck, Settings, AlertTriangle } from 'lucide-react'
 import {
   useMachine, useMachineMaintenanceLogs, useMachineRepairTickets, useMachineStatusHistory,
@@ -19,6 +19,7 @@ export function MachineDetail() {
   const machineId = Number(id)
   const [tab, setTab] = useState(0)
 
+  const canSeeCapability = usePermission('machine-capability', 'view')
   const { data: machine, isLoading } = useMachine(machineId)
   const { data: pmLogs } = useMachineMaintenanceLogs(machineId)
   const { data: tickets } = useMachineRepairTickets(machineId)
@@ -69,6 +70,7 @@ export function MachineDetail() {
         </div>
 
         <div style={{ marginTop: 16 }}>
+          {canSeeCapability && <Link to={`/machine-capability/machines/${machine.id}`} style={{ display: 'inline-block', marginBottom: 8, fontSize: 13, color: '#2563eb' }}>CNC capability check</Link>}
           <ActionButtons machine={machine} openTicket={openTicket} />
         </div>
       </div>

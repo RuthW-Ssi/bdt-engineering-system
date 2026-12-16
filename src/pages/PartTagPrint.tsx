@@ -29,7 +29,7 @@ export function PartTagPrint() {
       </div>
       {q.isLoading ? <Loader2 className="animate-spin" size={20} /> : labels.length === 0 ? (
         <div className="pt-noprint" style={{ color: '#8E8E8E', fontSize: 14 }}>This cutting order has no tags to print.</div>
-      ) : <PartTagLabelSheet labels={labels} coCode={code} />}
+      ) : <PartTagLabelSheet labels={labels} coCode={code} qc100={q.data?.co.qc_100} />}
     </div>
   )
 }

@@ -4,7 +4,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { toast } from 'sonner'
 import { Loader2, Printer } from 'lucide-react'
 import {
-  cutCuttingOrder, deleteCuttingOrder, getCandidates, getCuttingOrder, issueCuttingOrder, releaseCuttingOrder, reserveCuttingOrder,
+  cutCuttingOrder, deleteCuttingOrder, getCandidates, getCuttingOrder, qc100Done, releaseCuttingOrder, reserveCuttingOrder,
   type CuttingOrderCandidate,
 } from '../api/pp-cutting-orders'
 import { usePermission } from '../hooks/usePermission'
@@ -13,6 +13,7 @@ import { getErrorMessage } from '../lib/getErrorMessage'
 import { coCode, isFitMismatchError, isValidOverrideReason, OVERRIDE_MIN, visibleActions } from '../components/partProduction/CuttingOrderRules'
 import { CuttingOrderStatusPill } from '../components/partProduction/CuttingOrderStatusPill'
 import { CuttingOrderCutDialog } from '../components/partProduction/CuttingOrderCutDialog'
+import { CuttingOrderIssueDialog } from '../components/partProduction/CuttingOrderIssueDialog'
 
 const th = { textAlign: 'left', padding: '6px 10px', fontSize: 12, color: '#616161', borderBottom: '1px solid #E0E0E0' } as const
 const td = { padding: '6px 10px', fontSize: 13, borderBottom: '1px solid #F0F0F0' } as const
@@ -25,7 +26,9 @@ export function CuttingOrderDetail() {
   const qc = useQueryClient()
   const confirm = useConfirm()
   const can = { update: usePermission('part-production', 'update'), delete: usePermission('part-production', 'delete') }
+  const canQc100 = usePermission('machine-capability', 'update')
   const [cutOpen, setCutOpen] = useState(false)
+  const [issueOpen, setIssueOpen] = useState(false)
   // plate waiting for an override reason after a fit-mismatch answer
   const [override, setOverride] = useState<{ plate: CuttingOrderCandidate; reason: string } | null>(null)
 
@@ -44,7 +47,7 @@ export function CuttingOrderDetail() {
     },
   })
   const release = useMutation({ mutationFn: () => releaseCuttingOrder(id), onSuccess: () => { toast.success('Released'); refresh() }, onError: fail('Failed to release') })
-  const issue = useMutation({ mutationFn: () => issueCuttingOrder(id), onSuccess: () => { toast.success('Plate issued'); refresh() }, onError: fail('Failed to issue') })
+  const qc100 = useMutation({ mutationFn: () => qc100Done(id), onSuccess: () => { toast.success('100% QC closed'); refresh() }, onError: fail('Failed to close 100% QC') })
   const cut = useMutation({
     mutationFn: (body: Parameters<typeof cutCuttingOrder>[1]) => cutCuttingOrder(id, body),
     onSuccess: r => { toast.success(r.already ? 'Already cut' : 'Cut recorded'); setCutOpen(false); refresh() },
@@ -72,10 +75,16 @@ export function CuttingOrderDetail() {
           <Link to="/part-production/cutting-orders" style={{ fontSize: 13, color: '#1565C0' }}>Cutting Orders</Link>
           <span style={{ fontSize: 18, fontWeight: 600 }}>{d.code ?? coCode(d.id)}</span>
           <CuttingOrderStatusPill status={d.status} />
+          {d.qc_100 && (
+            <span style={{ fontSize: 12, fontWeight: 700, padding: '2px 8px', borderRadius: 10, background: d.qc_100_done_at ? '#E6F4EA' : '#FDE7E9', color: d.qc_100_done_at ? '#1E7B34' : '#C8202A' }}>
+              {d.qc_100_done_at ? 'QC 100% done' : 'QC 100%'}
+            </span>
+          )}
+          {d.qc_100 && !d.qc_100_done_at && canQc100 && <button style={btn()} disabled={qc100.isPending} onClick={() => qc100.mutate()}>QC 100% done</button>}
         </div>
         <div className="flex items-center gap-2">
           <Link to={`/part-production/cutting-orders/${d.id}/tags/print`} className="flex items-center gap-1.5" style={btn()}><Printer size={14} />Print tags</Link>
-          {actions.includes('issue') && <button style={btn(true)} disabled={issue.isPending} onClick={() => issue.mutate()}>Issue plate</button>}
+          {actions.includes('issue') && <button style={btn(true)} onClick={() => setIssueOpen(true)}>Issue plate</button>}
           {actions.includes('cut') && <button style={btn(true)} onClick={() => setCutOpen(true)}>Cut done</button>}
           {actions.includes('release') && <button style={btn()} disabled={release.isPending} onClick={onRelease}>Release</button>}
           {actions.includes('delete') && <button style={{ ...btn(), color: '#C8202A' }} disabled={del.isPending} onClick={onDelete}>Delete</button>}
@@ -110,6 +119,8 @@ export function CuttingOrderDetail() {
             <Info k="Issued" v={d.issued_at ? fmt(d.issued_at) : null} />
             <Info k="Cut" v={d.cut_at ? fmt(d.cut_at) : null} />
             <Info k="Override reason" v={d.override_reason} />
+            <Info k="Cutting machine" v={d.machine_id} />
+            <Info k="Capability override" v={d.capability_override_reason} />
             <Info k="Remnants made" v={d.remnants.length ? d.remnants.map(r => `${r.code} ${Number(r.width_mm)} x ${Number(r.length_mm)}`).join(', ') : null} />
           </div>
         ) : <div style={{ fontSize: 13, color: '#8E8E8E' }}>No plate reserved yet.</div>}
@@ -171,6 +182,7 @@ export function CuttingOrderDetail() {
         )}
       </Section>
 
+      {issueOpen && <CuttingOrderIssueDialog coId={id} onClose={() => setIssueOpen(false)} onIssued={() => { setIssueOpen(false); toast.success('Plate issued'); refresh() }} />}
       {cutOpen && <CuttingOrderCutDialog planned={d.planned_remnants} busy={cut.isPending} onCancel={() => setCutOpen(false)} onSubmit={body => cut.mutate(body)} />}
 
       {override && (

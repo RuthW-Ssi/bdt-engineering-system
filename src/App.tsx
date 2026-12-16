@@ -50,6 +50,11 @@ import { PartTagScan } from './pages/PartTagScan'
 import { KitIssueDetail } from './pages/KitIssueDetail'
 import { BuildUpBoard } from './pages/BuildUpBoard'
 import { BuPieceScan } from './pages/BuPieceScan'
+import { CapabilityBoard } from './pages/CapabilityBoard'
+import { CapabilityTestForm } from './pages/CapabilityTestForm'
+import { CapabilityTestDetail } from './pages/CapabilityTestDetail'
+import { CapabilityProfile } from './pages/CapabilityProfile'
+import { CapabilityCriteria } from './pages/CapabilityCriteria'
 import { BimViewer } from './pages/BimViewer'
 import { DrawingList } from './pages/DrawingList'
 import { UsersPage } from './pages/UsersPage'
@@ -118,6 +123,9 @@ export default function App() {
           {/* P2: BU piece QR and Kit-FIT label QR open on a phone too — same placement as the tag route. */}
           <Route path="/part-production/bu/:id" element={<ProtectedRoute viewModules={['part-production']}><BuPieceScan /></ProtectedRoute>} />
           <Route path="/part-production/kit-issues/:id" element={<ProtectedRoute viewModules={['part-production']}><KitIssueDetail /></ProtectedRoute>} />
+          {/* CNC capability: the test form and the test-piece QR page are used at the machine, on a phone. */}
+          <Route path="/machine-capability/tests/new" element={<ProtectedRoute viewModules={['machine-capability']}><CapabilityTestForm /></ProtectedRoute>} />
+          <Route path="/machine-capability/tests/:id" element={<ProtectedRoute viewModules={['machine-capability']}><CapabilityTestDetail /></ProtectedRoute>} />
           <Route
             element={
               <ProtectedRoute>
@@ -173,6 +181,9 @@ export default function App() {
             <Route path="/machines" element={<Navigate to="/resources" replace />} />
             <Route path="/machines/:id" element={<ProtectedRoute viewModules={['machines']}><MachineDetail /></ProtectedRoute>} />
             {/* Sprint 14: Order Hub (MO ↔ WO tabs) */}
+            <Route path="/machine-capability" element={<ProtectedRoute viewModules={['machine-capability']}><CapabilityBoard /></ProtectedRoute>} />
+            <Route path="/machine-capability/machines/:id" element={<ProtectedRoute viewModules={['machine-capability']}><CapabilityProfile /></ProtectedRoute>} />
+            <Route path="/machine-capability/criteria" element={<ProtectedRoute viewModules={['machine-capability']}><CapabilityCriteria /></ProtectedRoute>} />
             <Route path="/order" element={<ProtectedRoute viewModules={['orders']}><OrderHub /></ProtectedRoute>} />
             <Route path="/order/wo/:id" element={<ProtectedRoute viewModules={['orders']}><WoDetail /></ProtectedRoute>} />
             {/* Sprint 37: Production Schedule (bdt-scheduler-service board, ADR-0015) */}
