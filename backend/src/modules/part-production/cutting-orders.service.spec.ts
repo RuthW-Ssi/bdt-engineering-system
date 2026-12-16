@@ -106,7 +106,14 @@ function build() {
       }
     }),
   }
-  return { s, prisma, svc: new CuttingOrdersService(prisma as any) }
+  // capability gate (S30-CAP): no machine config → no check, as P1 — the real gate has its own spec
+  const PLAN = { technology: 'PLASMA', technology_raw: 'Plasma [PlainCuttingUnit]', context: 'PLAN', machine_required: true, max_part_length_mm: 1500, ready: 0, total: 1, items: [{ machine_id: 3, verdict: 'WARN', ready: false, reasons: [] }] }
+  const capability = {
+    gateIssue: jest.fn(async (_args: any, _db?: any) => ({ machine_id: null, decision: null, override_reason: null }) as any),
+    machinesForJob: jest.fn(async (_job: any, _user: any, _ctx?: string) => ({ ...PLAN, can_override: false })),
+    readinessByTechnology: jest.fn(async (techs: string[]) => Object.fromEntries(techs.map(t => [t, { ready: 0, total: 1 }]))),
+  }
+  return { s, prisma, capability, svc: new CuttingOrdersService(prisma as any, capability as any) }
 }
 
 const NESTING = {
@@ -244,6 +251,36 @@ describe('CuttingOrdersService', () => {
       const d = await svc.detail(45)
       expect(d.planned_remnants).toEqual([{ length_mm: 2000, width_mm: 1524 }])
     })
+    it('capability_plan (PLAN context, no can_override) while DRAFT / RESERVED; null once ISSUED', async () => {
+      const { s, svc, capability } = seed()
+      ;(svc.detail as jest.Mock).mockRestore()
+      s.nestings[0].technology = 'Plasma [PlainCuttingUnit]'
+      const d = await svc.detail(45)
+      expect(capability.machinesForJob).toHaveBeenCalledWith({ nesting_id: 10, technology: 'Plasma [PlainCuttingUnit]', thick_mm: 12 }, null, 'PLAN')
+      expect(d.capability_plan).toMatchObject({ context: 'PLAN', ready: 0, total: 1 })
+      expect(d.capability_plan).not.toHaveProperty('can_override')
+      s.cos[0].status = 'ISSUED'
+      expect((await svc.detail(45)).capability_plan).toBeNull()
+    })
+    it('list: capability_by_technology once per distinct technology on the page + capability_technology per row', async () => {
+      const { svc, capability, prisma } = seed()
+      const row = (id: number, technology: string | null) => ({ id, nesting: { technology }, plate: null })
+      Object.assign(prisma.pp_cutting_order, {
+        count: jest.fn(async () => 3),
+        findMany: jest.fn(async () => [row(1, 'Plasma [PlainCuttingUnit]'), row(2, 'Plasma [PlainCuttingUnit]'), row(3, 'Gas [PlainCuttingUnit]'), row(4, 'Laser')]),
+      })
+      const r = await svc.list({})
+      expect(capability.readinessByTechnology).toHaveBeenCalledTimes(1)
+      expect(r.capability_by_technology).toEqual({ PLASMA: { ready: 0, total: 1 }, GAS: { ready: 0, total: 1 } })
+      expect(r.items.map((i: Row) => i.capability_technology)).toEqual(['PLASMA', 'PLASMA', 'GAS', null])
+    })
+    it('reserve answers with the detail, so it carries capability_plan', async () => {
+      const { svc } = seed()
+      ;(svc.detail as jest.Mock).mockRestore()
+      const r = await svc.reserve(7, 45, { plate_id: 2 })
+      expect(r.status).toBe('RESERVED')
+      expect(r.capability_plan).toMatchObject({ ready: 0, total: 1 })
+    })
   })
 
   describe('release / issue', () => {
@@ -272,6 +309,68 @@ describe('CuttingOrdersService', () => {
       await expect(seed().svc.release(7, 45)).rejects.toBeInstanceOf(ConflictException)
       await expect(seed('CUT', 'CONSUMED').svc.release(7, 45)).rejects.toBeInstanceOf(ConflictException)
       await expect(seed().svc.issue(7, 45)).rejects.toBeInstanceOf(ConflictException)
+    })
+  })
+
+  describe('capability gate (S30-CAP)', () => {
+    const BLOCKED = { verdict: 'BLOCK', mode: 'ENFORCE', reasons: [{ code: 'NO_QUICK_TODAY', severity: 'BLOCK', message: 'x' }] }
+    it('passes nesting technology / thickness and the body to the gate; no machine → CO row untouched by capability', async () => {
+      const { s, svc, capability } = seed('RESERVED', 'RESERVED')
+      s.nestings[0].technology = 'Plasma [PlainCuttingUnit]'
+      const r = await svc.issue(7, 45, {}, { sub: 7, role: 'BTE' })
+      expect(capability.gateIssue).toHaveBeenCalledWith(expect.objectContaining({ nesting_id: 10, technology: 'Plasma [PlainCuttingUnit]', thick_mm: 12, machine_id: null, override_reason: null }), expect.anything())
+      expect(s.cos[0].machine_id).toBeUndefined()
+      expect(s.cos[0].qc_100).toBeUndefined()
+      expect(r.capability).toBeNull()
+    })
+    it('the gate runs inside the issue transaction after the status claim; a BLOCK rolls it back (CO stays RESERVED)', async () => {
+      const { s, svc, capability, prisma } = seed('RESERVED', 'RESERVED')
+      let seen: Row = {}
+      capability.gateIssue.mockImplementationOnce(async (_args: any, db: any) => {
+        seen = { status: s.cos[0].status, inTx: db !== undefined && db !== prisma }
+        throw new ConflictException({ code: 'CAPABILITY_BLOCK' })
+      })
+      await expect(svc.issue(7, 45, { machine_id: 3 })).rejects.toBeInstanceOf(ConflictException)
+      expect(seen).toEqual({ status: 'ISSUED', inTx: true }) // claimed first, decided with the transaction client
+      expect(prisma.$transaction).toHaveBeenCalledTimes(1)
+      expect(s.cos[0].status).toBe('RESERVED')
+      expect(s.cos[0].issued_uid).toBeUndefined()
+      expect(s.plates[0].status).toBe('RESERVED')
+      expect(s.history).toHaveLength(0)
+      expect(s.moves).toHaveLength(0)
+    })
+    it('a concurrent issue that lost the claim never reaches the gate', async () => {
+      const { s, svc, capability } = seed('RESERVED', 'RESERVED')
+      s.cos[0].plate_id = 99 // someone released / re-reserved it between the read and the claim
+      ;(svc as any).prisma.pp_cutting_order.findUnique = jest.fn(async () => ({ id: 45, status: 'RESERVED', plate_id: 1, nesting_id: 10, plate: { location: 'WH/Plate' }, nesting: { technology: null, thick_mm: 12 } }))
+      await expect(svc.issue(7, 45, { machine_id: 3 })).rejects.toBeInstanceOf(ConflictException)
+      expect(capability.gateIssue).not.toHaveBeenCalled()
+    })
+    it('override: machine + reason + qc_100 stored with history; release clears them; qc100-done once', async () => {
+      const { s, svc, capability } = seed('RESERVED', 'RESERVED')
+      capability.gateIssue.mockResolvedValueOnce({ machine_id: 3, decision: BLOCKED, override_reason: 'urgent, QC checks all parts' } as any)
+      const r = await svc.issue(7, 45, { machine_id: 3, capability_override_reason: 'urgent, QC checks all parts' })
+      expect(s.cos[0]).toMatchObject({ status: 'ISSUED', machine_id: 3, capability_override_reason: 'urgent, QC checks all parts', capability_override_uid: 7, qc_100: true })
+      expect(s.history.map((x: Row) => x.field)).toEqual(['status', 'status', 'location', 'machine_id', 'capability_override', 'qc_100'])
+      expect(r.capability).toMatchObject({ machine_id: 3, verdict: 'BLOCK', overridden: true })
+      s.cos[0].qc_100_done_at = null
+      await svc.qc100Done(9, 45)
+      expect(s.cos[0]).toMatchObject({ qc_100_done_uid: 9 })
+      await expect(svc.qc100Done(9, 45)).rejects.toBeInstanceOf(ConflictException)
+      await svc.release(7, 45)
+      expect(s.cos[0]).toMatchObject({ status: 'DRAFT', machine_id: null, capability_override_reason: null, capability_override_uid: null, qc_100: false, qc_100_done_at: null })
+    })
+    it('WARN: machine stored, no qc_100, warnings returned', async () => {
+      const { s, svc, capability } = seed('RESERVED', 'RESERVED')
+      capability.gateIssue.mockResolvedValueOnce({ machine_id: 3, decision: { ...BLOCKED, verdict: 'WARN' }, override_reason: null } as any)
+      const r = await svc.issue(7, 45, { machine_id: 3 })
+      expect(s.cos[0].machine_id).toBe(3)
+      expect(s.cos[0].qc_100).toBeUndefined()
+      expect(r.capability).toMatchObject({ verdict: 'WARN', overridden: false })
+    })
+    it('qc100-done on an order without 100% QC → 409', async () => {
+      const { svc } = seed('ISSUED', 'ISSUED')
+      await expect(svc.qc100Done(9, 45)).rejects.toBeInstanceOf(ConflictException)
     })
   })
 

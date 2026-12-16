@@ -1,5 +1,5 @@
-import { ArrayMaxSize, ArrayMinSize, IsArray, IsBoolean, IsIn, IsInt, IsNumber, IsOptional, IsString, Max, MaxLength, Min, ValidateNested } from 'class-validator'
-import { Type } from 'class-transformer'
+import { ArrayMaxSize, ArrayMinSize, IsArray, IsBoolean, IsIn, IsInt, IsNumber, IsOptional, IsString, Max, MaxLength, Min, MinLength, ValidateNested } from 'class-validator'
+import { Transform, Type } from 'class-transformer'
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger'
 import { CO_STATUSES } from '../co-rules'
 
@@ -36,4 +36,14 @@ export class CutCuttingOrderDto {
   remnants?: RemnantSizeDto[]
 
   @ApiPropertyOptional({ description: 'true = no remnant at all' }) @IsOptional() @IsBoolean() no_remnant?: boolean
+}
+
+/** CNC capability check (S30-CAP): the cutter, and the override reason when its check BLOCKs (machine-capability:delete). */
+export class IssueCuttingOrderDto {
+  @ApiPropertyOptional({ description: 'equipment_resource id of the cutter; required when an ENFORCE machine supports the nesting technology' })
+  @IsOptional() @Type(() => Number) @IsInt() @Min(1) machine_id?: number
+
+  @ApiPropertyOptional({ description: '≥ 10 characters (trimmed); only used when the capability check BLOCKs — sets 100% QC on the order' })
+  @IsOptional() @Transform(({ value }) => (typeof value === 'string' ? value.trim() : value)) @IsString() @MinLength(10) @MaxLength(200)
+  capability_override_reason?: string
 }

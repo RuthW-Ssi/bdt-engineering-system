@@ -58,6 +58,12 @@ export function PartTagScan() {
         ) : <div className="text-amber-800">Not matched to a BOM kit: {t.kit.reason_text}</div>}
       </section>
 
+      {t.co.qc_100 && (
+        <div role="alert" className={`rounded border p-3 text-base font-semibold ${t.co.qc_100_done_at ? 'border-green-300 bg-green-50 text-green-800' : 'border-red-300 bg-red-50 text-red-800'}`}>
+          {t.co.qc_100_done_at ? 'QC 100% done for this plate' : 'QC 100%: every part of this plate must be checked'}
+        </div>
+      )}
+
       {notCut && <div role="alert" className="rounded border border-amber-300 bg-amber-50 p-3 text-base text-amber-900">The cutting order is not cut yet, so parts cannot be sorted.</div>}
 
       <label className="block text-base">
