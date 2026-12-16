@@ -14,6 +14,7 @@ import { JwtPayload } from '../auth/auth.service'
 import { CostsService } from './costs.service'
 import { MaterialProgressImportDto } from './dto/material-progress-import.dto'
 import { OracleBudgetImportDto } from './dto/oracle-budget-import.dto'
+import { CostCenterImportDto } from './dto/cost-center-import.dto'
 import { UploadCostImportDto } from './dto/upload-cost-import.dto'
 import { CreateAliasDto, ProjectCostQueryDto } from './dto/output.dto'
 import { FreezeV1Dto, UnfreezeV1Dto, VersionsQueryDto } from './dto/versions.dto'
@@ -113,6 +114,21 @@ export class CostsController {
     if (!file) throw new BadRequestException('file is required')
     if (!/\.xls[xm]$/i.test(file.originalname)) throw new BadRequestException('รับเฉพาะ .xlsx หรือ .xlsm')
     return this.svc.stageOracleBudget(file, dto.project_code, user.sub)
+  }
+
+  @Post('cost-center-imports')
+  @RequiresPermission('costs', 'create')
+  @ApiOperation({ summary: 'Upload an Oracle budget-control workbook at cost-center scope (e.g. 811 Bangpakong) → STAGED CCENTER batch (budget / PR / PO / GL per account, aggregated)' })
+  @ApiConsumes('multipart/form-data')
+  @UseInterceptors(FileInterceptor('file', { storage: memoryStorage(), limits: { fileSize: MAX_SIZE } }))
+  uploadCostCenter(
+    @Body() dto: CostCenterImportDto,
+    @CurrentUser() user: JwtPayload,
+    @UploadedFile() file?: { originalname: string; buffer: Buffer },
+  ) {
+    if (!file) throw new BadRequestException('file is required')
+    if (!/\.xls[xm]$/i.test(file.originalname)) throw new BadRequestException('รับเฉพาะ .xlsx หรือ .xlsm')
+    return this.svc.stageCostCenter(file, dto.cost_center, user.sub)
   }
 
   @Get('aliases')
