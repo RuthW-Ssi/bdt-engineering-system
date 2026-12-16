@@ -45,6 +45,9 @@ import { CuttingOrderDetail } from './pages/CuttingOrderDetail'
 import { PartTagPrint } from './pages/PartTagPrint'
 import { KitStatus } from './pages/KitStatus'
 import { PartTagScan } from './pages/PartTagScan'
+import { KitIssueDetail } from './pages/KitIssueDetail'
+import { BuildUpBoard } from './pages/BuildUpBoard'
+import { BuPieceScan } from './pages/BuPieceScan'
 import { BimViewer } from './pages/BimViewer'
 import { DrawingList } from './pages/DrawingList'
 import { UsersPage } from './pages/UsersPage'
@@ -110,6 +113,9 @@ export default function App() {
               viewport gates (DesktopViewportGate would bounce a phone to /m/projects) and outside the Sidebar
               shell; login still required, `next` brings the user back here after sign-in. */}
           <Route path="/part-production/tags/:id" element={<ProtectedRoute viewModules={['part-production']}><PartTagScan /></ProtectedRoute>} />
+          {/* P2: BU piece QR and Kit-FIT label QR open on a phone too — same placement as the tag route. */}
+          <Route path="/part-production/bu/:id" element={<ProtectedRoute viewModules={['part-production']}><BuPieceScan /></ProtectedRoute>} />
+          <Route path="/part-production/kit-issues/:id" element={<ProtectedRoute viewModules={['part-production']}><KitIssueDetail /></ProtectedRoute>} />
           <Route
             element={
               <ProtectedRoute>
@@ -188,6 +194,7 @@ export default function App() {
             <Route path="/part-production/cutting-orders/:id" element={<ProtectedRoute viewModules={['part-production']}><CuttingOrderDetail /></ProtectedRoute>} />
             <Route path="/part-production/cutting-orders/:id/tags/print" element={<ProtectedRoute viewModules={['part-production']}><PartTagPrint /></ProtectedRoute>} />
             <Route path="/part-production/kits" element={<ProtectedRoute viewModules={['part-production']}><KitStatus /></ProtectedRoute>} />
+            <Route path="/part-production/buildup" element={<ProtectedRoute viewModules={['part-production']}><BuildUpBoard /></ProtectedRoute>} />
           </Route>
         </Routes>
       </BrowserRouter>
