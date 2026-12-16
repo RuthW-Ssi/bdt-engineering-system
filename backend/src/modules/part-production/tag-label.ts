@@ -23,3 +23,9 @@ export function buScanUrl(buPieceId: number, base = process.env.FRONTEND_BASE_UR
 export function kitIssueScanUrl(issueId: number, base = process.env.FRONTEND_BASE_URL || DEFAULT_BASE_URL): string {
   return `${base.replace(/\/+$/, '')}/part-production/kit-issues/${issueId}`
 }
+
+/** Assembly piece label (D8) → scan page by project code + mark + serial, so the printed code alone identifies it. */
+export function pieceScanUrl(projectCode: string, mark: string, serialNo: number, base = process.env.FRONTEND_BASE_URL || DEFAULT_BASE_URL): string {
+  const q = `p=${encodeURIComponent(projectCode)}&m=${encodeURIComponent(mark.trim())}&s=${serialNo}`
+  return `${base.replace(/\/+$/, '')}/part-production/assembly-pieces/scan?${q}`
+}

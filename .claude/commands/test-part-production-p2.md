@@ -135,3 +135,4 @@ WOs of `MO-PPE2EP2`: A, B, D, E on OP-000 (1 set each), F on OP-004, G fit-up OP
 - SYS-PRESHOP / work centers / `RT-PPE2EP2` created by the seed stay (shared infrastructure, only created when missing).
 - Switching between P1 and P2 needs no cleanup: they use different projects, plate numbers (`SC-E2E-*` vs `P2E-*`) and thicknesses.
 - The QR URL base is `FRONTEND_BASE_URL` (defaults to `http://localhost:5173`).
+- S30-ASMQR: a Kit-FIT issue now also creates assembly pieces (`pp_assembly_piece`); the seed deletes them (+ `PP_ASM_PIECE` history). The P2 script still passes unchanged (142/142); `/test-assembly-piece-qr` reuses this seed (re-seed between the two).

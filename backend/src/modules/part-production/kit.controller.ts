@@ -80,7 +80,7 @@ export class KitController {
 
   @Get('cutting-orders/:id/tags/labels')
   @RequiresPermission('part-production', 'view')
-  @ApiOperation({ summary: 'Printable part tag labels of a Cutting Order, QR as PNG data URL' })
+  @ApiOperation({ summary: 'Printable part tag labels of a Cutting Order, QR as PNG data URL', deprecated: true, description: 'Deprecated: parts carry no QR any more (chalk marks); print assembly piece labels via GET assembly-pieces/labels' })
   labels(@Param('id', ParseIntPipe) id: number) {
     return this.svc.labels(id)
   }

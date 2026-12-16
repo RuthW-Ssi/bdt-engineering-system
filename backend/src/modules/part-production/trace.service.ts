@@ -76,6 +76,33 @@ export class TraceService {
     const pieceIds = new Set<number>(issues.flatMap(i => i.lines.map(l => l.bu_piece_id).filter((x): x is number => x != null)))
     const ownPieces = await this.prisma.pp_bu_piece.findMany({ where: { project_id, zone_id }, select: { id: true, assembly_mark: true, kit_issue_id: true } })
     for (const p of ownPieces) if (markKey(p.assembly_mark) === key) pieceIds.add(p.id)
+    const graph = await this.walkBack(issues, pieceIds)
+    return {
+      assembly: { id: asm.id, assembly_mark: asm.assembly_mark, status: asm.status, project_id, zone_id, zone_code: asm.dispatch.zone.code },
+      ...graph,
+    }
+  }
+
+  /** Reverse, scoped to one assembly piece (QR): its Kit-FIT issue + its paired BU piece + that BU piece's Kit-BU issue.
+   *  trace_precision is 'ISSUE' when the Kit-FIT issue covered several sets (BU pairing is by pick order), else 'PIECE'; 'NONE' for a manual piece (no kit issue, nothing to trace). */
+  async byAssemblyPiece(id: number) {
+    const piece = await this.prisma.pp_assembly_piece.findUnique({
+      where: { id },
+      select: { id: true, code: true, serial_no: true, status: true, kit_issue_id: true, bu_piece_id: true, zone_id: true, assembly_mark: true, project_id: true },
+    })
+    if (!piece) throw new NotFoundException(`Assembly piece ${id} not found`)
+    const issues = piece.kit_issue_id != null ? await this.issuesById([piece.kit_issue_id]) : []
+    const graph = await this.walkBack(issues, new Set(piece.bu_piece_id != null ? [piece.bu_piece_id] : []))
+    return {
+      assembly_piece: piece,
+      trace_precision: !issues.length ? ('NONE' as const) : issues[0].sets > 1 ? ('ISSUE' as const) : ('PIECE' as const),
+      ...graph,
+    }
+  }
+
+  /** Shared reverse walk: given kit issues (mutated: the Kit-BU issues of `pieceIds` are appended) and BU piece ids →
+   *  tags → Cutting Orders → plates up the remnant chain → flat graph. */
+  private async walkBack(issues: IssueRow[], pieceIds: Set<number>) {
     const pieceRows = pieceIds.size ? await this.prisma.pp_bu_piece.findMany({ where: { id: { in: [...pieceIds] } }, select: { kit_issue_id: true } }) : []
     const known = new Set(issues.map(i => i.id))
     issues.push(...(await this.issuesById([...new Set(pieceRows.map(p => p.kit_issue_id))].filter(id => !known.has(id)))))
@@ -92,11 +119,7 @@ export class TraceService {
       for (const r of rows) if (r.source_co_id != null) coIds.add(r.source_co_id)
       frontier = rows.map(r => r.parent_plate_id).filter((x): x is number => x != null && !plates.has(x))
     }
-    const graph = await this.graph([...plates.values()], [...coIds], tagIds, issues, [...pieceIds])
-    return {
-      assembly: { id: asm.id, assembly_mark: asm.assembly_mark, status: asm.status, project_id, zone_id, zone_code: asm.dispatch.zone.code },
-      ...graph,
-    }
+    return this.graph([...plates.values()], [...coIds], tagIds, issues, [...pieceIds])
   }
 
   private async issuesById(ids: number[]): Promise<IssueRow[]> {
@@ -107,7 +130,7 @@ export class TraceService {
   /** Flat graph. Lists are sorted by id; ids link them (tag.co_id, co.plate_id, plate.parent_plate_id, issue.lines[],
    *  bu_piece.kit_issue_id, assembly.kit_issue_ids). */
   private async graph(plateRows: PlateRow[], coIds: number[], tagIds: number[], issueRows: IssueRow[], pieceIds: number[]) {
-    const [cos, tags, pieces] = await Promise.all([
+    const [cos, tags, pieces, asmPieces] = await Promise.all([
       coIds.length
         ? this.prisma.pp_cutting_order.findMany({ where: { id: { in: coIds } }, select: { id: true, status: true, plate_id: true, cut_at: true, nesting: { select: { cuttingplan_number: true } } }, orderBy: { id: 'asc' } })
         : [],
@@ -116,6 +139,9 @@ export class TraceService {
         : [],
       pieceIds.length
         ? this.prisma.pp_bu_piece.findMany({ where: { id: { in: pieceIds } }, select: { id: true, status: true, assembly_mark: true, zone_id: true, kit_issue_id: true, location: true, done_at: true }, orderBy: { id: 'asc' } })
+        : [],
+      issueRows.length
+        ? this.prisma.pp_assembly_piece.findMany({ where: { kit_issue_id: { in: issueRows.map(i => i.id) } }, select: { id: true, code: true, serial_no: true, status: true, kit_issue_id: true, bu_piece_id: true, zone_id: true, assembly_mark: true }, orderBy: { id: 'asc' } })
         : [],
     ])
     const issues = [...new Map(issueRows.map(i => [i.id, i])).values()].sort((a, b) => a.id - b.id)
@@ -149,6 +175,7 @@ export class TraceService {
       })),
       bu_pieces: pieces.map(p => ({ id: p.id, code: buPieceCode(p.id), status: p.status, assembly_mark: p.assembly_mark, zone_id: p.zone_id, kit_issue_id: p.kit_issue_id, location: p.location, done_at: p.done_at })),
       assemblies: [...asmMap.values()],
+      assembly_pieces: asmPieces.map(p => ({ id: p.id, code: p.code, serial_no: p.serial_no, status: p.status, kit_issue_id: p.kit_issue_id, bu_piece_id: p.bu_piece_id, zone_id: p.zone_id, assembly_mark: p.assembly_mark })),
     }
   }
 }

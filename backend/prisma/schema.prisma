@@ -104,15 +104,16 @@ model res_users {
   module_permissions user_module_permission[]
 
   // Part Production P1
-  pp_plate_imports_created  pp_plate_import[]  @relation("pp_plate_import_create")
-  pp_plates_created         pp_plate[]         @relation("pp_plate_create")
-  pp_cutting_orders_created pp_cutting_order[] @relation("pp_cutting_order_create")
+  pp_plate_imports_created   pp_plate_import[]   @relation("pp_plate_import_create")
+  pp_plates_created          pp_plate[]          @relation("pp_plate_create")
+  pp_cutting_orders_created  pp_cutting_order[]  @relation("pp_cutting_order_create")
   // Part Production P2
-  pp_locations_created      pp_location[]      @relation("pp_location_create")
-  pp_part_roles_created     pp_part_role[]     @relation("pp_part_role_create")
-  pp_kit_issues_issued      pp_kit_issue[]     @relation("pp_kit_issue_issued")
-  pp_bu_pieces_created      pp_bu_piece[]      @relation("pp_bu_piece_create")
-  pp_stock_moves            pp_stock_move[]    @relation("pp_stock_move_user")
+  pp_locations_created       pp_location[]       @relation("pp_location_create")
+  pp_part_roles_created      pp_part_role[]      @relation("pp_part_role_create")
+  pp_kit_issues_issued       pp_kit_issue[]      @relation("pp_kit_issue_issued")
+  pp_bu_pieces_created       pp_bu_piece[]       @relation("pp_bu_piece_create")
+  pp_assembly_pieces_created pp_assembly_piece[] @relation("pp_assembly_piece_create")
+  pp_stock_moves             pp_stock_move[]     @relation("pp_stock_move_user")
 }
 
 // Sprint 27: per-user, per-module permission — single source of truth for
@@ -370,6 +371,7 @@ model project {
   pp_part_roles           pp_part_role[]
   pp_kit_issues           pp_kit_issue[]
   pp_bu_pieces            pp_bu_piece[]
+  pp_assembly_pieces      pp_assembly_piece[]
   pp_setting              pp_project_setting?
 }
 
@@ -397,16 +399,17 @@ model project_zone {
   // by BOM upload / Work Order creation.
   is_placeholder    Boolean   @default(false)
 
-  products      products[]
-  sub_zones     sub_zone[]
-  cost_lines    cost_line[]
-  dispatches    bom_dispatch[]        @relation("ZoneDispatches")
-  drawings      drawing[]
-  part_mos      manufacturing_order[] @relation("ZonePartMos")
-  cutting_plans cutting_plan_upload[] @relation("ZoneCuttingPlans")
-  pp_part_roles pp_part_role[]
-  pp_kit_issues pp_kit_issue[]
-  pp_bu_pieces  pp_bu_piece[]
+  products           products[]
+  sub_zones          sub_zone[]
+  cost_lines         cost_line[]
+  dispatches         bom_dispatch[]        @relation("ZoneDispatches")
+  drawings           drawing[]
+  part_mos           manufacturing_order[] @relation("ZonePartMos")
+  cutting_plans      cutting_plan_upload[] @relation("ZoneCuttingPlans")
+  pp_part_roles      pp_part_role[]
+  pp_kit_issues      pp_kit_issue[]
+  pp_bu_pieces       pp_bu_piece[]
+  pp_assembly_pieces pp_assembly_piece[]
 
   @@unique([project_id, code])
 }
@@ -3160,8 +3163,9 @@ model pp_kit_issue {
   void_at         DateTime?    @db.Timestamptz
   void_reason     String?      @db.VarChar(200)
 
-  lines     pp_kit_issue_line[]
-  bu_pieces pp_bu_piece[]       @relation("pp_bu_piece_kit_issue") // BU stage: the pieces this issue created
+  lines           pp_kit_issue_line[]
+  bu_pieces       pp_bu_piece[]       @relation("pp_bu_piece_kit_issue") // BU stage: the pieces this issue created
+  assembly_pieces pp_assembly_piece[] // FIT stage: one assembly piece (QR) per set
 
   @@index([project_id, zone_id, assembly_mark, stage])
 }
@@ -3206,8 +3210,9 @@ model pp_bu_piece {
   create_date     DateTime     @default(now()) @db.Timestamptz
   write_date      DateTime     @updatedAt @db.Timestamptz
 
-  fit_lines   pp_kit_issue_line[] @relation("pp_kit_issue_line_bu_piece")
-  stock_moves pp_stock_move[]
+  fit_lines       pp_kit_issue_line[] @relation("pp_kit_issue_line_bu_piece")
+  assembly_pieces pp_assembly_piece[]
+  stock_moves     pp_stock_move[]
 
   @@index([project_id, assembly_mark, status])
   @@index([kit_issue_id])
@@ -3339,4 +3344,39 @@ model mcap_measurement {
   verdict   String    @db.VarChar(8) // PASS | LIMITED | FAIL | INFO
 
   @@unique([test_id, source, metric, sample_no])
+}
+
+// One physical assembly piece with its own QR label (code "Z2-B12/001", printed, never recomputed). Kit-FIT issue of n
+// sets creates n pieces (serial MAX+1 per project + mark key, under PP_KIT_LOCK, never reused); manual generate only for
+// assemblies with no Kit-FIT (kit_issue_id null). ACTIVE | VOID (Kit-FIT void voids its pieces). Plan:
+// part-production/assembly-qr-dev-plan.md §2. CHECKs + partial unique index (one ACTIVE piece per BU piece) in SQL.
+model pp_assembly_piece {
+  id              Int           @id @default(autoincrement())
+  project_id      Int
+  project         project       @relation(fields: [project_id], references: [id], onDelete: Restrict)
+  zone_id         Int
+  zone            project_zone  @relation(fields: [zone_id], references: [id], onDelete: Restrict)
+  assembly_mark   String        @db.VarChar(60) // trimmed, as printed
+  mark_key        String        @db.VarChar(60) // markKey(assembly_mark)
+  serial_no       Int // CHECK > 0
+  code            String        @db.VarChar(70) // immutable
+  bom_assembly_id Int? // soft snapshot, no FK
+  kit_issue_id    Int? // Kit-FIT issue; null = manual
+  kit_issue       pp_kit_issue? @relation(fields: [kit_issue_id], references: [id], onDelete: Restrict)
+  bu_piece_id     Int?
+  bu_piece        pp_bu_piece?  @relation(fields: [bu_piece_id], references: [id], onDelete: Restrict)
+  status          String        @default("ACTIVE") @db.VarChar(8) // ACTIVE | VOID
+  void_uid        Int?
+  void_at         DateTime?     @db.Timestamptz
+  void_reason     String?       @db.VarChar(200)
+  print_count     Int           @default(0)
+  last_print_at   DateTime?     @db.Timestamptz
+  create_uid      Int
+  create_user     res_users     @relation("pp_assembly_piece_create", fields: [create_uid], references: [id])
+  create_date     DateTime      @default(now()) @db.Timestamptz
+  write_date      DateTime      @updatedAt @db.Timestamptz
+
+  @@unique([project_id, mark_key, serial_no])
+  @@index([kit_issue_id])
+  @@index([project_id, zone_id, mark_key, status])
 }
