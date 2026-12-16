@@ -85,4 +85,13 @@ describe('parsePlateWorkbook', () => {
     expect(errors).toEqual([])
     expect(rows).toHaveLength(1)
   })
+
+  it('validLocations: an unknown location is a row error listing the valid codes; known or blank passes', () => {
+    const valid = ['WH/Plate', 'WH/Rack-B']
+    const bad = parsePlateWorkbook(book([row({ 13: 'WH/Nowhere' })]), valid)
+    expect(bad.rows).toEqual([])
+    expect(bad.errors).toEqual([{ row: 2, message: expect.stringContaining('WH/Plate, WH/Rack-B') }])
+    expect(parsePlateWorkbook(book([row({ 13: 'WH/Rack-B' }), row({ 0: 'X2', 13: '' })]), valid).errors).toEqual([])
+    expect(parsePlateWorkbook(book([row({ 13: 'WH/Nowhere' })])).errors).toEqual([]) // no list = no check
+  })
 })

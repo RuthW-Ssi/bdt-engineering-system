@@ -20,6 +20,7 @@ function build() {
     history: [] as Row[],
     nestings: [] as Row[],
     uploads: [] as Row[],
+    moves: [] as Row[],
     seq: 1000,
   }
   const table = (rows: () => Row[]) => ({
@@ -86,7 +87,8 @@ function build() {
     }),
     findMany: jest.fn(async () => []),
   }
-  const tx = { pp_cutting_order, pp_plate, pp_part_tag, cutting_plan_change }
+  const pp_stock_move = { createMany: jest.fn(async ({ data }: any) => { s.moves.push(...data); return { count: data.length } }) }
+  const tx = { pp_cutting_order, pp_plate, pp_part_tag, cutting_plan_change, pp_stock_move }
   const prisma = {
     ...tx,
     cutting_plan_upload: { findUnique: jest.fn(async ({ where }: any) => s.uploads.find(u => u.id === where.id) ?? null) },
@@ -94,12 +96,12 @@ function build() {
       findMany: jest.fn(async ({ where }: any) => s.nestings.filter(n => n.upload_id === where.upload_id && (!where.id || where.id.in.includes(n.id)))),
     },
     $transaction: jest.fn(async (cb: (t: any) => Promise<any>) => {
-      const snap = JSON.stringify({ cos: s.cos, plates: s.plates, tags: s.tags, history: s.history })
+      const snap = JSON.stringify({ cos: s.cos, plates: s.plates, tags: s.tags, history: s.history, moves: s.moves })
       try {
         return await cb(tx)
       } catch (e) {
         const back = JSON.parse(snap)
-        for (const k of ['cos', 'plates', 'tags', 'history'] as const) s[k].splice(0, s[k].length, ...back[k])
+        for (const k of ['cos', 'plates', 'tags', 'history', 'moves'] as const) s[k].splice(0, s[k].length, ...back[k])
         throw e
       }
     }),
@@ -270,6 +272,40 @@ describe('CuttingOrdersService', () => {
       await expect(seed().svc.release(7, 45)).rejects.toBeInstanceOf(ConflictException)
       await expect(seed('CUT', 'CONSUMED').svc.release(7, 45)).rejects.toBeInstanceOf(ConflictException)
       await expect(seed().svc.issue(7, 45)).rejects.toBeInstanceOf(ConflictException)
+    })
+  })
+
+  describe('stock moves (P2)', () => {
+    const mv = (s: Row) => s.moves.map((m: Row) => `${m.reason}:${m.plate_id}:${m.from_location}>${m.to_location}`)
+    it('issue writes WH/Plate → PP/Staging, release from ISSUED writes it back, both with the CO ref', async () => {
+      const { s, svc } = seed('RESERVED', 'RESERVED')
+      await svc.issue(7, 45)
+      expect(mv(s)).toEqual(['ISSUE:1:WH/Plate>PP/Staging'])
+      expect(s.moves[0]).toMatchObject({ item_type: 'PLATE', qty: 1, ref_type: 'PP_CO', ref_id: 45, move_uid: 7 })
+      await svc.release(7, 45)
+      expect(mv(s)).toEqual(['ISSUE:1:WH/Plate>PP/Staging', 'RELEASE:1:PP/Staging>WH/Plate'])
+    })
+    it('release from RESERVED moves nothing (plate never left the warehouse)', async () => {
+      const { s, svc } = seed('RESERVED', 'RESERVED')
+      await svc.release(7, 45)
+      expect(s.moves).toHaveLength(0)
+    })
+    it('cut consumes the plate (to null) and every remnant arrives from outside at WH/Plate', async () => {
+      const { s, svc } = seed('ISSUED', 'ISSUED')
+      s.plates[0].location = 'PP/Staging'
+      await svc.cut(7, 45, { remnants: [{ length_mm: 1000, width_mm: 500 }, { length_mm: 800, width_mm: 300 }] })
+      expect(s.moves.map((m: Row) => `${m.reason}:${m.from_location}>${m.to_location}`)).toEqual(['CUT:PP/Staging>null', 'REMNANT:null>WH/Plate', 'REMNANT:null>WH/Plate'])
+      expect(s.moves.filter((m: Row) => m.reason === 'REMNANT').map((m: Row) => m.plate_id)).toEqual(s.plates.filter((p: Row) => p.source_co_id === 45).map((p: Row) => p.id))
+    })
+    it('a failed state change rolls the moves back; a repeated cut writes no second set', async () => {
+      const { s, prisma, svc } = seed('ISSUED', 'ISSUED')
+      s.plates[0].location = 'PP/Staging'
+      prisma.pp_plate.updateMany.mockResolvedValueOnce({ count: 0 })
+      await expect(svc.cut(7, 45, {})).rejects.toBeInstanceOf(ConflictException)
+      expect(s.moves).toHaveLength(0)
+      await svc.cut(7, 45, { no_remnant: true })
+      await svc.cut(7, 45, { no_remnant: true })
+      expect(mv(s)).toEqual(['CUT:1:PP/Staging>null'])
     })
   })
 

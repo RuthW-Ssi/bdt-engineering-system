@@ -7,6 +7,8 @@ import {
   buildPlateTemplate, DEFAULT_PLATE_LOCATION, parsePlateWorkbook, ParsedPlateRow, PlateRowError,
 } from './plate-import-parser'
 import { PlateListQueryDto } from './dto/plate.dto'
+import { LOCATION_KIND } from './locations'
+import { STOCK_MOVE_REASON, STOCK_REF, StockMoveInput, writeStockMoves } from './stock-moves'
 
 export const plateCode = (id: number) => `BP-${String(id).padStart(6, '0')}`
 const num = (v: unknown) => (v == null ? null : Number(v))
@@ -108,7 +110,9 @@ export class PlatesService {
 
   /** All-or-nothing import. dry_run (or any row error) writes nothing. */
   async importPlates(file: { originalname: string; buffer: Buffer }, dryRun: boolean, uid: number): Promise<PlateImportResult> {
-    const { rows, errors } = parsePlateWorkbook(file.buffer)
+    // Unknown / deactivated location = a row error listing the valid codes (the FK would otherwise surface as a 500).
+    const valid = await this.prisma.pp_location.findMany({ where: { kind: LOCATION_KIND.PLATE_WH, active: true }, orderBy: { code: 'asc' }, select: { code: true } })
+    const { rows, errors } = parsePlateWorkbook(file.buffer, valid.map(l => l.code))
     const empty: PlateImportResult = {
       ok: false, dry_run: dryRun, import_id: null, row_count: rows.length, created_count: 0, updated_count: 0,
       skipped_count: 0, unchanged_count: 0, errors, warnings: [], preview: [],
@@ -157,6 +161,7 @@ export class PlatesService {
           skipped_count: result.skipped_count + result.unchanged_count, create_uid: uid,
         },
       })
+      const moves: StockMoveInput[] = []
       for (const p of plan) {
         if (p.action === 'CREATE') {
           const r = p.r
@@ -170,6 +175,7 @@ export class PlatesService {
               import_id: imp.id, create_uid: uid,
             },
           })
+          moves.push({ plate_id: created.id, from: null, to: r.location ?? DEFAULT_PLATE_LOCATION, reason: STOCK_MOVE_REASON.TRANSFER, ref: { type: STOCK_REF.IMPORT, id: imp.id }, note: 'import', uid })
           await logPpChanges(tx, uid, { entity: PP_ENTITY.PLATE, entityId: created.id, field: 'status', oldValue: null, newValue: `AVAILABLE (import ${imp.id})` })
         } else if (p.action === 'UPDATE') {
           // Conditional on AVAILABLE so a plate reserved between preview and commit is not overwritten.
@@ -178,9 +184,13 @@ export class PlatesService {
             data: { ...updateData(p.r), write_uid: uid, import_id: imp.id },
           })
           if (upd.count === 0) throw new ConflictException(`Plate ${p.r.source_plate_no} changed status during import — retry`)
+          if (p.r.location && p.r.location !== p.cur!.location) {
+            moves.push({ plate_id: p.cur!.id, from: p.cur!.location, to: p.r.location, reason: STOCK_MOVE_REASON.TRANSFER, ref: { type: STOCK_REF.IMPORT, id: imp.id }, note: 'import', uid })
+          }
           await logPpChanges(tx, uid, p.changes.map(c => ({ ...c, entityId: p.cur!.id })))
         }
       }
+      await writeStockMoves(tx, moves)
       return imp.id
     }, { timeout: 120_000, maxWait: 10_000 })
     return { ...result, import_id: importId }

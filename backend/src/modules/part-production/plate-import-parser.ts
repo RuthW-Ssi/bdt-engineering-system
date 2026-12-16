@@ -53,7 +53,8 @@ function toNumber(v: unknown): number | null {
 const round = (n: number, d: number) => Math.round(n * 10 ** d) / 10 ** d
 export const computePlateWeightKg = (thick: number, width: number, length: number) => round(thick * width * length * STEEL_KG_PER_MM3, 3)
 
-export function parsePlateWorkbook(buffer: Buffer): { rows: ParsedPlateRow[]; errors: PlateRowError[] } {
+/** validLocations = active pp_location codes a plate may be imported into; omitted = no location check (pure parse). */
+export function parsePlateWorkbook(buffer: Buffer, validLocations?: readonly string[]): { rows: ParsedPlateRow[]; errors: PlateRowError[] } {
   let sheetRows: unknown[][]
   try {
     const wb = XLSX.read(buffer, { type: 'buffer', cellDates: true, sheetRows: MAX_PLATE_ROWS + 20 })
@@ -90,6 +91,10 @@ export function parsePlateWorkbook(buffer: Buffer): { rows: ParsedPlateRow[]; er
     for (const k of ['source_plate_no', 'grade']) if (!text[k]) errs.push(`${k} ต้องไม่ว่าง`)
     // Plate numbers are stored upper-case: the DB lookup and the unique index are case-sensitive.
     text.source_plate_no = text.source_plate_no.toUpperCase()
+
+    if (validLocations && text.location && !validLocations.includes(text.location)) {
+      errs.push(`location "${text.location}" ไม่มีในระบบหรือถูกปิดใช้งาน — ใช้ได้: ${validLocations.join(', ') || '(ไม่มี)'}`)
+    }
 
     const sourceType = str(cell(r, 'source_type')).toUpperCase()
     if (!sourceType) errs.push('source_type ต้องไม่ว่าง')

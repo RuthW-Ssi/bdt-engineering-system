@@ -2,6 +2,7 @@ import { BadRequestException, ConflictException, Injectable, NotFoundException }
 import { Prisma } from '@prisma/client'
 import { PrismaService } from '../../prisma/prisma.service'
 import { logPpChanges, PP_ENTITY, PpChange } from './pp-history'
+import { STOCK_MOVE_REASON, STOCK_REF, StockMoveInput, writeStockMoves } from './stock-moves'
 import {
   CO_STATUS, coCode, defaultRemnants, fitCheck, LOCATION, PLATE_STATUS, plateCode, plateWeightKg, remnantSizeError,
   reserveDecision, RemnantSize, tagQty, THICK_TOL_MM, transitionError,
@@ -207,7 +208,10 @@ export class CuttingOrdersService {
         { entity: PP_ENTITY.CO, entityId: id, field: 'plate_id', oldValue: plateId, newValue: null },
         { entity: PP_ENTITY.PLATE, entityId: plateId, field: 'status', oldValue: plateFrom, newValue: PLATE_STATUS.AVAILABLE },
       ]
-      if (co.plate && co.plate.location !== LOCATION.WAREHOUSE) changes.push({ entity: PP_ENTITY.PLATE, entityId: plateId, field: 'location', oldValue: co.plate.location, newValue: LOCATION.WAREHOUSE })
+      if (co.plate && co.plate.location !== LOCATION.WAREHOUSE) {
+        changes.push({ entity: PP_ENTITY.PLATE, entityId: plateId, field: 'location', oldValue: co.plate.location, newValue: LOCATION.WAREHOUSE })
+        await writeStockMoves(tx, { plate_id: plateId, from: co.plate.location, to: LOCATION.WAREHOUSE, reason: STOCK_MOVE_REASON.RELEASE, ref: { type: STOCK_REF.CO, id }, uid })
+      }
       await logPpChanges(tx, uid, changes)
     })
     return this.detail(id)
@@ -225,6 +229,9 @@ export class CuttingOrdersService {
       if (c.count === 0) throw new ConflictException(`${coCode(id)} was just changed by someone else`)
       const p = await tx.pp_plate.updateMany({ where: { id: plateId, status: PLATE_STATUS.RESERVED }, data: { status: PLATE_STATUS.ISSUED, location: LOCATION.STAGING, write_uid: uid } })
       if (p.count === 0) throw new ConflictException(`Plate ${plateCode(plateId)} is not RESERVED any more`)
+      if (co.plate?.location !== LOCATION.STAGING) {
+        await writeStockMoves(tx, { plate_id: plateId, from: co.plate?.location ?? null, to: LOCATION.STAGING, reason: STOCK_MOVE_REASON.ISSUE, ref: { type: STOCK_REF.CO, id }, uid })
+      }
       await logPpChanges(tx, uid, [
         { entity: PP_ENTITY.CO, entityId: id, field: 'status', oldValue: CO_STATUS.RESERVED, newValue: CO_STATUS.ISSUED },
         { entity: PP_ENTITY.PLATE, entityId: plateId, field: 'status', oldValue: PLATE_STATUS.RESERVED, newValue: PLATE_STATUS.ISSUED },
@@ -265,6 +272,7 @@ export class CuttingOrdersService {
         { entity: PP_ENTITY.CO, entityId: id, field: 'status', oldValue: CO_STATUS.ISSUED, newValue: CO_STATUS.CUT },
         { entity: PP_ENTITY.PLATE, entityId: plate.id, field: 'status', oldValue: PLATE_STATUS.ISSUED, newValue: PLATE_STATUS.CONSUMED },
       ]
+      const moves: StockMoveInput[] = [{ plate_id: plate.id, from: plate.location, to: null, reason: STOCK_MOVE_REASON.CUT, ref: { type: STOCK_REF.CO, id }, uid }]
       const thick = Number(plate.thick_mm)
       for (const r of sizes) {
         const rem = await tx.pp_plate.create({
@@ -280,9 +288,11 @@ export class CuttingOrdersService {
           },
           select: { id: true },
         })
+        moves.push({ plate_id: rem.id, from: null, to: LOCATION.WAREHOUSE, reason: STOCK_MOVE_REASON.REMNANT, ref: { type: STOCK_REF.CO, id }, note: `remnant of ${plateCode(plate.id)}`, uid })
         changes.push({ entity: PP_ENTITY.PLATE, entityId: rem.id, field: 'created', newValue: `REMNANT ${r.width_mm} x ${r.length_mm} of ${plateCode(plate.id)} (${coCode(id)})` })
       }
       if (dto.remnants || dto.no_remnant) changes.push({ entity: PP_ENTITY.CO, entityId: id, field: 'remnants', newValue: dto.no_remnant ? 'none' : sizes })
+      await writeStockMoves(tx, moves)
       await logPpChanges(tx, uid, changes)
       return true
     })
