@@ -21,7 +21,7 @@ const ln = (o: { src: string; no?: string; acct?: string; act?: string; item?: s
 const parse = (rows: unknown[][], code = '0X225') => parseOracleBudget(book(rows), code)
 
 describe('parseOracleBudget', () => {
-  it('element = account code; sub_code 56521 SHP/ACC by BDTA item prefix, 67212/67213 BIF/BOF by description', () => {
+  it('element = account code; sub_code 56521 ACC by BDTA item prefix (no hint → null + one grouped warning), 67212/67213 BIF/BOF by description', () => {
     const r = parse([
       ln({ src: PO, acct: '56515', amt: 1 }),
       ln({ src: PO, acct: '56521', item: 'BDTH000740', amt: 2 }),
@@ -52,7 +52,14 @@ describe('parseOracleBudget', () => {
       '66122', '66903', '62201', '69324', '67299', '61412', '69337', '62102', '67212', '67213', '99999',
     ])
     expect(r.rows.every(x => x.gl_account === x.element_code)).toBe(true)
-    expect(r.rows.map(x => x.sub_code ?? '').join(',')).toBe(',SHP,ACC,,,,,,,,,,,,,,,,,BIF,BOF,')
+    expect(r.warnings.filter(w => w.includes('56521'))).toHaveLength(1)
+    expect(r.warnings.find(w => w.includes('56521'))).toContain('1 แถว')
+    expect(r.rows.map(x => x.sub_code ?? '').join(',')).toBe(',,ACC,,,,,,,,,,,,,,,,,BIF,BOF,')
+  })
+
+  it('Account Code is normalised (ACC. prefix / blanks) before the element lookup', () => {
+    const r = parse([ln({ src: PO, acct: 'ACC.56524', amt: 4 }), ln({ src: PO, acct: ' acc.56515 ', amt: 5 })])
+    expect(r.rows.map(x => [x.element_code, x.gl_account])).toEqual([['56524', '56524'], ['56515', '56515']])
   })
 
   it('PO and PR lines carry doc type, source_doc, dates, remark, qty/unit; negatives kept', () => {
@@ -158,7 +165,7 @@ maybe(REAL)('parseOracleBudget — real 0X225 export', () => {
     expect(r.rows).toHaveLength(213)
     // Old element totals (oracle-commitments-plan.md) re-expressed through account (+ sub) → old group.
     const OLD: Record<string, string> = {
-      '56515': 'MAT-PLT', '56521/SHP': 'MAT-STL', '56521/ACC': 'MAT-SEC', '56524': 'MAT-STL', '56523': 'MAT-PNT', '56130': 'MAT-CON',
+      '56515': 'MAT-PLT', '56521/null': 'MAT-STL', '56521/ACC': 'MAT-SEC', '56524': 'MAT-STL', '56523': 'MAT-PNT', '56130': 'MAT-CON',
       '56170': 'MCH-ENR', '67212': 'SUB-FAB', '67210': 'SUB-FAB', '67213': 'SUB-PNT', '67216': 'ERC-LAB', '66122': 'LOG-TRN',
       '66903': 'LOG-TRN', '62201': 'PRJ-INS', '69324': 'PRJ-INS', '67299': 'ENG-DES', '61412': 'PRJ-MGT', '69337': 'PRJ-MGT',
     }

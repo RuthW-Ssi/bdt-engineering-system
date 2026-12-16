@@ -110,6 +110,8 @@ export function parseMaterialProgress(
   let group: Group | null = null
   const groups: Group[] = []
   let shape = false
+  let noSub = 0
+  let firstNoSub: number | undefined
 
   for (let i = headerIdx < 0 ? 0 : headerIdx + 1; i < grid.length; i++) {
     const r = grid[i] ?? []
@@ -154,13 +156,15 @@ export function parseMaterialProgress(
     group.sum += amt.value
     group.lines++
     const plate = shape && /^PL/i.test(description)
+    const subOf = plate ? null : fixedSub ?? subCodeOf(element, { description })
+    if (!plate && element === '56521' && !subOf) { noSub++; firstNoSub ??= excelRow }
     const account = plate ? PLATE_ACCOUNT : element
     rows.push({
       row: excelRow,
       period,
       project_code: code,
       element_code: account,
-      sub_code: plate ? null : fixedSub ?? subCodeOf(account, { description }),
+      sub_code: subOf,
       description: description.slice(0, 255) || null,
       qty: null,
       uom: null,
@@ -191,6 +195,7 @@ export function parseMaterialProgress(
     }
   }
 
+  if (noSub) warnings.push(`แถว ${firstNoSub}: บัญชี 56521 จากหมวด (ACC.56521) ${noSub} แถวไม่มีตัวบ่งชี้ SHP/ACC — เก็บ sub_code ว่าง`)
   if (!rows.length) errors.push({ row: 0, message: 'ไม่พบยอด ACTUAL ในไฟล์' })
   return { rows, errors, warnings }
 }

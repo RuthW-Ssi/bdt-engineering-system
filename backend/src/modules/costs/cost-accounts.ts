@@ -1,6 +1,6 @@
 // Cost element = GL account (plan: costing/plan/account-elements-plan.md). Pure helpers shared by the importers.
 //   normaliseAccount  'ACC.56521' / ' acc.56521 ' → '56521'; blank → null
-//   subCodeOf         optional split inside an account: 56521 SHP / ACC, 67212 · 67213 BIF / BOF
+//   subCodeOf         optional split inside an account: 56521 SHP / ACC (null without a hint), 67212 · 67213 BIF / BOF
 //   RETIRED_ACCOUNT   old element code → the account it became (same map as the data migration's fallback)
 
 export function normaliseAccount(v: unknown): string | null {
@@ -19,7 +19,10 @@ export interface SubHints { legacyCode?: string | null; itemCode?: string | null
 export function subCodeOf(account: string | null | undefined, hints: SubHints = {}): string | null {
   const acct = normaliseAccount(account)
   if (acct === '56521') {
-    return hints.legacyCode?.toUpperCase() === 'MAT-SEC' || /^BDTA/i.test(hints.itemCode ?? '') ? 'ACC' : 'SHP'
+    // No hint (no old code MAT-SEC/MAT-STL, no BDTA item prefix) → null: do not guess SHP.
+    if (hints.legacyCode?.toUpperCase() === 'MAT-SEC' || /^BDTA/i.test(hints.itemCode ?? '')) return 'ACC'
+    if (hints.legacyCode?.toUpperCase() === 'MAT-STL') return 'SHP'
+    return null
   }
   if (acct === '67212' || acct === '67213') {
     const d = hints.description ?? ''

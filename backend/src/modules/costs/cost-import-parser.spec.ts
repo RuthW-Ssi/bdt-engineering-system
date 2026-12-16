@@ -84,7 +84,7 @@ describe('parseCostWorkbook', () => {
   })
 
   it('account element: sub_code validated, auto sub from account rules, gl_account stored as plain digits', () => {
-    const { rows, errors } = parseCostWorkbook(book([
+    const { rows, errors, warnings } = parseCostWorkbook(book([
       HEADER_SUB,
       ['2026-11', '0X202', '56521', 'acc', 'ACC.56521', 'bolt', 10],
       ['2026-11', '0X202', '56521', '', '', 'H-beam', 20],
@@ -95,8 +95,10 @@ describe('parseCostWorkbook', () => {
     ]), lookups)
     expect(errors).toEqual([])
     expect(rows.map(r => [r.element_id, r.sub_code, r.gl_account])).toEqual([
-      [201, 'ACC', '56521'], [201, 'SHP', '56521'], [203, 'BIF', '67212'], [203, null, '67212'], [202, null, '56515'], [75, null, null],
+      [201, 'ACC', '56521'], [201, null, '56521'], [203, 'BIF', '67212'], [203, null, '67212'], [202, null, '56515'], [75, null, null],
     ])
+    expect(warnings).toHaveLength(1) // 56521 without a sub hint: one grouped warning
+    expect(warnings[0].message).toMatch(/56521 1 แถว/)
   })
 
   it('unknown sub_code and a gl_account that disagrees with the account are row errors', () => {

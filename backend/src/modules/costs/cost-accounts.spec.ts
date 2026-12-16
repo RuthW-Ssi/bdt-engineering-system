@@ -16,11 +16,12 @@ describe('normaliseAccount', () => {
 })
 
 describe('subCodeOf', () => {
-  it('56521: MAT-SEC or BDTA item → ACC, else SHP', () => {
+  it('56521: MAT-SEC or BDTA item → ACC, MAT-STL → SHP, else null', () => {
     expect(subCodeOf('56521', { legacyCode: 'MAT-SEC' })).toBe('ACC')
     expect(subCodeOf('ACC.56521', { itemCode: 'BDTA-00123' })).toBe('ACC')
     expect(subCodeOf('56521', { legacyCode: 'MAT-STL', itemCode: 'H-200' })).toBe('SHP')
-    expect(subCodeOf('56521')).toBe('SHP')
+    expect(subCodeOf('56521')).toBeNull() // no hint → no guess
+    expect(subCodeOf('56521', { itemCode: 'BDTH000740', description: 'H-beam' })).toBeNull()
   })
   it('67212 / 67213: BIF / BOF as a whole word, else null', () => {
     expect(subCodeOf('67212', { description: 'Fabrication Service : Fabrication BIF' })).toBe('BIF')

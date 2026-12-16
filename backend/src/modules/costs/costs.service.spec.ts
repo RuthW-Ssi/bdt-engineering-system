@@ -62,6 +62,12 @@ describe('CostsService.post', () => {
     await expect(new CostsService(old.prisma).post(7, 5)).rejects.toThrow(/MAT-STL/)
     expect(old.createMany).not.toHaveBeenCalled()
   })
+
+  it('refuses a batch staged before the migration (gl_account "ACC.…") and asks to re-stage', async () => {
+    const stale = makePrisma(batchRow({ rows: [{ ...batchRow().rows[0], gl_account: 'ACC.56521' }] }))
+    await expect(new CostsService(stale.prisma).post(7, 5)).rejects.toThrow(/stage ไฟล์ใหม่/)
+    expect(stale.createMany).not.toHaveBeenCalled()
+  })
 })
 
 describe('CostsService.revert', () => {

@@ -2775,6 +2775,17 @@ model cost_element_sub {
   @@unique([element_id, code])
 }
 
+// Rollback safety copy made by migration 20261220100100_costing_account_elements_data. Declared only so
+// `prisma migrate dev` does not generate a DROP for it; @@ignore keeps it out of the client. Keep it until UAT
+// sign-off, then drop it in a dedicated migration (docs/runbooks/costing-account-elements-rollback.md).
+model cost_line_backup_20261220 {
+  id         Int     @id
+  element_id Int
+  gl_account String? @db.VarChar(40)
+
+  @@ignore
+}
+
 // Oracle budget-control export at cost-center scope (CCENTER batch), aggregated per
 // (period, source, account, activity, work center). No vendor / description / document no is stored.
 // Per (cost_center, year) the latest POSTED CCENTER batch counts.

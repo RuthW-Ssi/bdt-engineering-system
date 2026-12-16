@@ -45,6 +45,20 @@ its own rollback SQL is in the header of its `migration.sql`.
 Drop the backup table once the change has been accepted at UAT:
 `DROP TABLE cost_line_backup_20261220;`
 
+> **Warning — keep `cost_line_backup_20261220` until UAT sign-off.** It is declared in `schema.prisma`
+> (`model cost_line_backup_20261220`, `@@ignore`) only so that `prisma migrate dev` does not generate a
+> `DROP TABLE` for it. Do not drop it by hand and do not delete the model first: after sign-off, remove it in
+> **one dedicated later migration** that contains `DROP TABLE "cost_line_backup_20261220";` and removes the
+> model from `schema.prisma` in the same commit. Never fold that drop into another migration.
+
+## Test the migrations
+
+`backend/scripts/test-account-elements-migration.sh` (local only) clones a pre-migration database
+(`BASE_DB`, default `bdt_dev_pre_acc`), loads a production-shaped fixture, applies both migrations and checks
+per-(batch, account) count/sum, the sub_code totals, the backup table and `prisma migrate diff`; a second
+case (`gl_account` `ACC.56599` with no account element) must make the data migration fail and leave no backup
+table.
+
 ## Assign a GL account to a placeholder later
 
 Placeholders (`pending = true`): LAB-DIR, LAB-OT, LAB-OUT, MCH-ENR, MCH-MNT, MCH-DEP, OVH-PLT, MAT-WLD,

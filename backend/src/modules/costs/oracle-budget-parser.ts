@@ -1,6 +1,6 @@
 import * as XLSX from 'xlsx'
 import type { CostRowError, ParsedCostRow } from './cost-import-parser'
-import { subCodeOf } from './cost-accounts'
+import { normaliseAccount, subCodeOf } from './cost-accounts'
 
 // Project costing: read the Oracle "Budget Amount" control export (PR / PO / GL / budget lines per
 // Activity Code = project) and turn open PR + PO lines into PURCHASE commitment rows. Pure function;
@@ -110,6 +110,8 @@ export function parseOracleBudget(
   const activities = new Set<string>()
   let matched = 0
   let personVendors = 0
+  let noSub56521 = 0
+  let firstNoSub: number | undefined
 
   for (let i = headerIdx + 1; i < grid.length; i++) {
     const r = grid[i] ?? []
@@ -136,7 +138,7 @@ export function parseOracleBudget(
       errors.push({ row: excelRow, message: `อ่านยอด Actual Amount "${str(cell(r, 'actual amount'))}" ไม่ได้ — กรุณาแก้ค่าในเซลล์เป็นตัวเลข (ระบบไม่เดาค่าให้)` })
       continue
     }
-    const acct = str(cell(r, 'account code'))
+    const acct = normaliseAccount(str(cell(r, 'account code'))) ?? ''
     const date = toDate(cell(r, 'transaction date'))
     if (!date) {
       errors.push({ row: excelRow, message: 'อ่าน Transaction Date ไม่ได้ — กรุณาแก้ค่าในเซลล์เป็นวันที่' })
@@ -149,12 +151,14 @@ export function parseOracleBudget(
 
     if (kind === 'PO') { summary.po_lines++; summary.po_total += amt } else { summary.pr_lines++; summary.pr_total += amt }
     const description = str(cell(r, 'trans description')).slice(0, 255) || null
+    const sub = subCodeOf(acct, { itemCode: str(cell(r, 'item code')), description })
+    if (acct === '56521' && !sub) { noSub56521++; firstNoSub ??= excelRow }
     rows.push({
       row: excelRow,
       period: date.slice(0, 7),
       project_code: code,
       element_code: acct,
-      sub_code: subCodeOf(acct, { itemCode: str(cell(r, 'item code')), description }),
+      sub_code: sub,
       description,
       qty: typeof qty === 'number' ? qty : null,
       uom: str(cell(r, 'unit')).slice(0, 20) || null,
@@ -186,6 +190,7 @@ export function parseOracleBudget(
   for (const [s, n] of unknownSource) warnings.push(`ข้าม ${n} แถวที่ Source Type ไม่รู้จัก "${s}"`)
   if (summary.gl_skipped) warnings.push(`ข้าม ${summary.gl_skipped} แถว GL (91) — ไม่นับเป็นยอดผูกพัน`)
   if (summary.budget_lines) warnings.push(`ไม่นำเข้าแถว Budget ${summary.budget_lines} แถว (รวม ${fmt(summary.budget_total)}) — งบประมาณใช้ฉบับ V1 เดิม`)
+  if (noSub56521) warnings.push(`บัญชี 56521 ${noSub56521} แถวไม่มีตัวบ่งชี้ SHP/ACC (Item Code ไม่ขึ้นต้น BDTA; แถวแรก ${firstNoSub}) — เก็บ sub_code ว่าง`)
   if (personVendors) warnings.push(`ไม่เก็บชื่อผู้ขาย ${personVendors} รายการ (ไม่ใช่ชื่อบริษัท)`)
   if (summary.as_of) warnings.push(`ข้อมูล Oracle ณ ${summary.as_of}`)
   return { rows, errors, warnings, summary }

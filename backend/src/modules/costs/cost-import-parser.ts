@@ -98,6 +98,7 @@ export function parseCostWorkbook(
   const rows: ParsedCostRow[] = []
   const errors: CostRowError[] = []
   const viaGl = new Map<string, { row: number; n: number }>() // 'MAT-STL→56521' → first row, count
+  const noSub: { n: number; row?: number } = { n: 0 } // 56521 rows with no SHP/ACC hint
   const body = sheetRows.slice(headerIdx + 1)
   if (body.length > MAX_COST_ROWS) errors.push({ row: 0, message: `เกิน ${MAX_COST_ROWS} แถว — แบ่งไฟล์` })
 
@@ -124,6 +125,7 @@ export function parseCostWorkbook(
 
     const r2 = resolveElement(str(get('element_code')).toUpperCase(), str(get('sub_code')).toUpperCase() || null,
       normaliseAccount(get('gl_account')), str(get('description')), lookups, problems)
+    if (r2 && r2.code === '56521' && !r2.sub) { noSub.n++; noSub.row ??= row }
     if (r2?.via) {
       const v = viaGl.get(r2.via) ?? { row, n: 0 }
       v.n++
@@ -166,6 +168,7 @@ export function parseCostWorkbook(
     const [old, acct] = via.split('→')
     return { row: v.row, message: `${old} เลิกใช้แล้ว — ${v.n} แถวนับเป็นบัญชี ${acct} ตาม gl_account (ครั้งหน้าใส่ element_code เป็นเลขบัญชี)` }
   })
+  if (noSub.n) warnings.push({ row: noSub.row!, message: `บัญชี 56521 ${noSub.n} แถวไม่ระบุ sub_code (SHP/ACC) — เก็บ sub_code ว่าง ใส่ sub_code ในไฟล์ถ้าต้องการแยก` })
   return { rows, errors, warnings }
 }
 

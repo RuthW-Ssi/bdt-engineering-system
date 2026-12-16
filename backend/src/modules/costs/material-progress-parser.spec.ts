@@ -73,6 +73,16 @@ describe('parseMaterialProgress', () => {
     expect(r.rows.map(x => [x.element_code, x.sub_code])).toEqual([['67212', 'BIF']])
   })
 
+  it('(ACC.56521) sub-category gives no SHP/ACC hint → sub_code null + one warning', () => {
+    const r = parseMaterialProgress(book([...top(),
+      line({ 1: 'Misc (ACC.56521)', 16: 5 }),
+      line({ 3: 'x', 10: D(2026, 9, 30), 16: 5 }),
+      line({ 3: 'y', 10: D(2026, 9, 30), 16: 6 }),
+    ]), 'Material Progress 0X225.xlsx', '0X225', new Set(['56521']))
+    expect(r.rows.map(x => [x.element_code, x.sub_code])).toEqual([['56521', null], ['56521', null]])
+    expect(r.warnings.filter(w => w.includes('ไม่มีตัวบ่งชี้ SHP/ACC'))).toHaveLength(1)
+  })
+
   it('reads text amounts with a warning, keeps negatives, skips zero', () => {
     const r = parse([
       line({ 0: 'B', 1: 'Steel Accessory', 16: 100 }),

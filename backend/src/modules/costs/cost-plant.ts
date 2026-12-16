@@ -120,9 +120,10 @@ export function plant(input: PlantInput) {
   const kgYtd = sum(ytdMonths, m => m._raw.kg)
   const stdRate = month ? rateAt(input.rates, month) : null
   const missingRate = ytdMonths.filter(m => m._raw.kg > 0 && m._raw.rate == null)
-  const absorbedYtd = hasRates ? sum(ytdMonths, m => m._raw.absorbed ?? 0) : null
+  // Absorbed YTD only when every month with output has a rate — a partial sum would read as an under-absorption.
+  const absorbedYtd = hasRates && !missingRate.length ? sum(ytdMonths, m => m._raw.absorbed ?? 0) : null
   if (!hasRates) notes.push('ยังไม่มีอัตรามาตรฐานโรงงานที่อนุมัติ')
-  else if (missingRate.length) notes.push(`เดือนที่ยังไม่มีอัตรามาตรฐาน (ไม่นับใน absorbed): ${missingRate.map(m => m.period).join(', ')}`)
+  else if (missingRate.length) notes.push(`ไม่คำนวณ absorbed / variance สะสม — เดือนที่มีผลผลิตแต่ยังไม่มีอัตรามาตรฐาน: ${missingRate.map(m => m.period).join(', ')}`)
 
   // By account: budget = whole year, spend = YTD.
   const elById = new Map(input.elements.map(e => [e.id, e]))
@@ -174,7 +175,7 @@ export function plant(input: PlantInput) {
       project_code: p.project_code, name: p.name, basis: basisOfProject.get(p.id) ?? null, basis_kg: round2(kg),
       share_pct: pct(kg, kgYtd),
       direct_used: round2(sum(spend.filter(l => l.project_id === p.id && ytd(l.period)), l => l.amount)),
-      absorbed: hasRates ? round2(absorbed) : null,
+      absorbed: absorbedYtd == null ? null : round2(absorbed),
       charged: round2(sum(ytdMonths, m => chargedAt(m.period, p.id))),
     }
   }).sort((a, b) => b.basis_kg - a.basis_kg || a.project_code.localeCompare(b.project_code))

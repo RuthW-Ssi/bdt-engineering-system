@@ -154,6 +154,10 @@ export class CostsService {
       if (retired.length) {
         throw new BadRequestException(`batch ${id} ใช้ cost element ที่เลิกใช้แล้ว (${retired.map(e => e.code).join(', ')}) — อัปโหลดไฟล์ใหม่`)
       }
+      // Staged before the account migration: gl_account still 'ACC.56521' → posting would break the gl = element code rule.
+      if (rows.some(r => /^\s*ACC\./i.test(r.gl_account ?? ''))) {
+        throw new BadRequestException(`batch ${id} ถูก stage ก่อนปรับระบบเป็นรหัสบัญชี (gl_account ยังเป็น "ACC.…") — กรุณา stage ไฟล์ใหม่อีกครั้งแล้วค่อย post`)
+      }
       await tx.cost_line.createMany({
         data: rows.map(r => ({
           batch_id: id, project_id: r.project_id, zone_id: r.zone_id, element_id: r.element_id, period: r.period,

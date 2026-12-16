@@ -129,6 +129,14 @@ describe('plant (D9)', () => {
     expect(r.notes).not.toContain('ยังไม่มีอัตรามาตรฐานโรงงานที่อนุมัติ')
   })
 
+  it('a month with output but no rate → absorbed / variance YTD are null with a note (no partial sum)', () => {
+    const r = plant({ ...base, rates: [{ value: 12, effective_from: '2026-11-01', effective_to: null }] })
+    expect(r.kpis).toMatchObject({ std_rate: 12, absorbed_ytd: null, absorption_var_ytd: null })
+    expect(r.by_project.every(p => p.absorbed === null)).toBe(true)
+    expect(r.notes.some(n => n.includes('2026-10'))).toBe(true)
+    expect(r.by_month.find(x => x.period === '2026-11')).toMatchObject({ absorbed: 2400 })
+  })
+
   it('no posted batch → zeros and a note', () => {
     const r = plant({ ...base, batch: null, lines: [], asOf: null })
     expect(r.kpis.budget_year).toBe(0)

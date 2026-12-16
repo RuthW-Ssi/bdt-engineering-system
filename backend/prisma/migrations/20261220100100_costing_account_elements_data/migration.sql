@@ -10,7 +10,15 @@
 --                                               6 guard
 
 -- 1 ─ backup
-CREATE TABLE "cost_line_backup_20261220" AS
+-- Explicit columns / PK so schema.prisma can declare it (model cost_line_backup_20261220, @@ignore).
+CREATE TABLE "cost_line_backup_20261220" (
+    "id" INTEGER NOT NULL,
+    "element_id" INTEGER NOT NULL,
+    "gl_account" VARCHAR(40),
+
+    CONSTRAINT "cost_line_backup_20261220_pkey" PRIMARY KEY ("id")
+);
+INSERT INTO "cost_line_backup_20261220" ("id", "element_id", "gl_account")
 SELECT "id", "element_id", "gl_account" FROM "cost_line";
 
 -- Fallback account for lines that carry no gl_account, per old code (sub = fixed sub_code, NULL = from description).
@@ -70,7 +78,7 @@ UPDATE "cost_element" SET "active" = false
 WHERE "code" IN ('MAT-PLT', 'MAT-STL', 'MAT-SEC', 'MAT-PNT', 'MAT-CON', 'SUB-FAB', 'SUB-PNT', 'LOG-TRN',
                  'ERC-LAB', 'ERC-EQP', 'ENG-DES', 'PRJ-INS', 'PRJ-MGT');
 
--- 6 ─ guard
+-- 6 ─ guard (+ NOTICE totals per account / sub_code)
 DO $$
 DECLARE
   bad_totals INT;
@@ -78,6 +86,7 @@ DECLARE
   bad_gl INT;
   rev_before NUMERIC;
   rev_after NUMERIC;
+  r RECORD;
 BEGIN
   SELECT count(*) INTO bad_totals FROM (
     SELECT "batch_id", COALESCE(NULLIF(btrim(l."gl_account"), ''), e."code") AS acct, count(*) AS n, sum(l."amount") AS amt
@@ -105,6 +114,15 @@ BEGIN
   IF rev_before IS DISTINCT FROM rev_after THEN
     RAISE EXCEPTION 'costing account migration: revenue changed % → % — rolled back', rev_before, rev_after;
   END IF;
+
+  -- Totals per (account, sub_code) after re-pointing, for the deploy log (compare with the expected UAT numbers).
+  FOR r IN
+    SELECT "gl_account" AS acct, COALESCE("sub_code", '-') AS sub, count(*) AS n, sum("amount") AS amt
+    FROM "cost_line" WHERE "gl_account" IN ('56521', '67212', '67213')
+    GROUP BY 1, 2 ORDER BY 1, 2
+  LOOP
+    RAISE NOTICE 'costing account migration: % / % : % lines, %', r.acct, r.sub, r.n, r.amt;
+  END LOOP;
 END $$;
 
 DROP TABLE _acc_fallback, _acc_line, _acc_before, _acc_revenue, _acc_move;
