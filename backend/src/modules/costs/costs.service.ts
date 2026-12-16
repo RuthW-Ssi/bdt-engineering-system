@@ -17,6 +17,9 @@ import { parseMaterialProgress } from './material-progress-parser'
 
 interface StagedOutputRow extends OutputRow { project_id: number }
 interface StagedUsageRow extends UsageRow { project_id: number }
+/** Counting rows carry their project and batch (the dashboards read every project at once). */
+export interface CountingOutputLine extends OutputLine { project_id: number; batch_id: number }
+export interface CountingPlate extends PlateLine { project_id: number; batch_id: number }
 
 /** Cost sheet allowance for plate (0X225 cost sheet: yield 0.92 → loss 8 %). Decided at UAT. */
 export const DEFAULT_PLATE_LOSS_PCT = 8
@@ -336,18 +339,20 @@ export class CostsService {
     return { ...batch, total_amount: Number(batch.total_amount), duplicate_of: duplicate, errors: errors.slice(0, 200) }
   }
 
-  /** Plates that count: per plate_id, the latest POSTED USAGE batch. */
-  private async projectPlates(projectId: number): Promise<PlateLine[]> {
+  /** Plates that count: per (project, plate_id), the latest POSTED USAGE batch. No projectId = every project. */
+  async projectPlates(projectId?: number): Promise<CountingPlate[]> {
     const rows = await this.prisma.material_usage.findMany({
-      where: { project_id: projectId, batch: { status: 'POSTED' } },
+      where: { ...(projectId != null ? { project_id: projectId } : {}), batch: { status: 'POSTED' } },
       orderBy: { batch_id: 'desc' },
     })
     const seen = new Set<string>()
-    const out: PlateLine[] = []
+    const out: CountingPlate[] = []
     for (const r of rows) {
-      if (seen.has(r.plate_id)) continue
-      seen.add(r.plate_id)
+      const key = `${r.project_id}|${r.plate_id}`
+      if (seen.has(key)) continue
+      seen.add(key)
       out.push({
+        project_id: r.project_id, batch_id: r.batch_id,
         label: r.label, lot: r.lot, period: r.period, quality: r.quality,
         thickness_mm: r.thickness_mm == null ? null : Number(r.thickness_mm),
         plate_kg: Number(r.plate_kg), gross_kg: Number(r.gross_kg), net_kg: Number(r.net_kg),
@@ -359,7 +364,7 @@ export class CostsService {
 
   /** THB/kg of plate in the project's counting BUDGET batch — the same one the rollup counts (MAT-PLT lines that carry kg). */
   // ponytail: one average price for every grade (stainless 304 is far dearer), upgrade = price per grade/thickness from cost_rate or the cost sheet
-  private async budgetPlatePrice(projectId: number, budgetBatchId: number | null): Promise<number | null> {
+  async budgetPlatePrice(projectId: number, budgetBatchId: number | null): Promise<number | null> {
     if (budgetBatchId == null) return null
     const lines = await this.prisma.cost_line.findMany({
       where: { project_id: projectId, batch_id: budgetBatchId, element: { code: PLATE_ELEMENT } },
@@ -375,27 +380,31 @@ export class CostsService {
     return kg > 0 ? thb / kg : null
   }
 
-  /** Output rows that count: per period, the latest POSTED OUTPUT batch that has rows for the project. */
-  private async projectOutput(projectId: number): Promise<OutputLine[]> {
+  /** Output rows that count: per (project, period), the latest POSTED OUTPUT batch that has rows for it. No projectId = every project. */
+  async projectOutput(projectId?: number): Promise<CountingOutputLine[]> {
     const rows = await this.prisma.production_output.findMany({
-      where: { project_id: projectId, batch: { status: 'POSTED' } },
-      select: { period: true, lot: true, process: true, pcs: true, kg: true, batch: { select: { id: true, posted_at: true } } },
+      where: { ...(projectId != null ? { project_id: projectId } : {}), batch: { status: 'POSTED' } },
+      select: { project_id: true, period: true, lot: true, process: true, pcs: true, kg: true, batch: { select: { id: true, posted_at: true } } },
     })
     const latest = new Map<string, { id: number; t: number }>()
+    const key = (r: { project_id: number; period: string }) => `${r.project_id}|${r.period}`
     for (const r of rows) {
       const t = r.batch.posted_at?.getTime() ?? 0
-      const cur = latest.get(r.period)
-      if (!cur || t > cur.t || (t === cur.t && r.batch.id > cur.id)) latest.set(r.period, { id: r.batch.id, t })
+      const cur = latest.get(key(r))
+      if (!cur || t > cur.t || (t === cur.t && r.batch.id > cur.id)) latest.set(key(r), { id: r.batch.id, t })
     }
     return rows
-      .filter(r => latest.get(r.period)?.id === r.batch.id)
-      .map(r => ({ period: r.period, lot: r.lot, process: r.process, pcs: Number(r.pcs), kg: Number(r.kg) }))
+      .filter(r => latest.get(key(r))?.id === r.batch.id)
+      .map(r => ({
+        project_id: r.project_id, batch_id: r.batch.id,
+        period: r.period, lot: r.lot, process: r.process, pcs: Number(r.pcs), kg: Number(r.kg),
+      }))
   }
 
   // ── Reports ────────────────────────────────────────────────────────────
 
   /** Current V1 row per project (append-only table: highest id wins), for projects matching `where`. */
-  private async currentV1(where: Prisma.cost_versionWhereInput = {}) {
+  async currentV1(where: Prisma.cost_versionWhereInput = {}) {
     const rows = await this.prisma.cost_version.findMany({ where: { code: 'V1', ...where }, orderBy: { id: 'desc' } })
     const ids = [...new Set(rows.map(r => r.project_id))]
     // Rows matching `where` may not be the latest of their project — re-read the latest per project.
@@ -413,7 +422,7 @@ export class CostsService {
     return new Map([...cur].filter(([, v]) => v.status === 'FROZEN' && v.batch_id != null).map(([p, v]) => [p, v.batch_id!]))
   }
 
-  private async postedRollup(projectId?: number) {
+  async postedRollup(projectId?: number) {
     const where: Prisma.cost_lineWhereInput = { batch: { status: 'POSTED' }, ...(projectId ? { project_id: projectId } : {}) }
     const [groups, batches, elements, pinned] = await Promise.all([
       this.prisma.cost_line.groupBy({ by: ['batch_id', 'project_id', 'element_id'], where, _sum: { amount: true } }),
@@ -430,7 +439,7 @@ export class CostsService {
     }
   }
 
-  private async weightKg(projectIds: number[]): Promise<Map<number, number>> {
+  async weightKg(projectIds: number[]): Promise<Map<number, number>> {
     if (!projectIds.length) return new Map()
     const rows = await this.prisma.bom_assembly.findMany({
       where: { status: 'ACTIVE', dispatch: { project_id: { in: projectIds } } },
@@ -446,7 +455,7 @@ export class CostsService {
   }
 
   /** Σ ACTUAL per project / element / period over the posted ACTUAL batches (revenue left out). */
-  private async actualPeriodGroups(batches: BatchInfo[], revenueIds: number[], projectId?: number) {
+  async actualPeriodGroups(batches: BatchInfo[], revenueIds: number[], projectId?: number) {
     const ids = batches.filter(b => b.kind === 'ACTUAL').map(b => b.id)
     if (!ids.length) return []
     const groups = await this.prisma.cost_line.groupBy({
@@ -544,7 +553,7 @@ export class CostsService {
 
   // ── Cost versions: V1 freeze, V3 (BOM plate), V4 vs V1 / V3 ─────────────
 
-  private static budgetBatchOf(counting: Set<number> | undefined, batches: BatchInfo[]): number | null {
+  static budgetBatchOf(counting: Set<number> | undefined, batches: BatchInfo[]): number | null {
     return batches.find(b => b.kind === 'BUDGET' && counting?.has(b.id))?.id ?? null
   }
 
@@ -555,7 +564,7 @@ export class CostsService {
   }
 
   /** ACTIVE plate links of real BOM uploads (placeholder / pre-shop dispatches left out). */
-  private async bomPlate(projectId: number) {
+  async bomPlate(projectId: number) {
     const links = await this.prisma.bom_assembly_part.findMany({
       where: {
         assembly: { status: 'ACTIVE', dispatch: { project_id: projectId, source: 'BOM_UPLOAD' } },

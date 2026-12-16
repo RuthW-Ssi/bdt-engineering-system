@@ -11,6 +11,7 @@ import { ProjectProgress } from './pages/ProjectProgress'
 import { ProjectProgressHistory } from './pages/ProjectProgressHistory'
 import { CostOverview } from './pages/CostOverview'
 import { ProjectCost } from './pages/ProjectCost'
+import { CostDashboards } from './pages/CostDashboards'
 import { ZoneList } from './pages/ZoneList'
 import { RoutingList } from './pages/RoutingList'
 import { RoutingBuilder } from './pages/RoutingBuilder'
@@ -125,6 +126,8 @@ export default function App() {
             <Route path="/projects/:code/progress/history" element={<ProtectedRoute viewModules={['project-tracking']}><ProjectProgressHistory /></ProtectedRoute>} />
             <Route path="/costs" element={<ProtectedRoute viewModules={['costs']}><CostOverview /></ProtectedRoute>} />
             <Route path="/costs/:code" element={<ProtectedRoute viewModules={['costs']}><ProjectCost /></ProtectedRoute>} />
+            <Route path="/dashboards" element={<Navigate to="/dashboards/d1" replace />} />
+            <Route path="/dashboards/:board" element={<ProtectedRoute viewModules={['costs']}><CostDashboards /></ProtectedRoute>} />
             <Route path="/zones" element={<ProtectedRoute viewModules={['project-zones', 'sub-zones']}><ZoneList /></ProtectedRoute>} />
             <Route path="/engineer-products" element={<ProtectedRoute viewModules={['products']}><ProductList /></ProtectedRoute>} />
             <Route path="/engineer-products/:code" element={<ProtectedRoute viewModules={['products']}><ProductDetail /></ProtectedRoute>} />

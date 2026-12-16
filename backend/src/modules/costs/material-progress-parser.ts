@@ -9,7 +9,16 @@ import type { CostRowError, ParsedCostRow } from './cost-import-parser'
 //   sub-category row col0 empty and col1 contains "(ACC.nnnnn)"
 //   other col1-only rows are labels. Detail row = col16 non-empty under a category.
 
-export type MaterialProgressRow = Omit<ParsedCostRow, 'project_id' | 'element_id' | 'zone_id' | 'zone_code'>
+// ponytail: dates + supplier live in batch.rows JSON, only amount-bearing lines; upgrade = purchase_item table when Odoo PR/PO lands
+export interface MaterialProgressExtras {
+  supplier: string | null
+  mor_date: string | null
+  pr_date: string | null
+  po_date: string | null
+  plan_delivery: string | null
+  actual_delivery: string | null
+}
+export type MaterialProgressRow = Omit<ParsedCostRow, 'project_id' | 'element_id' | 'zone_id' | 'zone_code'> & MaterialProgressExtras
 
 // ponytail: fixed map; upgrade = mapping table
 const CATEGORY_ELEMENT: Record<string, string> = { A: 'MAT-STL', B: 'MAT-SEC', C: 'MAT-PNT', D: 'SUB-FAB', E: 'MAT-CON' }
@@ -31,6 +40,18 @@ function toPeriod(v: unknown, warn?: (msg: string) => void): string | null {
     warn?.(`ปี พ.ศ. ${m[3]} ใน "${str(v)}" — แปลงเป็น ค.ศ. ${year}`)
   }
   return `${year}-${m[2].padStart(2, '0')}`
+}
+
+/** 'YYYY-MM-DD' from a Date cell or d/m/yyyy text (Buddhist year → −543); unreadable → null. */
+function toDate(v: unknown): string | null {
+  const p2 = (n: number) => String(n).padStart(2, '0')
+  if (v instanceof Date) return isNaN(v.getTime()) ? null : `${v.getFullYear()}-${p2(v.getMonth() + 1)}-${p2(v.getDate())}`
+  const m = /^(\d{1,2})\/(\d{1,2})\/(\d{4})$/.exec(str(v))
+  if (!m) return null
+  const day = +m[1], month = +m[2]
+  const year = +m[3] >= 2400 ? +m[3] - 543 : +m[3]
+  if (month < 1 || month > 12 || day < 1 || day > new Date(year, month, 0).getDate()) return null
+  return `${year}-${p2(month)}-${p2(day)}`
 }
 
 /** Number, or text such as ' 44,000.00 \n'. `text` flags a text cell; null = unreadable. */
@@ -135,6 +156,12 @@ export function parseMaterialProgress(
       gl_account: gl,
       source_doc: `MP r${excelRow}`,
       remark: str(r[17]) || null,
+      supplier: str(r[13]) || null,
+      mor_date: toDate(r[8]),
+      pr_date: toDate(r[9]),
+      po_date: toDate(r[10]),
+      plan_delivery: toDate(r[11]),
+      actual_delivery: toDate(r[12]),
     })
   }
 

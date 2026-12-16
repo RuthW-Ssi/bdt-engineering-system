@@ -188,4 +188,26 @@ describe('parseMaterialProgress', () => {
     expect(r.rows).toEqual([])
     expect(r.errors).toEqual([{ row: 0, message: 'ไม่พบยอด ACTUAL ในไฟล์' }])
   })
+
+  it('reads supplier and MOR/PR/PO/plan/actual dates as ISO strings', () => {
+    const r = parse([
+      line({ 0: 'A', 1: 'Shape', 16: 100 }),
+      line({ 3: 'H', 8: D(2026, 8, 1), 9: '05/08/2569', 10: D(2026, 8, 10), 11: '1/9/2026', 12: D(2026, 9, 3), 13: '  ACME  Steel ', 16: 100 }),
+    ])
+    expect(r.errors).toEqual([])
+    expect(r.warnings).toEqual([])
+    expect(r.rows[0]).toMatchObject({
+      supplier: 'ACME Steel', mor_date: '2026-08-01', pr_date: '2026-08-05', po_date: '2026-08-10',
+      plan_delivery: '2026-09-01', actual_delivery: '2026-09-03',
+    })
+  })
+
+  it('blank or unreadable dates and supplier become null without a new warning', () => {
+    const r = parse([
+      line({ 0: 'A', 1: 'Shape', 16: 100 }),
+      line({ 3: 'H', 9: 'TBA', 10: D(2026, 8, 10), 11: '31/02/2026', 16: 100 }),
+    ])
+    expect(r.warnings).toEqual([])
+    expect(r.rows[0]).toMatchObject({ supplier: null, mor_date: null, pr_date: null, plan_delivery: null, actual_delivery: null, po_date: '2026-08-10' })
+  })
 })
