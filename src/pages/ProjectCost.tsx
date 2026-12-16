@@ -3,18 +3,9 @@ import { Link, useParams } from 'react-router-dom'
 import { ArrowLeft, Loader2 } from 'lucide-react'
 import { useProjectCost } from '../hooks/useCosts'
 import type { PlateTotals, PlateUsage, ProjectOutput } from '../api/costs'
+import { CoverageBanner, CostKpis, Kpi, LabourCard } from '../components/costs/CostCoverage'
 import { VersionsSection } from '../components/costs/VersionsSection'
-import { KIND_LABEL, STATUS_STYLE, card, fmt2, fmtPct, fmtTHB, td, th, varianceColor } from '../components/costs/costFormat'
-
-function Kpi({ label, value, sub, color }: { label: string; value: string; sub?: string; color?: string }) {
-  return (
-    <div style={{ ...card, minWidth: 160, flex: 1 }}>
-      <div style={{ fontSize: 12, color: '#8E8E8E' }}>{label}</div>
-      <div style={{ fontSize: 20, fontWeight: 700, color: color ?? '#1A1A1A', fontVariantNumeric: 'tabular-nums' }}>{value}</div>
-      {sub && <div style={{ fontSize: 11, color: '#8E8E8E' }}>{sub}</div>}
-    </div>
-  )
-}
+import { KIND_LABEL, STATUS_STYLE, card, fmt2, fmtPct, fmtTHB, td, th, varianceColor, varianceColorFor } from '../components/costs/costFormat'
 
 export function ProjectCost() {
   const { code = '' } = useParams()
@@ -27,7 +18,7 @@ export function ProjectCost() {
 
   const s = data.summary
   const costRows = data.by_element.filter(e => e.category !== 'REVENUE')
-  const total = costRows.reduce((a, e) => ({ estimate: a.estimate + e.estimate, budget: a.budget + e.budget, actual: a.actual + e.actual }), { estimate: 0, budget: 0, actual: 0 })
+  const total = costRows.reduce((a, e) => ({ estimate: a.estimate + e.estimate, budget: a.budget + e.budget, actual: a.actual + e.actual, purchase: a.purchase + e.purchase }), { estimate: 0, budget: 0, actual: 0, purchase: 0 })
   const maxPeriod = Math.max(1, ...data.actual_by_period.map(p => Math.abs(p.actual)))
 
   return (
@@ -40,15 +31,15 @@ export function ProjectCost() {
       </div>
 
       <div style={{ flex: 1, overflowY: 'auto', padding: '16px 24px', background: '#F5F5F5', display: 'grid', gap: 16, alignContent: 'start' }}>
+        <CoverageBanner s={s} />
+        <CostKpis s={s} />
         <div className="flex" style={{ gap: 12, flexWrap: 'wrap' }}>
-          <Kpi label="งบประมาณ" value={fmtTHB(s.budget_cost)} sub={s.budget_thb_per_kg ? `${fmt2(s.budget_thb_per_kg)} บาท/กก.` : undefined} />
-          <Kpi label="ต้นทุนจริง" value={fmtTHB(s.actual_cost)} sub={s.actual_thb_per_kg ? `${fmt2(s.actual_thb_per_kg)} บาท/กก.` : undefined} />
-          <Kpi label="ส่วนต่าง (จริง−งบ)" value={s.budget_cost ? fmtTHB(s.variance) : '–'} sub={`ใช้งบ ${fmtPct(s.budget_used_pct)}`} color={varianceColor(s.variance)} />
-          <Kpi label="กำไร" value={s.margin == null ? '–' : fmtTHB(s.margin)} sub={s.margin == null ? 'ยังไม่มีมูลค่าสัญญา (REV-CTR)' : `${fmtPct(s.margin_pct)} ของ ${fmtTHB(s.contract_value)}`} />
           <Kpi label="น้ำหนัก (BOM)" value={`${fmtTHB(s.weight_kg)} กก.`} />
         </div>
 
         <VersionsSection code={code} planLoss={planLoss} />
+
+        <LabourCard labour={data.labour} />
 
         <div style={{ ...card, padding: 0, overflowX: 'auto' }}>
           <div style={{ fontSize: 14, fontWeight: 600, padding: '12px 16px' }}>ตาม cost element</div>
@@ -56,7 +47,7 @@ export function ProjectCost() {
             <thead>
               <tr>
                 <th style={{ ...th, textAlign: 'left' }}>Element</th>
-                <th style={th}>ประมาณการ</th><th style={th}>งบประมาณ</th><th style={th}>จริง</th><th style={th}>ส่วนต่าง</th>
+                <th style={th}>ประมาณการ</th><th style={th}>งบประมาณ</th><th style={th}>จริง</th><th style={th}>ซื้อแล้ว (PO)</th><th style={th}>ส่วนต่าง</th>
               </tr>
             </thead>
             <tbody>
@@ -70,13 +61,14 @@ export function ProjectCost() {
                   <td style={td}>{fmtTHB(e.estimate)}</td>
                   <td style={td}>{fmtTHB(e.budget)}</td>
                   <td style={td}>{fmtTHB(e.actual)}</td>
-                  <td style={{ ...td, color: varianceColor(e.variance) }}>{fmtTHB(e.variance)}</td>
+                  <td style={td}>{fmtTHB(e.purchase)}</td>
+                  <td style={{ ...td, color: varianceColorFor(e.variance, s.coverage.complete) }}>{fmtTHB(e.variance)}</td>
                 </tr>
               ))}
               <tr style={{ fontWeight: 700 }}>
                 <td style={{ ...td, textAlign: 'left' }}>รวมต้นทุน</td>
-                <td style={td}>{fmtTHB(total.estimate)}</td><td style={td}>{fmtTHB(total.budget)}</td><td style={td}>{fmtTHB(total.actual)}</td>
-                <td style={{ ...td, color: varianceColor(total.actual - total.budget) }}>{fmtTHB(total.actual - total.budget)}</td>
+                <td style={td}>{fmtTHB(total.estimate)}</td><td style={td}>{fmtTHB(total.budget)}</td><td style={td}>{fmtTHB(total.actual)}</td><td style={td}>{fmtTHB(total.purchase)}</td>
+                <td style={{ ...td, color: varianceColorFor(total.actual - total.budget, s.coverage.complete) }}>{fmtTHB(total.actual - total.budget)}</td>
               </tr>
             </tbody>
           </table>

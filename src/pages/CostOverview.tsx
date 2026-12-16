@@ -4,7 +4,7 @@ import { Loader2 } from 'lucide-react'
 import { useProjectCosts } from '../hooks/useCosts'
 import { CostImportPanel } from '../components/costs/CostImportPanel'
 import { RatesPanel } from '../components/costs/RatesPanel'
-import { card, fmt2, fmtPct, fmtTHB, td, th, varianceColor } from '../components/costs/costFormat'
+import { card, coverageLabel, fmt2, fmtPct, fmtTHB, td, th, varianceView } from '../components/costs/costFormat'
 
 // Project costing level 1 (UAP2026 PJ 1.1.12): cost per project + Excel import.
 export function CostOverview() {
@@ -54,14 +54,17 @@ export function CostOverview() {
                     <th style={th}>ต้นทุนจริง</th>
                     <th style={th}>ส่วนต่าง (จริง−งบ)</th>
                     <th style={th}>ใช้งบ</th>
-                    <th style={th}>กำไร</th>
+                    <th style={th}>กำไรตามงบ</th>
+                    <th style={th}>ความครบต้นทุนจริง</th>
                     <th style={th}>น้ำหนัก (กก.)</th>
                     <th style={th}>บาท/กก. งบ</th>
                     <th style={th}>บาท/กก. จริง</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {data.map(p => (
+                  {data.map(p => {
+                    const vv = varianceView(p)
+                    return (
                     <tr key={p.id} onClick={() => navigate(`/costs/${encodeURIComponent(p.project_code)}`)} style={{ cursor: 'pointer' }}>
                       <td style={{ ...td, textAlign: 'left' }}>
                         <span style={{ fontFamily: 'monospace', fontWeight: 700, color: '#C8202A' }}>{p.project_code}</span>
@@ -71,21 +74,23 @@ export function CostOverview() {
                       <td style={td}>{fmtTHB(p.estimate_cost)}</td>
                       <td style={td}>{fmtTHB(p.budget_cost)}</td>
                       <td style={{ ...td, fontWeight: 600 }}>{fmtTHB(p.actual_cost)}</td>
-                      <td style={{ ...td, color: varianceColor(p.variance) }}>{p.budget_cost ? fmtTHB(p.variance) : '–'}</td>
-                      <td style={td}>{fmtPct(p.budget_used_pct)}</td>
-                      <td style={td}>{p.margin == null ? '–' : `${fmtTHB(p.margin)} (${fmtPct(p.margin_pct)})`}</td>
+                      <td style={{ ...td, color: vv.color }}>{p.budget_cost ? fmtTHB(p.variance) : '–'}</td>
+                      <td style={{ ...td, color: vv.caveat ? '#A15C00' : undefined }} title={vv.caveat ?? undefined}>{fmtPct(p.budget_used_pct)}</td>
+                      <td style={td}>{p.budget_margin == null ? '–' : `${fmtTHB(p.budget_margin)} (${fmtPct(p.budget_margin_pct)})`}</td>
+                      <td style={{ ...td, color: p.coverage.complete ? '#555' : '#A15C00' }}>{coverageLabel(p)}</td>
                       <td style={td}>{fmtTHB(p.weight_kg)}</td>
                       <td style={td}>{fmt2(p.budget_thb_per_kg)}</td>
                       <td style={td}>{fmt2(p.actual_thb_per_kg)}</td>
                     </tr>
-                  ))}
+                    )
+                  })}
                 </tbody>
               </table>
             )}
           </div>
         )}
         <div style={{ fontSize: 11, color: '#8E8E8E', marginTop: 10 }}>
-          น้ำหนัก = Σ น้ำหนัก × จำนวน ของ assembly ที่ ACTIVE ใน BOM · กำไร = มูลค่าสัญญา (REV-CTR จากงบ ถ้าไม่มีใช้ประมาณการ) − ต้นทุนจริง · ส่วนต่างสีแดง = เกินงบ
+          น้ำหนัก = Σ น้ำหนัก × จำนวน ของ assembly ที่ ACTIVE ใน BOM · กำไรตามงบ = มูลค่าสัญญา (REV-CTR จากงบ ถ้าไม่มีใช้ประมาณการ) − งบประมาณ V1 เป็นกำไรตามแผน ยังไม่ใช่กำไรจริง · ความครบต้นทุนจริง = จำนวนหมวดที่มีงบและมียอดบัญชี · ครบ = ทุกหมวดที่มีงบมียอดบัญชีอย่างน้อย 1 รายการ (ยังไม่ใช่การปิดต้นทุน) · ส่วนต่างสีแดง = เกินงบ
         </div>
       </div>
     </div>

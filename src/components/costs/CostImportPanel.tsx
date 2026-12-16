@@ -3,6 +3,7 @@ import { Download, Upload, Loader2, CheckCircle2, Undo2 } from 'lucide-react'
 import { toast } from 'sonner'
 import { downloadCostTemplate, type BatchKind, type StagedBatch } from '../../api/costs'
 import { useCostBatches, usePostCostBatch, useRevertCostBatch, useUploadCostFile } from '../../hooks/useCosts'
+import { useAllProjects } from '../../hooks/useProjects'
 import { usePermission } from '../../hooks/usePermission'
 import { useConfirm } from '../ui/ConfirmDialog'
 import { getErrorMessage } from '../../lib/getErrorMessage'
@@ -22,12 +23,14 @@ export function CostImportPanel() {
   const post = usePostCostBatch()
   const revert = useRevertCostBatch()
   const { data: batches } = useCostBatches()
+  const { data: projects } = useAllProjects()
+  const [projectCode, setProjectCode] = useState('')
 
   async function onFiles(list: FileList | null) {
     const files = Array.from(list ?? [])
     if (!files.length) return
     try {
-      setStaged(await upload.mutateAsync({ kind, files }))
+      setStaged(await upload.mutateAsync({ kind, files, projectCode }))
     } catch (e) {
       toast.error(getErrorMessage(e, 'อัปโหลดไม่สำเร็จ'))
     } finally {
@@ -66,7 +69,7 @@ export function CostImportPanel() {
       <div style={card}>
         <div style={{ fontSize: 14, fontWeight: 600, marginBottom: 4 }}>นำเข้าต้นทุนจาก Excel</div>
         <div style={{ fontSize: 12, color: '#8E8E8E', marginBottom: 12 }}>
-          ประมาณการ / งบประมาณ: อัปโหลดใหม่ = แทนฉบับเดิมของโครงการนั้น · ต้นทุนจริง: แต่ละไฟล์บวกสะสม (เช่น โหลดรายเดือน) · ผลผลิต: ใช้ไฟล์ Production Report ของโรงงานได้เลย อัปโหลดใหม่ = แทนเดือนเดิม · เหล็กแผ่นที่ใช้: เลือกไฟล์ Material usage (.xlsm) จาก nesting ได้หลายไฟล์พร้อมกัน แผ่นเดิมอัปโหลดซ้ำ = ใช้ฉบับล่าสุด
+          ประมาณการ / งบประมาณ: อัปโหลดใหม่ = แทนฉบับเดิมของโครงการนั้น · ต้นทุนจริง: แต่ละไฟล์บวกสะสม (เช่น โหลดรายเดือน) · ผลผลิต: ใช้ไฟล์ Production Report ของโรงงานได้เลย อัปโหลดใหม่ = แทนเดือนเดิม · ยอดสั่งซื้อวัสดุ: เลือกโครงการแล้วอัปโหลดไฟล์ Material Progress (.xlsx/.xlsm) ของฝ่าย Supply Chain — เป็นยอดสั่งซื้อ ไม่ใช่ต้นทุนจริง อัปโหลดใหม่ = แทนฉบับเดิมของโครงการนั้น · เหล็กแผ่นที่ใช้: เลือกไฟล์ Material usage (.xlsm) จาก nesting ได้หลายไฟล์พร้อมกัน แผ่นเดิมอัปโหลดซ้ำ = ใช้ฉบับล่าสุด
         </div>
         <div className="flex items-center" style={{ gap: 8, flexWrap: 'wrap' }}>
           <button onClick={() => downloadCostTemplate().catch(e => toast.error(getErrorMessage(e, 'ดาวน์โหลดไม่สำเร็จ')))}
@@ -77,10 +80,17 @@ export function CostImportPanel() {
             <>
               <select value={kind} onChange={e => setKind(e.target.value as BatchKind)}
                 style={{ height: 32, padding: '0 10px', fontSize: 13, border: '1px solid #C2C2C2', borderRadius: 4, background: '#fff' }}>
-                {(['ACTUAL', 'BUDGET', 'ESTIMATE', 'OUTPUT', 'USAGE'] as BatchKind[]).map(k => <option key={k} value={k}>{KIND_LABEL[k]}</option>)}
+                {(['ACTUAL', 'BUDGET', 'ESTIMATE', 'PURCHASE', 'OUTPUT', 'USAGE'] as BatchKind[]).map(k => <option key={k} value={k}>{KIND_LABEL[k]}</option>)}
               </select>
-              <input ref={fileRef} type="file" accept={kind === 'USAGE' ? '.xlsm,.xlsx' : '.xlsx,.xls'} multiple={kind === 'USAGE'} hidden onChange={e => onFiles(e.target.files)} />
-              <button onClick={() => fileRef.current?.click()} disabled={upload.isPending}
+              {kind === 'PURCHASE' && (
+                <select aria-label="โครงการ" value={projectCode} onChange={e => setProjectCode(e.target.value)}
+                  style={{ height: 32, padding: '0 10px', fontSize: 13, border: '1px solid #C2C2C2', borderRadius: 4, background: '#fff' }}>
+                  <option value="">เลือกโครงการ…</option>
+                  {(projects ?? []).map(p => <option key={p.id} value={p.project_code}>{p.project_code} {p.name}</option>)}
+                </select>
+              )}
+              <input ref={fileRef} type="file" accept={kind === 'USAGE' || kind === 'PURCHASE' ? '.xlsm,.xlsx' : '.xlsx,.xls'} multiple={kind === 'USAGE'} hidden onChange={e => onFiles(e.target.files)} />
+              <button onClick={() => fileRef.current?.click()} disabled={upload.isPending || (kind === 'PURCHASE' && !projectCode)}
                 className="flex items-center gap-1.5 text-white" style={{ height: 32, padding: '0 14px', fontSize: 13, fontWeight: 600, background: '#C8202A', border: 'none', borderRadius: 4, cursor: 'pointer' }}>
                 {upload.isPending ? <Loader2 size={14} className="animate-spin" /> : <Upload size={14} />}{kind === 'USAGE' ? 'เลือกไฟล์ (หลายไฟล์ได้)' : 'อัปโหลดไฟล์'}
               </button>
@@ -98,6 +108,11 @@ export function CostImportPanel() {
               <div style={{ fontSize: 12, color: '#A15C00', marginTop: 6 }}>
                 ไฟล์เดียวกันนี้เคยอัปโหลดแล้ว (batch {staged.duplicate_of.id}, {STATUS_STYLE[staged.duplicate_of.status].label}) — ระวังนับซ้ำ
               </div>
+            )}
+            {(staged.warnings ?? []).length > 0 && (
+              <ul style={{ fontSize: 12, margin: '8px 0', paddingLeft: 18, maxHeight: 180, overflowY: 'auto', color: '#A15C00' }}>
+                {staged.warnings!.map((w, i) => <li key={i}>{w}</li>)}
+              </ul>
             )}
             {staged.errors.length > 0 && (
               <ul style={{ fontSize: 12, margin: '8px 0', paddingLeft: 18, maxHeight: 180, overflowY: 'auto' }}>
