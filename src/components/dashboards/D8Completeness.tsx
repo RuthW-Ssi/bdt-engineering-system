@@ -10,7 +10,7 @@ const STATE_WORD: Record<DashState, string> = { ok: 'ครบ', warn: 'บา�
 const COLUMNS: { key: keyof CompletenessCells; label: string }[] = [
   { key: 'budget', label: 'งบ / V1' },
   { key: 'actual', label: 'ต้นทุนจริง (Allocate)' },
-  { key: 'purchase', label: 'Material Progress' },
+  { key: 'purchase', label: 'ยอดผูกพันจัดซื้อ' },
   { key: 'output', label: 'Production Report' },
   { key: 'usage', label: 'nesting' },
   { key: 'labour_employee', label: 'ค่าแรงพนักงาน' },

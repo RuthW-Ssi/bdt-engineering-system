@@ -41,7 +41,7 @@ function D4Body({ detail, purchases, purchasesLoading, purchasesError }: { detai
   return (
     <>
       <KpiRow>
-        <KpiCard q="1" label="ยอดสั่งซื้อวัสดุ" value={`${fmtTHB(detail.summary.purchase_cost)} บาท`} sub="จาก Material Progress (ไม่รวมในต้นทุน V4)" />
+        <KpiCard q="1" label="ยอดสั่งซื้อวัสดุ" value={`${fmtTHB(detail.summary.purchase_cost)} บาท`} sub="PO + PR จาก Oracle หรือ Material Progress (ไม่รวมในต้นทุน V4)" />
         <KpiCard q="1" label="สั่งซื้อแล้ว ÷ งบวัสดุ" value={orDash(orderedPct, fmtPct)} sub={orderedPct == null ? 'ไม่มีงบวัสดุ' : `${fmtTHB(matOrdered)} จาก ${fmtTHB(matBudget)} บาท`} status={orderedPct != null && orderedPct > 100 ? 'bad' : null} />
         <KpiCard q="3" label="รายการที่ส่งช้า / เลยกำหนด" value={dated && k ? `${k.late_items ?? 0} รายการ` : '–'} sub={dated && k ? `ยอดรวม ${fmtTHB(k.late_amount)} บาท` : purchasesLoading ? 'กำลังโหลด' : 'ไม่มีข้อมูลวันที่'} status={dated && (k?.late_items ?? 0) > 0 ? 'bad' : null} />
         <KpiCard q="4" label="yield เหล็กแผ่น (สะสม)" value={orDash(total.yield_pct, fmtPct)} sub={total.yield_pct == null ? 'ยังไม่มีข้อมูล nesting' : `แผน ${fmtPct(planYield)}`} status={yieldBad ? 'bad' : null} />
@@ -74,11 +74,11 @@ function D4Body({ detail, purchases, purchasesLoading, purchasesError }: { detai
           <Bars ariaLabel="yield เหล็กแผ่น ต่อ lot nesting" data={detail.plate_usage.by_lot.map(l => ({ label: l.lot, value: l.yield_pct, color: l.yield_pct != null && planYield - l.yield_pct > THRESHOLDS.YIELD_RED_PTS ? '#B42318' : undefined }))} format={n => `${fmt2(n)}%`} refLine={planYield} />
         </Panel>
 
-        <Panel title="รายการสั่งซื้อที่ต้องตาม" q="2, 3" span={2} note="ติดตามระดับกลุ่ม PO ตามยอดที่มีในไฟล์ Material Progress (ไม่ใช่ทุกบรรทัดวัสดุ)">
+        <Panel title="รายการสั่งซื้อที่ต้องตาม" q="2, 3" span={2} note="ตามไฟล์ยอดผูกพันล่าสุด (Oracle PR-PO หรือ Material Progress)">
           {purchasesLoading ? <Empty text="กำลังโหลด" /> : purchasesError || !purchases ? <p role="alert" style={{ margin: 0, color: '#B42318', fontSize: 13 }}>โหลดรายการสั่งซื้อไม่ได้</p> : !purchases.batch ? (
-            <Empty text="ยังไม่มีไฟล์ Material Progress ที่ post แล้ว" />
+            <Empty text="ยังไม่มียอดผูกพันจัดซื้อที่ post แล้ว" />
           ) : !dated ? (
-            <Caption>นำเข้าไฟล์ Material Progress ใหม่เพื่อดูวันที่</Caption>
+            <Caption>ไฟล์นี้ไม่มีวันส่งของ: นำเข้า Material Progress เพื่อดูวันที่</Caption>
           ) : (
             <>
               <LeadRow p={purchases} />
