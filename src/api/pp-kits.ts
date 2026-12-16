@@ -129,7 +129,6 @@ export interface PartTagDTO {
 
 export interface SortTagResult { id: number; qty: number; qty_sorted: number; changed: boolean; sorted_uid?: number; sorted_at?: string }
 
-export interface PpLocation { id: number; code: string; name: string; kind: string; is_default: boolean; active: boolean }
 
 export interface KitIssueRequest {
   assembly_id: number
@@ -234,10 +233,6 @@ export const ppKitsApi = {
   },
   putRoles(body: PutRolesBody): Promise<{ changed: number; created: number; updated: number }> {
     return apiClient.put('/part-production/roles', body).then(r => r.data)
-  },
-  // Active locations of one kind (the sort page offers KIT locations). A6's pp-stock.ts has the full stock API.
-  listLocations(kind: string): Promise<PpLocation[]> {
-    return apiClient.get('/part-production/locations', { params: { kind, active: 'true' } }).then(r => r.data)
   },
   list(params: { project_id: number; zone_id?: number; status?: KitStatus }): Promise<KitListResponse> {
     return apiClient.get('/part-production/kits', { params }).then(r => r.data)

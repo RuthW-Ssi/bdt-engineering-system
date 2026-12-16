@@ -5,6 +5,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 vi.mock('../hooks/usePermission', () => ({ usePermission: () => true }))
 import { PartTagScan } from './PartTagScan'
 import { ppKitsApi, type PartTagDTO } from '../api/pp-kits'
+import { ppStockApi } from '../api/pp-stock'
 
 const tag = (over: Partial<PartTagDTO> = {}): PartTagDTO => ({
   id: 9, mark: 'P101', project_code: '0X1', qty: 4, qty_sorted: 0, qty_issued: 0, kit_location: null, sorted_uid: null, sorted_at: null, can_sort: true,
@@ -29,7 +30,7 @@ function renderPage() {
 describe('PartTagScan', () => {
   beforeEach(() => {
     vi.restoreAllMocks()
-    vi.spyOn(ppKitsApi, 'listLocations').mockResolvedValue([{ id: 1, code: 'KIT/Area', name: 'Kit area', kind: 'KIT', is_default: true, active: true }, { id: 2, code: 'KIT/B', name: 'Rack B', kind: 'KIT', is_default: false, active: true }])
+    vi.spyOn(ppStockApi, 'listLocations').mockResolvedValue([{ id: 1, code: 'KIT/Area', name: 'Kit area', kind: 'KIT', is_default: true, active: true }, { id: 2, code: 'KIT/B', name: 'Rack B', kind: 'KIT', is_default: false, active: true }])
   })
 
   it('defaults the sorted qty to the tag qty and confirms it', async () => {

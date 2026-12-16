@@ -44,6 +44,8 @@ import { CuttingOrderList } from './pages/CuttingOrderList'
 import { CuttingOrderDetail } from './pages/CuttingOrderDetail'
 import { PartTagPrint } from './pages/PartTagPrint'
 import { KitStatus } from './pages/KitStatus'
+import { StockLocations } from './pages/StockLocations'
+import { Traceability } from './pages/Traceability'
 import { PartTagScan } from './pages/PartTagScan'
 import { KitIssueDetail } from './pages/KitIssueDetail'
 import { BuildUpBoard } from './pages/BuildUpBoard'
@@ -195,6 +197,8 @@ export default function App() {
             <Route path="/part-production/cutting-orders/:id/tags/print" element={<ProtectedRoute viewModules={['part-production']}><PartTagPrint /></ProtectedRoute>} />
             <Route path="/part-production/kits" element={<ProtectedRoute viewModules={['part-production']}><KitStatus /></ProtectedRoute>} />
             <Route path="/part-production/buildup" element={<ProtectedRoute viewModules={['part-production']}><BuildUpBoard /></ProtectedRoute>} />
+            <Route path="/part-production/stock" element={<ProtectedRoute viewModules={['part-production']}><StockLocations /></ProtectedRoute>} />
+            <Route path="/part-production/trace" element={<ProtectedRoute viewModules={['part-production']}><Traceability /></ProtectedRoute>} />
           </Route>
         </Routes>
       </BrowserRouter>

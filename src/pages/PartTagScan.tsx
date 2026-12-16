@@ -2,6 +2,7 @@ import { useState } from 'react'
 import { useParams } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { ppKitsApi } from '../api/pp-kits'
+import { ppStockApi } from '../api/pp-stock'
 import { usePermission } from '../hooks/usePermission'
 import { apiErrorText, defaultSortQty, sortQtyError } from '../components/partProduction/kitLabels'
 
@@ -16,7 +17,7 @@ export function PartTagScan() {
   const [typed, setTyped] = useState<string | null>(null)
   const [saved, setSaved] = useState(false)
   const [loc, setLoc] = useState<string | null>(null)
-  const locations = useQuery({ queryKey: ['pp-locations', 'KIT'], queryFn: () => ppKitsApi.listLocations('KIT') })
+  const locations = useQuery({ queryKey: ['pp-locations', 'KIT'], queryFn: () => ppStockApi.listLocations({ kind: 'KIT', active: true }) })
 
   const save = useMutation({
     mutationFn: (v: { n: number; loc?: string }) => (v.loc ? ppKitsApi.sortTag(tagId, v.n, v.loc) : ppKitsApi.sortTag(tagId, v.n)),

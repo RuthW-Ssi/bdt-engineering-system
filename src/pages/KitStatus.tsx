@@ -1,15 +1,16 @@
 import { Fragment, useMemo, useState } from 'react'
-import { useQuery } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from 'react-router-dom'
 import { projectsApi } from '../api/projects'
 import { projectZonesApi } from '../api/project-zones'
 import { KIT_STATUSES, ppKitsApi, type KitStatus as KitStatusT, type Stage, type StageKitSummary } from '../api/pp-kits'
 import { usePermission } from '../hooks/usePermission'
+import { ppTraceApi, type GateMode as TraceGateMode } from '../api/pp-trace'
 import { KitStatusBadge, StageBadge } from '../components/partProduction/KitStatusBadge'
 import { KitMissingPanel } from '../components/partProduction/KitMissingPanel'
 import { KitIssueDialog } from '../components/partProduction/KitIssueDialog'
 import { BuRolePanel } from '../components/partProduction/BuRolePanel'
-import { GATE_MODE_CLASS, GATE_MODE_LABEL, KIT_STATUS_LABEL, STAGE_LABEL, lineMissing, maxIssueSets, setsText } from '../components/partProduction/kitLabels'
+import { GATE_MODE_CLASS, GATE_MODE_LABEL, apiErrorText, KIT_STATUS_LABEL, STAGE_LABEL, lineMissing, maxIssueSets, setsText } from '../components/partProduction/kitLabels'
 
 function StageCell({ stage, kit, canIssue, onIssue }: { stage: Stage; kit: StageKitSummary | undefined; canIssue: boolean; onIssue: () => void }) {
   if (!kit || kit.status === 'NA') return <span className="text-gray-400">-</span>
@@ -34,6 +35,12 @@ export function KitStatus() {
   const [issuing, setIssuing] = useState<{ id: number; mark: string; stage: Stage; kit: StageKitSummary } | null>(null)
   const [showRoles, setShowRoles] = useState(false)
   const canIssue = usePermission('part-production', 'update')
+  const canSetGate = usePermission('part-production', 'delete')
+  const qc = useQueryClient()
+  const setGate = useMutation({
+    mutationFn: (mode: TraceGateMode) => ppTraceApi.putSetting(projectId!, mode),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ['pp-kits'] }),
+  })
 
   const projects = useQuery({ queryKey: ['projects', 'all'], queryFn: () => projectsApi.listAll() })
   const zones = useQuery({
@@ -57,6 +64,12 @@ export function KitStatus() {
         <div className="flex items-center gap-3">
           <h1 className="text-lg font-semibold">Kit Status</h1>
           {kits.data?.kit_gate_mode && <span className={`rounded px-2 py-0.5 text-xs font-medium ${GATE_MODE_CLASS[kits.data.kit_gate_mode]}`} title="Work order release gate of this project">{GATE_MODE_LABEL[kits.data.kit_gate_mode]}</span>}
+          {canSetGate && kits.data?.kit_gate_mode && (
+            <select aria-label="Kit gate mode" className="border rounded px-1 py-0.5 text-xs" value={kits.data.kit_gate_mode} disabled={setGate.isPending} onChange={e => setGate.mutate(e.target.value as TraceGateMode)}>
+              {(['OFF', 'WARN', 'BLOCK'] as const).map(m => <option key={m} value={m}>{GATE_MODE_LABEL[m]}</option>)}
+            </select>
+          )}
+          {setGate.isError && <span role="alert" className="text-xs text-red-600">{apiErrorText(setGate.error, 'Could not change the gate mode.')}</span>}
         </div>
         <p className="text-sm text-gray-600">The kit covers plate parts only. Kit-BU = web + flange plates for build-up; Kit-FIT = the other plates + finished BU pieces for fit-up. Whole sets only.</p>
       </div>
