@@ -3,12 +3,8 @@ import { usePortfolio } from '../../hooks/useCostDashboards'
 import type { Portfolio } from '../../api/costDashboards'
 import { fmt2, fmtPct, fmtTHB } from '../costs/costFormat'
 import { Bars, Caption, DashTable, Empty, KpiCard, KpiRow, Legend, Panel, PanelGrid, QueryState, StatusChip } from './dashKit'
-import { PALETTE, dashNum, dashTd, dashTh, monthLabel, orDash } from './dashFormat'
+import { PALETTE, THRESHOLDS, dashNum, dashTd, dashTh, monthLabel, orDash } from './dashFormat'
 import type { BoardProps } from '../../pages/CostDashboards'
-
-// Proposed thresholds (mirror the backend constants GAP_RED_PTS / DATA_WARN_PCT — proposals, not policy).
-export const GAP_RED_PTS = 10
-export const DATA_WARN_PCT = 80
 
 export function D1Portfolio({ month }: BoardProps) {
   const q = usePortfolio(month)
@@ -33,11 +29,11 @@ function D1Body({ d }: { d: Portfolio }) {
       <KpiRow>
         <KpiCard q="1" label="กำไรตามงบ" value={k.budget_margin == null ? '–' : `${fmtTHB(k.budget_margin)} บาท${k.budget_margin_pct == null ? '' : ` · ${fmt2(k.budget_margin_pct)}%`}`} sub={k.projects_with_budget ? `สัญญา − งบ V1 (${k.projects_with_budget} โครงการที่มีงบ)` : 'ยังไม่มีโครงการที่มีงบ'} status={k.budget_margin == null ? 'na' : null} />
         <KpiCard q="2" label="กำไรคาดการณ์เมื่อจบงาน" value="–" sub="รอยอดผูกพัน PO จาก Odoo (2027)" status="na" />
-        <KpiCard q="3" label="ใช้งบแล้ว เทียบ งานเสร็จ" value={`${pct(k.used_pct)} / ${pct(k.work_pct)}`} sub={k.work_pct == null ? 'ยังไม่ได้กรอกความคืบหน้า' : `ต่างกัน ${fmt2(k.gap_pts)} จุด`} status={k.gap_pts != null && k.gap_pts > GAP_RED_PTS ? 'bad' : null} />
+        <KpiCard q="3" label="ใช้งบแล้ว เทียบ งานเสร็จ" value={`${pct(k.used_pct)} / ${pct(k.work_pct)}`} sub={k.work_pct == null ? 'ยังไม่ได้กรอกความคืบหน้า' : `ต่างกัน ${fmt2(k.gap_pts)} จุด`} status={k.gap_pts != null && k.gap_pts > THRESHOLDS.GAP_RED_PTS ? 'bad' : null} />
         <KpiCard q="4" label="กำหนดการ" value="–" sub="SPI รอแผน baseline" status="na" />
         <KpiCard q="5" label={`ผลผลิตโรงงาน ${monthLabel(d.month)}`} value={k.output_kg > 0 ? `${fmt2(k.output_kg / 1000)} ตัน` : '–'} sub={`ต้นทุนแปรสภาพ ${orDash(k.thb_per_kg, v => `${fmt2(v)} บาท/กก.`)}`} />
         <KpiCard q="6" label="yield เหล็กแผ่น (สะสม)" value={k.yields.length ? k.yields.map(y => orDash(y.yield_pct, v => `${fmt2(v)}%`)).join(' / ') : '–'} sub={k.yields.length ? k.yields.map(y => y.project_code).join(' / ') : 'ยังไม่มีข้อมูล nesting'} />
-        <KpiCard q="7" label="ความครบของข้อมูล" value={orDash(k.data_score_pct, fmtPct)} sub="คะแนนเฉลี่ยจาก D8" status={k.data_score_pct == null ? 'na' : k.data_score_pct < DATA_WARN_PCT ? 'warn' : 'ok'} />
+        <KpiCard q="7" label="ความครบของข้อมูล" value={orDash(k.data_score_pct, fmtPct)} sub="คะแนนเฉลี่ยจาก D8" status={k.data_score_pct == null ? 'na' : k.data_score_pct < THRESHOLDS.DATA_WARN_PCT ? 'warn' : 'ok'} />
       </KpiRow>
 
       <PanelGrid>

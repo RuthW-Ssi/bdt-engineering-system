@@ -153,6 +153,15 @@ describe('production (D5) — Nov 2026', () => {
     expect(r.trend[0]).toMatchObject({ period: '2026-01', output_kg: 1000, conversion_total: 0 })
   })
 
+  it('trend: thb_per_kg_parts only on Nov, parts sum to thb_per_kg', () => {
+    expect(r.trend.filter(t => t.thb_per_kg_parts != null).map(t => t.period)).toEqual(['2026-11'])
+    for (const t of r.trend) if (t.thb_per_kg == null) expect(t.thb_per_kg_parts).toBeNull()
+    const nov = r.trend.find(t => t.period === '2026-11')!
+    const { labour, machine, overhead } = nov.thb_per_kg_parts!
+    expect(Math.abs(labour + machine + overhead - nov.thb_per_kg!)).toBeLessThanOrEqual(0.01)
+    expect(overhead).toBe(0)
+  })
+
   it('yield 0X225: 78.40 vs plan 92, gap 13.60, ≈ 8,931 kg / ≈ 209,500 THB', () => {
     const y = p('0X225').yield!
     expect(y).toMatchObject({ plates: 2, yield_pct: 78.4, plan_yield_pct: 92, gap_pts: 13.6 })

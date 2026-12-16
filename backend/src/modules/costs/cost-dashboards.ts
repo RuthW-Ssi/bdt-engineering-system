@@ -5,7 +5,7 @@
 //   subcontract, revenue or PURCHASE.
 import { KindTotals, round2 } from './cost-rollup'
 import { summarize } from './cost-summary'
-import { allocateByOutput, OutputLine } from './output-allocation'
+import { basisOf, OutputLine } from './output-allocation'
 import { PlateLine, summarizePlateUsage } from './plate-usage'
 
 // Thresholds — PROPOSALS awaiting the plant / accounting OK (plan §9 open questions), not agreed policy.
@@ -98,6 +98,14 @@ export const sortProcesses = (ps: Iterable<string>) =>
 const countWarnings = (errors: unknown) =>
   Array.isArray(errors) ? errors.filter(e => e != null && typeof e === 'object' && (e as { level?: unknown }).level === 'warn').length : 0
 
+/** THB/kg split into labour / machine / overhead; the rounding residual goes to the largest part so parts sum to `total`. */
+function splitParts(c: Conversion, kg: number, total: number) {
+  const parts = { labour: round2(c.labour / kg), machine: round2(c.machine / kg), overhead: round2(c.overhead / kg) }
+  const big = (['labour', 'machine', 'overhead'] as const).reduce((a, b) => (Math.abs(parts[b]) > Math.abs(parts[a]) ? b : a))
+  parts[big] = round2(parts[big] + total - (parts.labour + parts.machine + parts.overhead))
+  return parts
+}
+
 // ── D5 production ──────────────────────────────────────────────────────
 
 export interface ProductionInput {
@@ -123,8 +131,7 @@ export function production(input: ProductionInput) {
   const perProject = input.projects.map(p => {
     const lines = outBy.get(p.id) ?? []
     const cp = conv.get(p.id) ?? new Map<string, Conversion>()
-    const alloc = allocateByOutput(lines, [], undefined)
-    const basis = lines.length ? alloc.basis : null
+    const basis = lines.length ? basisOf(lines) : null
     const isBasis = (proc: string) => basis != null && proc.toLowerCase().includes(basis)
     const at = (period: string | null) => {
       const own = period ? lines.filter(l => l.period === period) : []
@@ -139,6 +146,7 @@ export function production(input: ProductionInput) {
   const thb = (cost: number, kg: number) => (kg > 0 && cost !== 0 ? round2(cost / kg) : null)
   const plantAt = (period: string | null) => {
     let outputKg = 0, matchedCost = 0, matchedKg = 0, unallocated = 0
+    const matchedConv = zeroConv()
     const total = zeroConv()
     const kgByProcess: Record<string, number> = {}
     for (const { at } of perProject) {
@@ -147,10 +155,14 @@ export function production(input: ProductionInput) {
       for (const k of ['labour', 'machine', 'overhead', 'total'] as const) total[k] += x.conv[k]
       for (const [proc, kg] of Object.entries(x.kg)) kgByProcess[proc] = (kgByProcess[proc] ?? 0) + kg
       // ponytail: plant THB/kg only over projects with both cost and basis kg (same rule as allocateByOutput's overall figure)
-      if (x.basisKg > 0 && x.conv.total !== 0) { matchedCost += x.conv.total; matchedKg += x.basisKg }
+      if (x.basisKg > 0 && x.conv.total !== 0) {
+        matchedCost += x.conv.total; matchedKg += x.basisKg
+        for (const k of ['labour', 'machine', 'overhead'] as const) matchedConv[k] += x.conv[k]
+      }
       else if (x.basisKg <= 0) unallocated += x.conv.total
     }
-    return { outputKg, total, kgByProcess, thbPerKg: thb(matchedCost, matchedKg), unallocated }
+    const thbPerKg = thb(matchedCost, matchedKg)
+    return { outputKg, total, kgByProcess, thbPerKg, thbPerKgParts: thbPerKg == null ? null : splitParts(matchedConv, matchedKg, thbPerKg), unallocated }
   }
 
   const cur = plantAt(month)
@@ -194,6 +206,7 @@ export function production(input: ProductionInput) {
       return {
         period, kg_by_process: Object.fromEntries(Object.entries(t.kgByProcess).map(([k, v]) => [k, round2(v)])),
         output_kg: round2(t.outputKg), conversion_total: round2(t.total.total), thb_per_kg: t.thbPerKg,
+        thb_per_kg_parts: t.thbPerKgParts,
       }
     }),
   }

@@ -35,7 +35,7 @@ export interface Production {
     thb_per_kg_parts: { labour: number; machine: number; overhead: number } | null
     yield: ProductionYield | null
   }[]
-  trend: { period: string; kg_by_process: Record<string, number>; output_kg: number; conversion_total: number; thb_per_kg: number | null }[]
+  trend: { period: string; kg_by_process: Record<string, number>; output_kg: number; conversion_total: number; thb_per_kg: number | null; thb_per_kg_parts: { labour: number; machine: number; overhead: number } | null }[]
 }
 
 // ── D1 portfolio ──
@@ -44,7 +44,7 @@ export interface Portfolio {
   month: string | null
   months: string[]
   kpis: {
-    projects_with_budget: number; contract_value: number; budget_margin: number | null; budget_margin_pct: number | null
+    projects_with_budget: number; contract_value: number | null; budget_margin: number | null; budget_margin_pct: number | null
     forecast_margin: null; used_pct: number | null; work_pct: number | null; gap_pts: number | null; schedule: null
     output_kg: number; thb_per_kg: number | null
     yields: { project_code: string; yield_pct: number | null }[]
@@ -63,12 +63,12 @@ export interface Portfolio {
 // ── D4 purchases ──
 export type PurchaseStatus = 'late' | 'overdue' | 'waiting' | 'ok' | 'unknown'
 export interface PurchaseItem {
-  row: number; element_code: string; description: string | null; supplier: string | null; amount: number
+  row: number; element_code: string | null; description: string | null; supplier: string | null; amount: number
   mor_date: string | null; pr_date: string | null; po_date: string | null; plan_delivery: string | null; actual_delivery: string | null
   days_late: number | null; status: PurchaseStatus
 }
 export interface Purchases {
-  project: string
+  project: { id: number; project_code: string; name: string }
   batch: { id: number; file_name: string; posted_at: string | null } | null
   has_dates: boolean
   kpis: {

@@ -2,6 +2,8 @@ import type { CSSProperties } from 'react'
 
 export const PALETTE = { ok: '#1E7B4F', warn: '#B45309', bad: '#B42318', na: '#6B7280', acc: '#1F4E79', accLight: '#C7D2DE' } as const
 export const SERIES_COLORS = ['#1F4E79', '#7A9CC0', '#D9A441', '#1E7B4F', '#B42318', '#6B7280']
+// Proposed thresholds mirroring backend constants — proposals, not policy.
+export const THRESHOLDS = { GAP_RED_PTS: 10, DATA_WARN_PCT: 80, YIELD_RED_PTS: 5 } as const
 export const NO_DATA = 'ยังไม่มีข้อมูล'
 
 /** "–" for null/undefined/NaN, otherwise the formatter result. */

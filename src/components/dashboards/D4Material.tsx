@@ -4,7 +4,7 @@ import type { ProjectCostDetail } from '../../api/costs'
 import type { DashState, PurchaseStatus, Purchases } from '../../api/costDashboards'
 import { fmt2, fmtPct, fmtTHB } from '../costs/costFormat'
 import { Bars, Caption, DashTable, Empty, KpiCard, KpiRow, Panel, PanelGrid, QueryState, StatusChip } from './dashKit'
-import { dashNum, dashTd, dashTh, orDash } from './dashFormat'
+import { THRESHOLDS, dashNum, dashTd, dashTh, orDash } from './dashFormat'
 import { materialRows } from './d4Rows'
 import type { BoardProps } from '../../pages/CostDashboards'
 
@@ -35,7 +35,7 @@ function D4Body({ detail, purchases, purchasesLoading, purchasesError }: { detai
   const orderedPct = matBudget > 0 ? (matOrdered / matBudget) * 100 : null
   const total = detail.plate_usage.total
   const planYield = 100 - detail.plate_usage.plan_loss_pct
-  const yieldBad = total.yield_pct != null && planYield - total.yield_pct > 5
+  const yieldBad = total.yield_pct != null && planYield - total.yield_pct > THRESHOLDS.YIELD_RED_PTS
   const dated = !!purchases?.has_dates
   const k = purchases?.kpis
   return (
@@ -71,7 +71,7 @@ function D4Body({ detail, purchases, purchasesLoading, purchasesError }: { detai
         </Panel>
 
         <Panel title="yield ต่อ lot nesting" q="4" note={`เส้นประ = แผน ${fmtPct(planYield)} (เผื่อเสีย ${fmt2(detail.plate_usage.plan_loss_pct)}%)`}>
-          <Bars ariaLabel="yield เหล็กแผ่น ต่อ lot nesting" data={detail.plate_usage.by_lot.map(l => ({ label: l.lot, value: l.yield_pct, color: l.yield_pct != null && planYield - l.yield_pct > 5 ? '#B42318' : undefined }))} format={n => `${fmt2(n)}%`} refLine={planYield} />
+          <Bars ariaLabel="yield เหล็กแผ่น ต่อ lot nesting" data={detail.plate_usage.by_lot.map(l => ({ label: l.lot, value: l.yield_pct, color: l.yield_pct != null && planYield - l.yield_pct > THRESHOLDS.YIELD_RED_PTS ? '#B42318' : undefined }))} format={n => `${fmt2(n)}%`} refLine={planYield} />
         </Panel>
 
         <Panel title="รายการสั่งซื้อที่ต้องตาม" q="2, 3" span={2} note="ติดตามระดับกลุ่ม PO ตามยอดที่มีในไฟล์ Material Progress (ไม่ใช่ทุกบรรทัดวัสดุ)">
@@ -93,7 +93,7 @@ function D4Body({ detail, purchases, purchasesLoading, purchasesError }: { detai
                   {purchases.items.slice(0, MAX_ROWS).map(i => (
                     <tr key={i.row}>
                       <th scope="row" style={{ ...dashTd, textAlign: 'left', fontWeight: 400 }}>{i.description ?? '–'}</th>
-                      <td style={dashTd}>{i.element_code}</td>
+                      <td style={dashTd}>{i.element_code ?? '–'}</td>
                       <td style={dashTd}>{i.supplier ?? '–'}</td>
                       <td style={dashTd}>{i.po_date ?? '–'}</td>
                       <td style={dashTd}>{i.plan_delivery ?? '–'}</td>

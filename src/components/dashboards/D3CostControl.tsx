@@ -45,7 +45,7 @@ function D3Body({ detail, versions }: { detail: ProjectCostDetail; versions: Pro
       )}
       <KpiRow>
         <KpiCard q="1" label="งบ V1" value={orDash(t.v1, fmtTHB)} sub={chip.text} status={chip.state} />
-        <KpiCard q="2" label="ต้นทุนที่ทราบ (V4)" value={`${fmtTHB(s.known_cost)} บาท`} sub="บัญชี หรือ ยอดสั่งซื้อถ้ายังไม่มีบัญชี (สะสม)" status={cov.complete ? null : 'warn'} />
+        <KpiCard q="2" label="ต้นทุนที่ทราบ" value={`${fmtTHB(s.known_cost)} บาท`} sub="บัญชี หรือ ยอดสั่งซื้อถ้ายังไม่มีบัญชี (สะสม)" status={cov.complete ? null : 'warn'} />
         <KpiCard q="3" label="V4 − V1" value={cov.complete ? orDash(t.v4_minus_v1, v => `${v > 0 ? '+' : ''}${fmtTHB(v)}`) : 'ยังไม่แสดง'} sub={cov.complete ? 'ส่วนต่างเทียบงบที่ตรึง' : 'จะแสดงเมื่อทุกหมวดที่มีงบมีต้นทุนจริง'} status={cov.complete ? null : 'na'} />
         <KpiCard q="3" label="หมวดที่มีงบและมีต้นทุนจริง" value={`${cov.budget_actual_elements} จาก ${cov.budget_elements}`} sub={cov.budget_purchase_only_elements ? `อีก ${cov.budget_purchase_only_elements} หมวดมีแค่ยอดสั่งซื้อ` : 'ข้อมูลสะสมทุกเดือน'} status={cov.budget_elements === 0 ? 'na' : cov.complete ? 'ok' : cov.budget_actual_elements === 0 ? 'bad' : 'warn'} />
       </KpiRow>
@@ -58,7 +58,7 @@ function D3Body({ detail, versions }: { detail: ProjectCostDetail; versions: Pro
               ['ราคา', '– รอ PO จาก Odoo'],
               ['ปริมาณออกแบบ (V3 − V1)', orDash(t.v3_minus_v1, v => `${v > 0 ? '+' : ''}${fmtTHB(v)}`)],
               ['การใช้จริง (เหล็กแผ่น) — มุมมองปริมาณ ไม่รวมใน V4', orDash(plate?.usage_var_thb, v => `${v > 0 ? '+' : ''}${fmtTHB(v)}`)],
-              ['V4 ต้นทุนที่ทราบ', fmtTHB(t.v4)],
+              ['V4 ต้นทุนจริง (บัญชี)', fmtTHB(t.v4)],
               ['ยังไม่กระทบ (unreconciled)', t.unreconciled == null ? 'ยังไม่เกิด' : fmtTHB(t.unreconciled)],
             ].map(([l, v]) => (
               <li key={l} style={{ display: 'flex', justifyContent: 'space-between', gap: 12, fontSize: 13, borderBottom: '1px solid #EEF0F3', paddingBottom: 4 }}><span>{l}</span><b style={{ fontVariantNumeric: 'tabular-nums' }}>{v}</b></li>
