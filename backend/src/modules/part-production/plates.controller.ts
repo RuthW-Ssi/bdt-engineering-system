@@ -1,5 +1,5 @@
 import {
-  BadRequestException, Body, Controller, Get, Param, ParseIntPipe, Post, Query, Res,
+  BadRequestException, Body, Controller, Get, HttpCode, Param, ParseIntPipe, Post, Query, Res,
   UploadedFile, UseGuards, UseInterceptors,
 } from '@nestjs/common'
 import { FileInterceptor } from '@nestjs/platform-express'
@@ -63,6 +63,7 @@ export class PlatesController {
   }
 
   @Post('plates/:id/withdraw')
+  @HttpCode(200)
   @RequiresPermission('part-production', 'update')
   @ApiOperation({ summary: 'AVAILABLE → WITHDRAWN (reason required)' })
   withdraw(@Param('id', ParseIntPipe) id: number, @Body() dto: PlateReasonDto, @CurrentUser() user: JwtPayload) {
@@ -70,6 +71,7 @@ export class PlatesController {
   }
 
   @Post('plates/:id/restore')
+  @HttpCode(200)
   @RequiresPermission('part-production', 'update')
   @ApiOperation({ summary: 'WITHDRAWN → AVAILABLE (reason required)' })
   restore(@Param('id', ParseIntPipe) id: number, @Body() dto: PlateReasonDto, @CurrentUser() user: JwtPayload) {
