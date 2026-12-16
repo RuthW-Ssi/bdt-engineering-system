@@ -1,19 +1,20 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   addAlias, getAliases, getCostBatches, getProjectCost, getProjectCosts, postCostBatch, removeAlias, revertCostBatch,
-  uploadCostFile, uploadOutputFile, type BatchKind,
+  uploadCostFile, uploadOutputFile, uploadUsageFiles, type BatchKind,
 } from '../api/costs'
 
 export const useProjectCosts = () => useQuery({ queryKey: ['costs', 'projects'], queryFn: getProjectCosts })
 export const useCostBatches = () => useQuery({ queryKey: ['costs', 'batches'], queryFn: getCostBatches })
-export const useProjectCost = (code: string, basis?: string) =>
-  useQuery({ queryKey: ['costs', 'projects', code, basis ?? ''], queryFn: () => getProjectCost(code, basis), enabled: !!code })
+export const useProjectCost = (code: string, basis?: string, planLoss?: number) =>
+  useQuery({ queryKey: ['costs', 'projects', code, basis ?? '', planLoss ?? ''], queryFn: () => getProjectCost(code, basis, planLoss), enabled: !!code })
 export const useCostAliases = () => useQuery({ queryKey: ['costs', 'aliases'], queryFn: getAliases })
 
 export function useUploadCostFile() {
   const qc = useQueryClient()
   return useMutation({
-    mutationFn: ({ kind, file }: { kind: BatchKind; file: File }) => (kind === 'OUTPUT' ? uploadOutputFile(file) : uploadCostFile(kind, file)),
+    mutationFn: ({ kind, files }: { kind: BatchKind; files: File[] }) =>
+      kind === 'USAGE' ? uploadUsageFiles(files) : kind === 'OUTPUT' ? uploadOutputFile(files[0]) : uploadCostFile(kind, files[0]),
     onSuccess: () => qc.invalidateQueries({ queryKey: ['costs', 'batches'] }),
   })
 }

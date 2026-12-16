@@ -10,7 +10,7 @@ export const fmtPct = (n: number | null | undefined) => (n == null ? '–' : `${
 /** Red when actual is over budget (positive variance), green when under. */
 export const varianceColor = (v: number) => (v > 0 ? '#C8202A' : v < 0 ? '#1E7F4F' : '#555')
 
-export const KIND_LABEL: Record<string, string> = { ESTIMATE: 'ประมาณการ', BUDGET: 'งบประมาณ', ACTUAL: 'ต้นทุนจริง', OUTPUT: 'ผลผลิต (Production Report)' }
+export const KIND_LABEL: Record<string, string> = { ESTIMATE: 'ประมาณการ', BUDGET: 'งบประมาณ', ACTUAL: 'ต้นทุนจริง', OUTPUT: 'ผลผลิต (Production Report)', USAGE: 'เหล็กแผ่นที่ใช้ (Material usage)' }
 export const STATUS_STYLE: Record<string, { bg: string; fg: string; label: string }> = {
   STAGED: { bg: '#FFF4E0', fg: '#A15C00', label: 'รอ post' },
   POSTED: { bg: '#E6F4EC', fg: '#1E7F4F', label: 'posted' },

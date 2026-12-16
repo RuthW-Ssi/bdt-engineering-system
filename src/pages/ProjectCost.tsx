@@ -2,7 +2,7 @@ import { useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
 import { ArrowLeft, Loader2 } from 'lucide-react'
 import { useProjectCost } from '../hooks/useCosts'
-import type { ProjectOutput } from '../api/costs'
+import type { PlateTotals, PlateUsage, ProjectOutput } from '../api/costs'
 import { KIND_LABEL, STATUS_STYLE, card, fmt2, fmtPct, fmtTHB, td, th, varianceColor } from '../components/costs/costFormat'
 
 function Kpi({ label, value, sub, color }: { label: string; value: string; sub?: string; color?: string }) {
@@ -18,7 +18,8 @@ function Kpi({ label, value, sub, color }: { label: string; value: string; sub?:
 export function ProjectCost() {
   const { code = '' } = useParams()
   const [basis, setBasis] = useState<string | undefined>(undefined)
-  const { data, isLoading, error } = useProjectCost(code, basis)
+  const [planLoss, setPlanLoss] = useState<number | undefined>(undefined)
+  const { data, isLoading, error } = useProjectCost(code, basis, planLoss)
 
   if (isLoading) return <div className="flex items-center justify-center" style={{ height: 300 }}><Loader2 className="animate-spin" size={20} /></div>
   if (error || !data) return <div style={{ padding: 24, color: '#C8202A' }}>โหลดข้อมูลต้นทุนโครงการ {code} ไม่ได้</div>
@@ -106,6 +107,8 @@ export function ProjectCost() {
 
         <OutputSection output={data.output} onBasis={setBasis} />
 
+        <PlateSection usage={data.plate_usage} onPlanLoss={setPlanLoss} />
+
         <div style={{ ...card }}>
           <div style={{ fontSize: 14, fontWeight: 600, marginBottom: 8 }}>ไฟล์ที่ใช้คำนวณ</div>
           {data.batches.map(b => (
@@ -187,6 +190,87 @@ function OutputSection({ output, onBasis }: { output: ProjectOutput; onBasis: (b
         <div style={{ fontSize: 11, color: '#8E8E8E', marginTop: 8 }}>
           ต้นทุนจริงระดับ 1 ยังไม่รวมค่าวัสดุ · บาท/กก. ภาพรวม {fmt2(output.thb_per_kg)} · lot เป็นชื่อตามไฟล์โรงงาน ยังไม่ผูกกับโซนในแอป · ขั้นงานที่ใช้นับ = ตัดสินตอน UAT
         </div>
+      </div>
+    </div>
+  )
+}
+
+// Steel plate: V4 actual (nesting Material usage) vs V3 (cost sheet loss allowance).
+function PlateSection({ usage, onPlanLoss }: { usage: PlateUsage; onPlanLoss: (v: number) => void }) {
+  const [view, setView] = useState<'lot' | 'thickness' | 'file'>('lot')
+  const [loss, setLoss] = useState(String(usage.plan_loss_pct))
+  const t = usage.total
+  if (!t.plates) {
+    return (
+      <div style={{ ...card, fontSize: 13, color: '#8E8E8E' }}>
+        ยังไม่มีข้อมูลเหล็กแผ่นที่ใช้ — อัปโหลดไฟล์ Material usage (.xlsm) จาก nesting ในแท็บนำเข้าข้อมูล (เลือก “เหล็กแผ่นที่ใช้”)
+      </div>
+    )
+  }
+  const rows: (PlateTotals & { key: string; name: string; sub?: string })[] =
+    view === 'lot' ? usage.by_lot.map(r => ({ ...r, key: r.lot, name: r.lot }))
+      : view === 'thickness' ? usage.by_thickness.map(r => ({ ...r, key: r.grade, name: r.grade }))
+        : usage.by_file.map(r => ({ ...r, key: r.label, name: r.label, sub: [r.period, r.lot].filter(Boolean).join(' · ') }))
+  const applyLoss = () => { const v = Number(loss); if (Number.isFinite(v) && v >= 0 && v <= 50) onPlanLoss(v) }
+  const tab = (k: typeof view, label: string) => (
+    <button key={k} onClick={() => setView(k)}
+      style={{ height: 28, padding: '0 10px', fontSize: 12, border: '1px solid #C2C2C2', borderRadius: 4, cursor: 'pointer', background: view === k ? '#1F1F1F' : '#fff', color: view === k ? '#fff' : '#1F1F1F' }}>
+      {label}
+    </button>
+  )
+  return (
+    <div style={{ ...card, padding: 0, overflowX: 'auto' }}>
+      <div className="flex items-center justify-between" style={{ padding: '12px 16px', gap: 12, flexWrap: 'wrap' }}>
+        <div>
+          <span style={{ fontSize: 14, fontWeight: 600 }}>เหล็กแผ่น: ใช้จริง (V4) เทียบเผื่อตาม cost sheet (V3)</span>
+          <span style={{ marginLeft: 8, background: '#FFF4E0', color: '#A15C00', borderRadius: 999, padding: '2px 8px', fontSize: 11, fontWeight: 600 }}>ร่าง</span>
+        </div>
+        <label style={{ fontSize: 12, color: '#555' }}>
+          เผื่อสูญเสียตาม cost sheet{' '}
+          <input value={loss} onChange={e => setLoss(e.target.value)} onBlur={applyLoss} onKeyDown={e => e.key === 'Enter' && applyLoss()}
+            style={{ width: 48, height: 28, padding: '0 6px', fontSize: 12, border: '1px solid #C2C2C2', borderRadius: 4, textAlign: 'right' }} /> %
+        </label>
+      </div>
+      <div className="flex" style={{ gap: 12, padding: '0 16px 12px', flexWrap: 'wrap' }}>
+        <Kpi label="Yield จริง (net ÷ gross)" value={fmtPct(t.yield_pct)} sub={`cost sheet ${fmtPct(100 - usage.plan_loss_pct)}`}
+          color={t.yield_pct != null && t.yield_pct < 100 - usage.plan_loss_pct ? '#C8202A' : '#1E7F4F'} />
+        <Kpi label="เหล็กแผ่นที่ใช้ (gross)" value={`${fmtTHB(t.gross_kg)} กก.`} sub={`${t.plates} แผ่น · ชิ้นงาน ${fmtTHB(t.net_kg)} กก.`} />
+        <Kpi label="ใช้เกินที่เผื่อไว้" value={`${fmtTHB(t.variance_kg)} กก.`} sub={`เผื่อไว้ ${fmtTHB(t.planned_kg)} กก.`} color={varianceColor(t.variance_kg)} />
+        <Kpi label="มูลค่าส่วนเกิน" value={t.variance_thb == null ? '–' : `${fmtTHB(t.variance_thb)} บาท`}
+          sub={usage.price_thb_per_kg == null ? 'งบ MAT-PLT ยังไม่มีจำนวน กก.' : `ราคางบ ${fmt2(usage.price_thb_per_kg)} บาท/กก.`} color={t.variance_thb == null ? undefined : varianceColor(t.variance_thb)} />
+        <Kpi label="เศษเหลือเก็บใช้ต่อ (remnant)" value={`${fmtTHB(t.remnant_kg)} กก.`} sub={`เศษทิ้ง ${fmtTHB(t.scrap_kg)} กก.`} />
+      </div>
+      <div className="flex" style={{ gap: 6, padding: '0 16px 8px' }}>
+        {tab('lot', 'ตาม lot / โซน')}{tab('thickness', 'ตามเกรด-ความหนา')}{tab('file', 'ตามไฟล์ nesting')}
+      </div>
+      <table style={{ width: '100%', borderCollapse: 'collapse' }}>
+        <thead>
+          <tr>
+            <th style={{ ...th, textAlign: 'left' }}>{view === 'lot' ? 'Lot / โซน' : view === 'thickness' ? 'เกรด-ความหนา' : 'ไฟล์'}</th>
+            <th style={th}>แผ่น</th><th style={th}>ชิ้นงาน net (กก.)</th><th style={th}>ใช้ gross (กก.)</th>
+            <th style={th}>Yield</th><th style={th}>เผื่อไว้ (กก.)</th><th style={th}>เกิน (กก.)</th><th style={th}>เกิน (บาท)</th>
+          </tr>
+        </thead>
+        <tbody>
+          {rows.map(r => (
+            <tr key={r.key}>
+              <td style={{ ...td, textAlign: 'left', whiteSpace: 'normal', maxWidth: 420 }}>
+                {r.name}{r.sub ? <span style={{ color: '#8E8E8E', fontSize: 11, marginLeft: 6 }}>{r.sub}</span> : null}
+              </td>
+              <td style={td}>{r.plates}</td>
+              <td style={td}>{fmtTHB(r.net_kg)}</td>
+              <td style={td}>{fmtTHB(r.gross_kg)}</td>
+              <td style={{ ...td, color: r.yield_pct != null && r.yield_pct < 100 - usage.plan_loss_pct ? '#C8202A' : undefined }}>{fmtPct(r.yield_pct)}</td>
+              <td style={td}>{fmtTHB(r.planned_kg)}</td>
+              <td style={{ ...td, color: varianceColor(r.variance_kg) }}>{fmtTHB(r.variance_kg)}</td>
+              <td style={{ ...td, color: r.variance_thb == null ? undefined : varianceColor(r.variance_thb) }}>{r.variance_thb == null ? '–' : fmtTHB(r.variance_thb)}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      <div style={{ padding: '10px 16px', fontSize: 11, color: '#8E8E8E' }}>
+        เผื่อไว้ = ชิ้นงาน net ÷ (1 − % เผื่อสูญเสีย) · เกิน = gross ที่ตัดจริง − ที่เผื่อไว้ · เศษ remnant (แผ่น − gross) ไม่นับเป็นของเสีย
+        · มูลค่าใช้ราคาเหล็กแผ่นเฉลี่ยจากงบ (ทุกเกรดราคาเดียว) · ตัวเลข % เผื่อ และวิธีคิดราคา = ตัดสินตอน UAT
       </div>
     </div>
   )
