@@ -22,6 +22,16 @@ export class WoNoteDto {
   notes?: string
 }
 
+/** release — optional note + kit gate override (Part Production P2). The override reason is only used when the
+ *  project's kit gate is BLOCK and the kit is short; WorkOrdersService → KitGateService checks part-production:delete. */
+export class WoReleaseDto extends WoNoteDto {
+  @IsOptional()
+  @IsString()
+  @MinLength(10)
+  @MaxLength(500)
+  kit_override_reason?: string
+}
+
 /** One mark's QC breakdown when cancelling the whole WO — only required (enforced
  *  in WorkOrdersService.cancel()) for a mark whose qty_done > 0. */
 export class MarkDispositionDto extends MarkQcBreakdownDto {

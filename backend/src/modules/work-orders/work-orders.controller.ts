@@ -19,7 +19,7 @@ import { JwtPayload } from '../auth/auth.service'
 import { WorkOrdersService } from './work-orders.service'
 import { ScheduleService } from './schedule.service'
 import { WoBimMatchService } from './wo-bim-match.service'
-import { CancelWoDto, WoActualsDto, WoDoneDto, WoNoteDto, WoReasonDto } from './dto/wo-transition.dto'
+import { CancelWoDto, WoActualsDto, WoDoneDto, WoNoteDto, WoReasonDto, WoReleaseDto } from './dto/wo-transition.dto'
 import { RemoveMarkDto } from './dto/remove-mark.dto'
 import { AcceptVersionDto } from './dto/accept-version.dto'
 import { UpdateConsumeDto } from './dto/update-consume.dto'
@@ -87,13 +87,13 @@ export class WorkOrdersController {
   // ── Status transitions (T-WO.05) · invalid → 409 with allowed_next[] ─────────
   @Post(':id/release')
   @RequiresPermission('orders', 'update')
-  @ApiOperation({ summary: 'NOT_STARTED → RELEASED · sets released_at/by' })
+  @ApiOperation({ summary: 'NOT_STARTED → RELEASED · sets released_at/by · Part Production kit gate (WARN → kit_gate in body, BLOCK → 409 KIT_GATE unless kit_override_reason + part-production:delete)' })
   release(
     @Param('id', ParseIntPipe) id: number,
-    @Body() dto: WoNoteDto,
+    @Body() dto: WoReleaseDto,
     @CurrentUser() user: JwtPayload,
   ) {
-    return this.svc.transition(id, 'release', dto, user.login)
+    return this.svc.transition(id, 'release', dto, user.login, user)
   }
 
   @Post(':id/start')

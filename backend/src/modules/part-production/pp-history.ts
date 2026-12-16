@@ -12,6 +12,7 @@ export const PP_ENTITY = {
   ROLE: 'PP_ROLE',
   SETTING: 'PP_SETTING',
   LOCATION: 'PP_LOCATION',
+  WO_GATE: 'PP_WO_GATE', // WO release kit-gate override (entity_id = work_order.id)
 } as const
 export type PpEntity = (typeof PP_ENTITY)[keyof typeof PP_ENTITY]
 
