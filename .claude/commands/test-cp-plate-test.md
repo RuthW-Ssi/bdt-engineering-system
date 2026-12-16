@@ -55,7 +55,7 @@ stop and ask the user for the paths. Health not 200: ask the user to start the b
 ```bash
 mkdir -p "$CPP_OUT"
 curl -s "$CPP_API/auth/login" -X POST -H "Content-Type: application/json" \
-  -d '{"login":"admin","password":"BdtDev2026!"}' \
+  -d "{\"login\":\"admin\",\"password\":\"$BDT_ADMIN_PASSWORD\"}" \
   | python3 -c "import sys,json; print(json.load(sys.stdin)['access_token'])" > "$CPP_OUT/token"
 wc -c "$CPP_OUT/token"   # a JWT, about 180 bytes
 ```
