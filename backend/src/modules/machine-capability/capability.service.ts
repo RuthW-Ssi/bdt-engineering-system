@@ -459,6 +459,21 @@ export class CapabilityService {
       } })
       if (!newer) throw new ConflictException({ code: 'VOID_FAIL_NEEDS_RETEST', message: `${testCode(id)} failed — record a new ${t.level.toLowerCase()} test on this machine first, then void this one` })
     }
+    // Re-audit L3: voiding must not bring back an older PASS from behind an earlier voided FAIL. Refuse when this test
+    // is the only live test of its machine/technology/level that is newer than the latest voided FAIL before it.
+    const voidedBefore = await this.prisma.mcap_test.findMany({
+      where: { machine_id: t.machine_id, technology: t.technology, level: t.level, void_at: { not: null }, tested_at: { lte: t.tested_at }, id: { not: t.id } },
+      select: { id: true, tested_at: true, result: true, qc_status: true, qc_result: true },
+      orderBy: [{ tested_at: 'desc' }, { id: 'desc' }],
+    })
+    const lastVoidedFail = voidedBefore.find(v => effectiveResult({ result: v.result as Verdict, qc_status: v.qc_status, qc_result: (v.qc_result as Verdict | null) ?? null }) === 'FAIL')
+    if (lastVoidedFail) {
+      const others = await this.prisma.mcap_test.count({ where: {
+        machine_id: t.machine_id, technology: t.technology, level: t.level, void_at: null, id: { not: t.id },
+        OR: [{ tested_at: { gt: lastVoidedFail.tested_at } }, { tested_at: lastVoidedFail.tested_at, id: { gt: lastVoidedFail.id } }],
+      } })
+      if (!others) throw new ConflictException({ code: 'VOID_FAIL_NEEDS_RETEST', message: `${testCode(id)} is the only test after a voided failed ${t.level.toLowerCase()} test — record a new test first, then void this one` })
+    }
     // ponytail: the newer test could be voided between the count and this update; two simultaneous voids only.
     const u = await this.prisma.mcap_test.updateMany({ where: { id, void_at: null }, data: { void_uid: uid, void_at: new Date(), void_reason: reason } })
     if (u.count === 0) throw new ConflictException(`${testCode(id)} is already void`)

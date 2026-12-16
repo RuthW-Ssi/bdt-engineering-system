@@ -122,7 +122,7 @@ function Submitted({ t, onAgain }: { t: CapabilityTest; onAgain: () => void }) {
     <div className="mx-auto max-w-md p-4 space-y-4">
       <h1 className="text-xl font-semibold">{t.code} saved</h1>
       <div className="text-base">System result: <ResultPill result={t.effective_result} /></div>
-      {t.qc_status === 'PENDING' && <div className="text-base text-amber-800">QC (someone else) should re-measure this test. A weekly or monthly test counts with a warning until then; QC can only lower the result, never raise it.</div>}
+      {t.qc_status === 'PENDING' && <div className="text-base text-amber-800">QC (someone else) should re-measure this test. A weekly or monthly test does not count until QC has re-measured it; until then the machine's weekly/monthly status stays as it was. QC can only lower the result, never raise it.</div>}
       {t.suspect && <div role="alert" className="rounded border border-amber-300 bg-amber-50 p-3 text-base text-amber-900">Flagged as suspect ({t.suspect}): the readings repeat the previous tests.</div>}
       {t.label && <div><div className="text-base mb-1">Write this code on the test piece and stick the label:</div><img src={t.label.qr} alt={`QR ${t.code}`} style={{ width: 160, height: 160 }} /></div>}
       <Link className="block text-base text-blue-600 underline" to={`/machine-capability/tests/${t.id}`}>Open test</Link>

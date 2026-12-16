@@ -220,10 +220,10 @@ export interface TestLite {
   max_reliable_len_mm: number | null
 }
 
-/** QC MISMATCH: the worse of the operator and the QC verdict — a QC re-measure can only downgrade a test, never lift
- *  a FAIL to PASS (S30-CAP-AUD #2). */
+/** Once QC has re-measured (CONFIRMED or MISMATCH): the worse of the operator and the QC verdict — a QC re-measure can
+ *  only downgrade a test, never lift a FAIL to PASS (S30-CAP-AUD #2, re-audit L2). */
 export const effectiveResult = (t: Pick<TestLite, 'result' | 'qc_status' | 'qc_result'>): Verdict =>
-  t.qc_status === 'MISMATCH' && t.qc_result ? worst([t.result, t.qc_result]) : t.result
+  t.qc_result ? worst([t.result, t.qc_result]) : t.result
 
 const newestFirst = (a: TestLite, b: TestLite) => b.tested_at.getTime() - a.tested_at.getTime() || b.id - a.id
 const latestOf = (tests: TestLite[], level: Level) => tests.filter(t => t.level === level).sort(newestFirst)[0] ?? null

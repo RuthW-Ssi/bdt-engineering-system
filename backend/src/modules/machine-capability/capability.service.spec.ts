@@ -29,7 +29,8 @@ function build(opts: { configs?: Row[]; perms?: Row | null; photoExists?: boolea
   const cfgOf = (id: number) => s.configs.find(c => c.machine_id === id) ?? null
   const testsWhere = (w: Row) => s.tests.filter(t =>
     (w.machine_id == null || t.machine_id === w.machine_id) && (w.technology == null || t.technology === w.technology)
-    && (w.level == null || t.level === w.level) && (!('void_at' in w) || t.void_at === w.void_at)
+    && (w.level == null || t.level === w.level) && (!('void_at' in w) || (w.void_at && typeof w.void_at === 'object' && 'not' in w.void_at ? t.void_at !== w.void_at.not : t.void_at === w.void_at))
+    && (!w.tested_at?.lte || t.tested_at <= w.tested_at.lte) && (w.id?.not == null || t.id !== w.id.not)
     && (!w.shift_date?.lt || t.shift_date < w.shift_date.lt) && (!w.shift_date?.gte || t.shift_date >= w.shift_date.gte)
     && (!w.OR || w.OR.some((o: Row) => (o.tested_at?.gt && t.tested_at > o.tested_at.gt) || (o.id?.gt && +t.tested_at === +o.tested_at && t.id > o.id.gt))))
   const prisma: Row = {
@@ -270,6 +271,16 @@ describe('CapabilityService', () => {
       await svc.createTest(5, { ...quickBody(okReadings), machine_id: 7 } as any, new Date('2026-12-16T02:00:00Z'))
       await svc.voidTest(9, failId, 'wrong machine picked')
       expect(s.tests[0].void_reason).toBe('wrong machine picked')
+    })
+    it('#8 void chain: the only test after a voided FAIL cannot be voided (would bring back an older PASS)', async () => {
+      const { svc, s } = build({ configs: [ENFORCE_PLASMA] })
+      await svc.createTest(5, quickBody(okReadings) as any, new Date('2026-12-16T00:30:00Z'))
+      await svc.createTest(5, { ...quickBody(failing), photo_key: 'capability/t-fail.jpg' } as any, new Date('2026-12-16T01:00:00Z'))
+      await svc.createTest(5, { ...quickBody(okReadings), photo_key: 'capability/t-retest.jpg' } as any, new Date('2026-12-16T02:00:00Z'))
+      const [, failT, retest] = s.tests
+      await svc.voidTest(9, failT.id, 'wrong machine picked')
+      expect((await errOf(svc.voidTest(9, retest.id, 'wrong machine picked'))).getResponse()).toMatchObject({ code: 'VOID_FAIL_NEEDS_RETEST' })
+      expect(retest.void_at).toBeNull()
     })
     it('#8 a PASS can be voided without a re-test; a QC-mismatched PASS that QC failed counts as FAIL', async () => {
       const { svc, s } = build({ configs: [ENFORCE_PLASMA] })

@@ -134,6 +134,8 @@ describe('capability-rules', () => {
       expect(eff('LIMITED', 'PASS')).toBe('LIMITED')
       expect(eff('PASS', 'LIMITED')).toBe('LIMITED')
       expect(effectiveResult({ result: 'FAIL', qc_status: 'CONFIRMED', qc_result: 'PASS' })).toBe('FAIL')
+      expect(effectiveResult({ result: 'PASS', qc_status: 'CONFIRMED', qc_result: 'FAIL' })).toBe('FAIL') // CONFIRMED but QC crossed the limit
+      expect(effectiveResult({ result: 'PASS', qc_status: 'PENDING', qc_result: null })).toBe('PASS')
       // a failing quick that QC "passes" stays failed: no valid quick, LATEST_FAIL stands
       const lifted = [T('QUICK', '2026-12-16T01:00:00Z', { result: 'FAIL', qc_status: 'MISMATCH', qc_result: 'PASS' }), ...healthy().slice(1)]
       expect(codes(decide(input({ tests: lifted })))).toEqual(['BLOCK:NO_QUICK_TODAY', 'BLOCK:LATEST_FAIL'])
