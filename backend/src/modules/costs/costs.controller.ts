@@ -12,6 +12,7 @@ import { RequiresPermission } from '../../common/decorators/permission.decorator
 import { CurrentUser } from '../../common/decorators/current-user.decorator'
 import { JwtPayload } from '../auth/auth.service'
 import { CostsService } from './costs.service'
+import { MaterialProgressImportDto } from './dto/material-progress-import.dto'
 import { UploadCostImportDto } from './dto/upload-cost-import.dto'
 import { CreateAliasDto, ProjectCostQueryDto } from './dto/output.dto'
 import { FreezeV1Dto, UnfreezeV1Dto, VersionsQueryDto } from './dto/versions.dto'
@@ -81,6 +82,21 @@ export class CostsController {
     const bad = files.find(f => !/\.xls[xm]?$/i.test(f.originalname))
     if (bad) throw new BadRequestException(`รับเฉพาะ .xlsm / .xlsx — ${bad.originalname}`)
     return this.svc.stageUsage(files, user.sub)
+  }
+
+  @Post('material-progress-imports')
+  @RequiresPermission('costs', 'create')
+  @ApiOperation({ summary: 'Upload a supply-chain Material Progress workbook for one project → STAGED PURCHASE batch (purchase value, not actual)' })
+  @ApiConsumes('multipart/form-data')
+  @UseInterceptors(FileInterceptor('file', { storage: memoryStorage(), limits: { fileSize: MAX_SIZE } }))
+  uploadMaterialProgress(
+    @Body() dto: MaterialProgressImportDto,
+    @CurrentUser() user: JwtPayload,
+    @UploadedFile() file?: { originalname: string; buffer: Buffer },
+  ) {
+    if (!file) throw new BadRequestException('file is required')
+    if (!/\.xls[xm]$/i.test(file.originalname)) throw new BadRequestException('รับเฉพาะ .xlsx หรือ .xlsm')
+    return this.svc.stageMaterialProgress(file, dto.project_code, user.sub)
   }
 
   @Get('aliases')

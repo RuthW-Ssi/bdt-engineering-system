@@ -2,7 +2,7 @@ import { apiClient } from './client'
 
 // Project costing level 1 (UAP2026 PJ 1.1.12) — see backend/src/modules/costs.
 export type CostKind = 'ESTIMATE' | 'BUDGET' | 'ACTUAL'
-export type BatchKind = CostKind | 'OUTPUT' | 'USAGE'
+export type BatchKind = CostKind | 'PURCHASE' | 'OUTPUT' | 'USAGE'
 export type BatchStatus = 'STAGED' | 'POSTED' | 'REVERTED'
 
 export interface CostElement { id: number; code: string; name: string; category: string; is_erection: boolean }
@@ -22,28 +22,47 @@ export interface CostBatch {
 export interface CostRowError { row: number; message: string; level?: 'warn' }
 export interface StagedBatch extends CostBatch {
   errors: CostRowError[]
+  warnings?: string[] // PURCHASE only: non-blocking notes from the parser
   duplicate_of: { id: number; status: BatchStatus } | null
 }
 
+/** How much of the project's cost is in from accounting (ACTUAL) vs Supply Chain PO value (PURCHASE). */
+export interface CostCoverage {
+  budget_elements: number
+  actual_elements: number
+  purchase_only_elements: number
+  budget_actual_elements: number // budgeted elements with actual
+  budget_purchase_only_elements: number // budgeted elements with PO value but no actual
+  missing: string[] // element codes with budget but neither actual nor purchase
+  actual_periods: string[] // YYYY-MM with actual lines
+  actual_budget_pct: number | null
+  complete: boolean // every budgeted element has actual
+}
 export interface CostSummary {
   estimate_cost: number
   budget_cost: number
-  actual_cost: number
+  actual_cost: number // ACTUAL (accounting) only
+  purchase_cost: number // PURCHASE (PO value)
+  known_cost: number // per element: actual if non-zero, else purchase
   variance: number
   budget_used_pct: number | null
   contract_value: number
-  margin: number | null
-  margin_pct: number | null
+  budget_margin: number | null // contract − budget cost
+  budget_margin_pct: number | null
+  actual_margin: number | null // contract − actual cost, only when coverage.complete
+  coverage: CostCoverage
   weight_kg: number
   actual_thb_per_kg: number | null
   budget_thb_per_kg: number | null
 }
+export type LabourGroup = 'EMPLOYEE' | 'OUTSOURCE' | 'SUBCONTRACT'
 export interface ProjectCostRow extends CostSummary { id: number; project_code: string; name: string; state: string }
 
 export interface ProjectCostDetail {
   project: { id: number; project_code: string; name: string; state: string }
   summary: CostSummary
-  by_element: { element_id: number; code: string; name: string; category: string; is_erection: boolean; estimate: number; budget: number; actual: number; variance: number }[]
+  by_element: { element_id: number; code: string; name: string; category: string; is_erection: boolean; estimate: number; budget: number; actual: number; purchase: number; variance: number; actual_periods: string[] }[]
+  labour: { group: LabourGroup; budget: number; actual: number }[] // always EMPLOYEE, OUTSOURCE, SUBCONTRACT
   actual_by_zone: { zone_id: number | null; code: string | null; label: string | null; actual: number }[]
   actual_by_period: { period: string; actual: number }[]
   batches: CostBatch[]
@@ -96,6 +115,12 @@ export function uploadOutputFile(file: File): Promise<StagedBatch> {
   const form = new FormData()
   form.append('file', file)
   return apiClient.post('/costs/output-imports', form, { headers: { 'Content-Type': 'multipart/form-data' } }).then(r => r.data)
+}
+export function uploadMaterialProgress(projectCode: string, file: File): Promise<StagedBatch> {
+  const form = new FormData()
+  form.append('project_code', projectCode)
+  form.append('file', file)
+  return apiClient.post('/costs/material-progress-imports', form, { headers: { 'Content-Type': 'multipart/form-data' } }).then(r => r.data)
 }
 export const getAliases = () => apiClient.get<ProjectAlias[]>('/costs/aliases').then(r => r.data)
 export const addAlias = (alias: string, project_code: string) =>

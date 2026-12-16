@@ -1,4 +1,5 @@
 import { BadRequestException, ConflictException, NotFoundException } from '@nestjs/common'
+import * as XLSX from 'xlsx'
 import { CostsService } from './costs.service'
 
 function batchRow(over: Record<string, unknown> = {}) {
@@ -64,14 +65,14 @@ describe('CostsService.revert', () => {
 })
 
 describe('CostsService.projects', () => {
-  it('splits revenue from cost, computes margin vs budget revenue and THB/kg', async () => {
+  it('splits revenue from cost, computes budget/actual margin, coverage and THB/kg', async () => {
     const prisma: any = {
       cost_line: {
-        groupBy: jest.fn().mockResolvedValue([
+        groupBy: jest.fn(({ by }: any) => Promise.resolve(by.includes('batch_id') ? [
           { batch_id: 1, project_id: 1, element_id: 3, _sum: { amount: 800 } }, // BUDGET cost
           { batch_id: 1, project_id: 1, element_id: 9, _sum: { amount: 1000 } }, // BUDGET revenue
           { batch_id: 2, project_id: 1, element_id: 3, _sum: { amount: 900 } }, // ACTUAL cost
-        ]),
+        ] : [{ project_id: 1, element_id: 3, period: '2026-11', _sum: { amount: 900 } }])),
       },
       cost_import_batch: { findMany: jest.fn().mockResolvedValue([
         { id: 1, kind: 'BUDGET', posted_at: new Date('2026-11-01') },
@@ -87,8 +88,11 @@ describe('CostsService.projects', () => {
     const [row] = await new CostsService(prisma).projects()
     expect(row).toMatchObject({
       project_code: '0X202', budget_cost: 800, actual_cost: 900, variance: 100, budget_used_pct: 112.5,
-      contract_value: 1000, margin: 100, margin_pct: 10, weight_kg: 50, actual_thb_per_kg: 18, budget_thb_per_kg: 16,
+      contract_value: 1000, budget_margin: 200, budget_margin_pct: 20, actual_margin: 100, purchase_cost: 0, known_cost: 900,
+      weight_kg: 50, actual_thb_per_kg: 18, budget_thb_per_kg: 16,
     })
+    expect(row.coverage).toMatchObject({ budget_actual_elements: 1, budget_purchase_only_elements: 0, complete: true, actual_periods: ['2026-11'], missing: [] })
+    expect(row).not.toHaveProperty('margin')
   })
 })
 
@@ -273,5 +277,153 @@ describe('CostsService.projectDetail — plate price batch', () => {
     await new CostsService(prisma).projectDetail('0X225')
     const plateQuery = prisma.cost_line.findMany.mock.calls.find((c: any[]) => c[0].where.element)
     expect(plateQuery[0].where).toMatchObject({ project_id: 1, batch_id: 5 })
+  })
+})
+
+// ── PURCHASE (Material Progress PO value) stays out of V4 / by-period / allocation ──
+
+describe('PURCHASE batches', () => {
+  const PURCHASE_BATCHES = [
+    ...BATCHES.filter(b => b.id !== 2),
+    { id: 4, kind: 'PURCHASE', posted_at: new Date('2026-12-10') },
+    { id: 5, kind: 'PURCHASE', posted_at: new Date('2026-12-01') }, // older import, replaced by batch 4
+  ]
+
+  it('versions(): totals and element rows identical with and without a PURCHASE batch', async () => {
+    const base = {
+      batches: BATCHES.filter(b => b.id !== 2),
+      groups: [
+        { batch_id: 1, project_id: 1, element_id: 2, _sum: { amount: 23597094.45 } },
+        { batch_id: 1, project_id: 1, element_id: 9, _sum: { amount: 25250000 } },
+        { batch_id: 3, project_id: 1, element_id: 2, _sum: { amount: 515343.74 } },
+      ],
+      lines: [
+        { batch_id: 1, element_id: 2, qty: null, uom: null, amount: 23597094.45 },
+        { batch_id: 1, element_id: 9, qty: null, uom: null, amount: 25250000 },
+        { batch_id: 3, element_id: 2, qty: null, uom: null, amount: 515343.74 },
+      ],
+    }
+    const without = await new CostsService(versionsPrisma(base).prisma).versions('0X225')
+    const withPo = await new CostsService(versionsPrisma({
+      batches: PURCHASE_BATCHES,
+      groups: [...base.groups, { batch_id: 4, project_id: 1, element_id: 2, _sum: { amount: 10487348.1 } }],
+      lines: [...base.lines, { batch_id: 4, element_id: 2, qty: 600000, uom: 'kg', amount: 10487348.1 }],
+    }).prisma).versions('0X225')
+    expect(withPo.totals).toEqual(without.totals)
+    expect(withPo.by_element).toEqual(without.by_element)
+    expect(withPo.totals).toMatchObject({ v1: 23597094.45, v4: 515343.74 })
+  })
+
+  it('projectDetail(): PURCHASE in summary/by_element only — never in actual_by_period, output or actual cost; labour groups', async () => {
+    const els = [
+      { id: 2, code: 'MAT-STL', name: 'steel', category: 'MATERIAL', is_erection: false },
+      { id: 4, code: 'LAB-OUT', name: 'outsource', category: 'LABOR', is_erection: false },
+      { id: 9, code: 'REV-CTR', name: 'rev', category: 'REVENUE', is_erection: false },
+    ]
+    // cost lines of posted batches; groupBy answers like Prisma would for the where/by the service sends
+    const raw = [
+      { batch_id: 1, project_id: 1, element_id: 2, zone_id: null, period: '2026-10', amount: 23597094.45 },
+      { batch_id: 1, project_id: 1, element_id: 9, zone_id: null, period: '2026-10', amount: 25250000 },
+      { batch_id: 3, project_id: 1, element_id: 4, zone_id: null, period: '2026-11', amount: 740268 },
+      { batch_id: 4, project_id: 1, element_id: 2, zone_id: null, period: '2026-12', amount: 10487348.1 },
+      { batch_id: 5, project_id: 1, element_id: 2, zone_id: null, period: '2026-09', amount: 1 },
+    ]
+    const groupBy = jest.fn(({ by, where }: any) => {
+      const rows = raw.filter(r => (where.project_id === undefined || where.project_id === r.project_id)
+        && (where.batch_id?.in === undefined || where.batch_id.in.includes(r.batch_id))
+        && (where.element_id?.notIn === undefined || !where.element_id.notIn.includes(r.element_id)))
+      const out = new Map<string, any>()
+      for (const r of rows) {
+        const key = by.map((k: string) => (r as any)[k]).join('|')
+        if (!out.has(key)) out.set(key, { ...Object.fromEntries(by.map((k: string) => [k, (r as any)[k]])), _sum: { amount: 0 } })
+        out.get(key)._sum.amount += r.amount
+      }
+      return Promise.resolve([...out.values()])
+    })
+    const { prisma } = versionsPrisma({ batches: PURCHASE_BATCHES })
+    prisma.cost_line.groupBy = groupBy
+    prisma.cost_element.findMany = jest.fn().mockResolvedValue(els)
+    prisma.production_output = { findMany: jest.fn().mockResolvedValue([]) }
+    const out = await new CostsService(prisma).projectDetail('0X225')
+    expect(out.actual_by_period).toEqual([{ period: '2026-11', actual: 740268 }])
+    expect(out.output.by_period.map(p => [p.period, p.actual])).toEqual([['2026-11', 740268]])
+    expect(out.summary).toMatchObject({
+      actual_cost: 740268, purchase_cost: 10487348.1, known_cost: 11227616.1, budget_margin: 1652905.55, actual_margin: null,
+    })
+    expect(out.summary.coverage).toMatchObject({ budget_elements: 1, purchase_only_elements: 1, budget_actual_elements: 0, budget_purchase_only_elements: 1, missing: [], actual_periods: ['2026-11'], complete: false })
+    expect(out.by_element.find(r => r.code === 'MAT-STL')).toMatchObject({ actual: 0, purchase: 10487348.1, variance: -23597094.45, actual_periods: [] })
+    expect(out.by_element.find(r => r.code === 'LAB-OUT')).toMatchObject({ actual: 740268, purchase: 0, actual_periods: ['2026-11'] })
+    expect(out.labour).toEqual([
+      { group: 'EMPLOYEE', budget: 0, actual: 0 },
+      { group: 'OUTSOURCE', budget: 0, actual: 740268 },
+      { group: 'SUBCONTRACT', budget: 0, actual: 0 },
+    ])
+  })
+})
+
+describe('CostsService.stageMaterialProgress', () => {
+  const mpBook = (project: string, amounts: number[]) => {
+    const rows: unknown[][] = [['SC Materials Progress'], ['Project:', project], [], [null, 'Lot', 'Descriptions'], []]
+    rows[4][3] = 'Materials'
+    const cat = Array(18).fill(null); cat[0] = 'B'; cat[1] = 'Steel Accessory'; cat[16] = amounts.reduce((a, b) => a + b, 0)
+    rows.push(cat)
+    for (const a of amounts) { const l = Array(18).fill(null); l[3] = 'Bolt'; l[10] = new Date(2026, 8, 30, 12); l[16] = a; rows.push(l) }
+    const wb = XLSX.utils.book_new()
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(rows, { cellDates: true }), '1')
+    return XLSX.write(wb, { type: 'buffer', bookType: 'xlsx', cellDates: true }) as Buffer
+  }
+  function mpPrisma(project: unknown, duplicate: unknown = null) {
+    const create = jest.fn(({ data }: any) => Promise.resolve({
+      id: 11, kind: data.kind, file_name: data.file_name, status: 'STAGED', row_count: data.row_count, error_count: data.error_count,
+      total_amount: data.total_amount, create_uid: data.create_uid, create_date: new Date(), posted_uid: null, posted_at: null, reverted_uid: null, reverted_at: null,
+    }))
+    const prisma: any = {
+      project: { findFirst: jest.fn().mockResolvedValue(project) },
+      cost_element: { findMany: jest.fn().mockResolvedValue([{ id: 5, code: 'MAT-SEC' }]) },
+      cost_import_batch: { findFirst: jest.fn().mockResolvedValue(duplicate), create },
+    }
+    return { prisma, create }
+  }
+  const file = (name: string, buffer: Buffer) => ({ originalname: name, buffer })
+
+  it('unknown project → 404, nothing staged', async () => {
+    const { prisma, create } = mpPrisma(null)
+    await expect(new CostsService(prisma).stageMaterialProgress(file('mp.xlsx', mpBook('0X225', [10])), '0X999', 1))
+      .rejects.toBeInstanceOf(NotFoundException)
+    expect(create).not.toHaveBeenCalled()
+  })
+
+  it('happy path stages PURCHASE rows with ids resolved', async () => {
+    const { prisma, create } = mpPrisma({ id: 1, project_code: '0X225' })
+    const out = await new CostsService(prisma).stageMaterialProgress(file('Material Progress 0X225.xlsx', mpBook('0X225', [10, 20.5])), '0x225', 3)
+    const data = create.mock.calls[0][0].data
+    expect(data).toMatchObject({ kind: 'PURCHASE', row_count: 2, error_count: 0, total_amount: 30.5, create_uid: 3 })
+    expect(data.rows).toEqual([
+      expect.objectContaining({ project_id: 1, element_id: 5, amount: 10, period: '2026-09' }),
+      expect.objectContaining({ project_id: 1, element_id: 5, amount: 20.5 }),
+    ])
+    expect(out).toMatchObject({ id: 11, duplicate_of: null, errors: [] })
+  })
+
+  it('parser blocking error (file is another project) → batch with errors, no rows, cannot be posted', async () => {
+    const { prisma, create } = mpPrisma({ id: 1, project_code: '0X225' })
+    const out = await new CostsService(prisma).stageMaterialProgress(file('Material Progress 0X224.xlsx', mpBook('0X224', [10])), '0X225', 3)
+    expect(create.mock.calls[0][0].data).toMatchObject({ kind: 'PURCHASE', row_count: 0, rows: [] })
+    expect(create.mock.calls[0][0].data.error_count).toBeGreaterThan(0)
+    expect(out.errors[0].message).toContain('0X224')
+    const { prisma: p2 } = makePrisma(batchRow({ kind: 'PURCHASE', error_count: 1, rows: [] }))
+    await expect(new CostsService(p2).post(7, 5)).rejects.toBeInstanceOf(BadRequestException)
+  })
+
+  it('duplicate checksum is reported as duplicate_of', async () => {
+    const { prisma } = mpPrisma({ id: 1, project_code: '0X225' }, { id: 4, status: 'POSTED' })
+    const out = await new CostsService(prisma).stageMaterialProgress(file('mp 0X225.xlsx', mpBook('0X225', [10])), '0X225', 3)
+    expect(out.duplicate_of).toEqual({ id: 4, status: 'POSTED' })
+  })
+
+  it('post() writes PURCHASE rows to cost_line like BUDGET', async () => {
+    const { prisma, createMany } = makePrisma(batchRow({ kind: 'PURCHASE' }))
+    await new CostsService(prisma).post(7, 5)
+    expect(createMany).toHaveBeenCalledTimes(1)
   })
 })

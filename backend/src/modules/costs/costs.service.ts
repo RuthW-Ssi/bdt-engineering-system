@@ -4,7 +4,8 @@ import { Prisma } from '@prisma/client'
 import { PrismaService } from '../../prisma/prisma.service'
 import { zoneTotalWeightKg } from '../projects/progress-excel'
 import { buildCostTemplate, CostLookups, parseCostWorkbook, ParsedCostRow } from './cost-import-parser'
-import { BatchInfo, CostKind, countingBatches, emptyTotals, KindTotals, LineGroup, rollup, round2 } from './cost-rollup'
+import { BatchInfo, CostKind, countingBatches, LineGroup, rollup, round2 } from './cost-rollup'
+import { actualPeriods, labourGroups, PeriodGroup, summarize } from './cost-summary'
 import { bomPlateNet, computeVersions, PLATE_ELEMENT, REVENUE, VersionLine } from './cost-versions'
 import { effectiveQty } from '../projects/progress-shared'
 import { OutputRow, parseProductionReport } from './production-report-parser'
@@ -12,6 +13,7 @@ import { allocateByOutput, OutputLine } from './output-allocation'
 import { parseMaterialUsage, UsageRow, usageLabel } from './material-usage-parser'
 import { PlateLine, summarizePlateUsage } from './plate-usage'
 import { parseRateRegister, RateRow } from './rate-register-parser'
+import { parseMaterialProgress } from './material-progress-parser'
 
 interface StagedOutputRow extends OutputRow { project_id: number }
 interface StagedUsageRow extends UsageRow { project_id: number }
@@ -211,6 +213,51 @@ export class CostsService {
     return { ...batch, total_amount: Number(batch.total_amount), duplicate_of: duplicate, errors: errors.slice(0, 200) }
   }
 
+  /**
+   * Supply-chain "Material Progress" workbook → STAGED PURCHASE batch for the chosen project.
+   * Blocking parser errors still create the batch (visible to the user) but post() refuses it.
+   */
+  async stageMaterialProgress(file: { originalname: string; buffer: Buffer }, projectCode: string, uid: number) {
+    const code = projectCode.trim().toUpperCase()
+    const project = await this.prisma.project.findFirst({
+      where: { project_code: { equals: code, mode: 'insensitive' } }, select: { id: true, project_code: true },
+    })
+    if (!project) throw new NotFoundException(`ไม่พบโครงการ ${code}`)
+    const parsed = parseMaterialProgress(file.buffer, file.originalname, project.project_code)
+    const errors = [...parsed.errors]
+    const elements = new Map(
+      (await this.prisma.cost_element.findMany({ where: { active: true }, select: { id: true, code: true } }))
+        .map(e => [e.code.toUpperCase(), e.id]),
+    )
+    const rows: ParsedCostRow[] = []
+    for (const r of parsed.rows) {
+      const elementId = elements.get(r.element_code.toUpperCase())
+      if (elementId === undefined) { errors.push({ row: r.row, message: `ไม่พบ cost element ${r.element_code}` }); continue }
+      rows.push({ ...r, project_id: project.id, element_id: elementId, zone_id: null, zone_code: null })
+    }
+    const warnings = parsed.warnings.map(message => ({ row: 0, message, level: 'warn' }))
+    const checksum = createHash('sha256').update(file.buffer).digest('hex')
+    const duplicate = await this.prisma.cost_import_batch.findFirst({
+      where: { checksum, status: { in: ['STAGED', 'POSTED'] } }, select: { id: true, status: true },
+    })
+    const stagedRows = errors.length ? [] : rows
+    const batch = await this.prisma.cost_import_batch.create({
+      data: {
+        kind: 'PURCHASE', file_name: file.originalname.slice(0, 255), checksum,
+        row_count: stagedRows.length, error_count: errors.length,
+        total_amount: round2(stagedRows.reduce((s, r) => s + r.amount, 0)),
+        rows: stagedRows as unknown as Prisma.InputJsonValue,
+        errors: [...errors, ...warnings] as unknown as Prisma.InputJsonValue,
+        create_uid: uid,
+      },
+      select: BATCH_LIST_SELECT,
+    })
+    return {
+      ...batch, total_amount: Number(batch.total_amount), duplicate_of: duplicate,
+      errors: errors.slice(0, 200), warnings: parsed.warnings.slice(0, 200),
+    }
+  }
+
   listAliases() {
     return this.prisma.project_alias.findMany({
       orderBy: { alias: 'asc' },
@@ -398,41 +445,34 @@ export class CostsService {
     return new Map([...by].map(([k, v]) => [k, zoneTotalWeightKg(v)]))
   }
 
-  private static summarize(perEl: Map<number, KindTotals> | undefined, revenueIds: Set<number>, kg: number) {
-    const cost = emptyTotals()
-    const revenue = emptyTotals()
-    for (const [elId, t] of perEl ?? []) {
-      const target = revenueIds.has(elId) ? revenue : cost
-      for (const k of Object.keys(t) as CostKind[]) target[k] += t[k]
-    }
-    const contract = revenue.BUDGET || revenue.ESTIMATE || revenue.ACTUAL || 0
-    const margin = contract ? contract - cost.ACTUAL : null
-    return {
-      estimate_cost: round2(cost.ESTIMATE),
-      budget_cost: round2(cost.BUDGET),
-      actual_cost: round2(cost.ACTUAL),
-      variance: round2(cost.ACTUAL - cost.BUDGET), // + = over budget
-      budget_used_pct: cost.BUDGET ? round2((cost.ACTUAL / cost.BUDGET) * 100) : null,
-      contract_value: round2(contract),
-      margin: margin === null ? null : round2(margin),
-      margin_pct: margin === null ? null : round2((margin / contract) * 100),
-      weight_kg: round2(kg),
-      actual_thb_per_kg: kg > 0 ? round2(cost.ACTUAL / kg) : null,
-      budget_thb_per_kg: kg > 0 && cost.BUDGET ? round2(cost.BUDGET / kg) : null,
-    }
+  /** Σ ACTUAL per project / element / period over the posted ACTUAL batches (revenue left out). */
+  private async actualPeriodGroups(batches: BatchInfo[], revenueIds: number[], projectId?: number) {
+    const ids = batches.filter(b => b.kind === 'ACTUAL').map(b => b.id)
+    if (!ids.length) return []
+    const groups = await this.prisma.cost_line.groupBy({
+      by: ['project_id', 'element_id', 'period'], _sum: { amount: true },
+      where: { batch_id: { in: ids }, element_id: { notIn: revenueIds }, ...(projectId ? { project_id: projectId } : {}) },
+    })
+    return groups.map(g => ({ project_id: g.project_id, element_id: g.element_id, period: g.period, amount: Number(g._sum.amount ?? 0) }))
   }
 
   /** One row per project that has any posted cost. */
   async projects() {
-    const { tree, elements } = await this.postedRollup()
+    const { tree, elements, batches } = await this.postedRollup()
     const ids = [...tree.keys()]
-    const [projects, kg] = await Promise.all([
+    const revenueIds = elements.filter(e => e.category === REVENUE).map(e => e.id)
+    const [projects, kg, periods] = await Promise.all([
       this.prisma.project.findMany({ where: { id: { in: ids } }, select: { id: true, project_code: true, name: true, state: true } }),
       this.weightKg(ids),
+      this.actualPeriodGroups(batches, revenueIds),
     ])
-    const revenueIds = new Set(elements.filter(e => e.category === REVENUE).map(e => e.id))
+    const periodsOf = new Map<number, PeriodGroup[]>()
+    for (const g of periods) {
+      if (!periodsOf.has(g.project_id)) periodsOf.set(g.project_id, [])
+      periodsOf.get(g.project_id)!.push(g)
+    }
     return projects
-      .map(p => ({ ...p, ...CostsService.summarize(tree.get(p.id), revenueIds, kg.get(p.id) ?? 0) }))
+      .map(p => ({ ...p, ...summarize(tree.get(p.id), elements, kg.get(p.id) ?? 0, periodsOf.get(p.id)) }))
       .sort((a, b) => a.project_code.localeCompare(b.project_code))
   }
 
@@ -442,7 +482,8 @@ export class CostsService {
     const { tree, batches, lineGroups, elements, counting } = await this.postedRollup(project.id)
     const perEl = tree.get(project.id)
     const kg = (await this.weightKg([project.id])).get(project.id) ?? 0
-    const revenueIds = new Set(elements.filter(e => e.category === REVENUE).map(e => e.id))
+    const revenueIds = elements.filter(e => e.category === REVENUE).map(e => e.id)
+    const periods = await this.actualPeriodGroups(batches, revenueIds, project.id)
 
     const byElement = elements
       .filter(e => perEl?.has(e.id))
@@ -450,19 +491,18 @@ export class CostsService {
         const t = perEl!.get(e.id)!
         return {
           element_id: e.id, code: e.code, name: e.name, category: e.category, is_erection: e.is_erection,
-          estimate: round2(t.ESTIMATE), budget: round2(t.BUDGET), actual: round2(t.ACTUAL),
-          variance: round2(t.ACTUAL - t.BUDGET),
+          estimate: round2(t.ESTIMATE), budget: round2(t.BUDGET), actual: round2(t.ACTUAL), purchase: round2(t.PURCHASE),
+          variance: round2(t.ACTUAL - t.BUDGET), actual_periods: actualPeriods(periods, e.id),
         }
       })
 
-    // Actual by zone and by month (ACTUAL batches only; revenue left out).
+    // Actual by zone and by month (ACTUAL batches only — never PURCHASE; revenue left out).
     const actualBatchIds = batches.filter(b => b.kind === 'ACTUAL').map(b => b.id)
     const costWhere: Prisma.cost_lineWhereInput = {
-      project_id: project.id, batch_id: { in: actualBatchIds }, element_id: { notIn: [...revenueIds] },
+      project_id: project.id, batch_id: { in: actualBatchIds }, element_id: { notIn: revenueIds },
     }
-    const [zoneGroups, periodGroups, zones] = await Promise.all([
+    const [zoneGroups, zones] = await Promise.all([
       this.prisma.cost_line.groupBy({ by: ['zone_id'], where: costWhere, _sum: { amount: true } }),
-      this.prisma.cost_line.groupBy({ by: ['period'], where: costWhere, _sum: { amount: true }, orderBy: { period: 'asc' } }),
       this.prisma.project_zone.findMany({ where: { project_id: project.id }, select: { id: true, code: true, label: true } }),
     ])
     const zoneById = new Map(zones.map(z => [z.id, z]))
@@ -475,7 +515,9 @@ export class CostsService {
       where: { id: { in: [...touching] } }, orderBy: { id: 'desc' }, select: BATCH_LIST_SELECT,
     })
 
-    const actualByPeriod = periodGroups.map(g => ({ period: g.period, actual: round2(Number(g._sum.amount ?? 0)) }))
+    const byPeriod = new Map<string, number>()
+    for (const g of periods) byPeriod.set(g.period, (byPeriod.get(g.period) ?? 0) + g.amount)
+    const actualByPeriod = [...byPeriod].sort(([a], [b]) => a.localeCompare(b)).map(([period, actual]) => ({ period, actual: round2(actual) }))
     const output = allocateByOutput(await this.projectOutput(project.id), actualByPeriod, basis)
     const [plates, platePrice] = await Promise.all([
       this.projectPlates(project.id),
@@ -484,7 +526,8 @@ export class CostsService {
 
     return {
       project,
-      summary: CostsService.summarize(perEl, revenueIds, kg),
+      summary: summarize(perEl, elements, kg, periods),
+      labour: labourGroups(perEl, elements),
       output,
       plate_usage: summarizePlateUsage(plates, planLossPct, platePrice),
       by_element: byElement,
@@ -593,8 +636,7 @@ export class CostsService {
     const { tree, batches, elements, counting } = await this.postedRollup(project.id)
     const batchId = CostsService.budgetBatchOf(counting.get(project.id), batches)
     if (batchId == null) throw new BadRequestException(`${code} ยังไม่มีงบ (BUDGET) ที่ post แล้ว`)
-    const revenueIds = new Set(elements.filter(e => e.category === REVENUE).map(e => e.id))
-    const total = CostsService.summarize(tree.get(project.id), revenueIds, 0).budget_cost
+    const total = summarize(tree.get(project.id), elements, 0).budget_cost
     const row = await this.prisma.cost_version.create({
       data: { project_id: project.id, code: 'V1', status: 'FROZEN', batch_id: batchId, total_amount: total, note: note?.trim() || null, create_uid: uid },
     })
