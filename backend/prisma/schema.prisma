@@ -729,6 +729,7 @@ model mrp_workcenter {
   managed_wip_storages  wip_storage[]            @relation("WcManagerWip")
   wip_storage_ios       wip_storage_io[]         @relation("WcWipIO")
   operator_workcenters  operator_workcenter[]    @relation("WcOperatorWC")
+  mcap_machines         mcap_machine[] // CNC capability check
 }
 
 // ── 🟦 Routing Operation (Odoo mrp.routing.workcenter — Sprint 4.2: bound to template) ──
@@ -1379,14 +1380,18 @@ model equipment_resource {
   // Machine/Tool fields
   qty                 Int? // stock quantity — used when type='machine'|'handling'|'tool'
 
-  op_act_tools     op_act_tool[]
+  op_act_tools      op_act_tool[]
   // Sprint 11: Activity Library
-  activity_tools   activity_tool[]          @relation("activity_tool_resource")
-  op_act_materials op_act_material[]        @relation("op_act_material_resource")
+  activity_tools    activity_tool[]          @relation("activity_tool_resource")
+  op_act_materials  op_act_material[]        @relation("op_act_material_resource")
   // T-MACH.01: Machine Tracker relations
-  maintenance_logs maintenance_log[]
-  repair_tickets   repair_ticket[]
-  status_history   machine_status_history[]
+  maintenance_logs  maintenance_log[]
+  repair_tickets    repair_ticket[]
+  status_history    machine_status_history[]
+  // CNC capability check (S30-CAP)
+  mcap_config       mcap_machine?
+  mcap_tests        mcap_test[]
+  pp_cutting_orders pp_cutting_order[]       @relation("pp_co_machine")
 }
 
 model op_act_tool {
@@ -2958,30 +2963,39 @@ model pp_plate {
 
 // One physical plate's worth of a nesting (nesting.count = n → seq 1..n). Code CO-000045 is derived from id.
 model pp_cutting_order {
-  id              Int                  @id @default(autoincrement())
-  nesting_id      Int
-  nesting         cutting_plan_nesting @relation(fields: [nesting_id], references: [id], onDelete: Restrict)
-  seq             Int                  @default(1)
-  status          String               @default("DRAFT") @db.VarChar(10) // DRAFT | RESERVED | ISSUED | CUT; CHECK (status = DRAFT) = (plate_id IS NULL)
-  plate_id        Int?                 @unique
-  plate           pp_plate?            @relation("pp_co_plate", fields: [plate_id], references: [id], onDelete: Restrict)
-  override_reason String?              @db.VarChar(200) // grade/size fit override (never thickness)
-  reserved_uid    Int?
-  reserved_at     DateTime?            @db.Timestamptz
-  issued_uid      Int?
-  issued_at       DateTime?            @db.Timestamptz
-  cut_uid         Int?
-  cut_at          DateTime?            @db.Timestamptz
-  create_uid      Int
-  create_user     res_users            @relation("pp_cutting_order_create", fields: [create_uid], references: [id])
-  create_date     DateTime             @default(now()) @db.Timestamptz
-  write_date      DateTime             @updatedAt @db.Timestamptz
+  id                         Int                  @id @default(autoincrement())
+  nesting_id                 Int
+  nesting                    cutting_plan_nesting @relation(fields: [nesting_id], references: [id], onDelete: Restrict)
+  seq                        Int                  @default(1)
+  status                     String               @default("DRAFT") @db.VarChar(10) // DRAFT | RESERVED | ISSUED | CUT; CHECK (status = DRAFT) = (plate_id IS NULL)
+  plate_id                   Int?                 @unique
+  plate                      pp_plate?            @relation("pp_co_plate", fields: [plate_id], references: [id], onDelete: Restrict)
+  override_reason            String?              @db.VarChar(200) // grade/size fit override (never thickness)
+  reserved_uid               Int?
+  reserved_at                DateTime?            @db.Timestamptz
+  issued_uid                 Int?
+  issued_at                  DateTime?            @db.Timestamptz
+  cut_uid                    Int?
+  cut_at                     DateTime?            @db.Timestamptz
+  // CNC capability check (S30-CAP): machine chosen at issue; override of a BLOCK verdict forces 100% QC of the parts.
+  machine_id                 Int?
+  machine                    equipment_resource?  @relation("pp_co_machine", fields: [machine_id], references: [id], onDelete: Restrict)
+  capability_override_reason String?              @db.VarChar(200) // CHECK: reason and uid set together
+  capability_override_uid    Int?
+  qc_100                     Boolean              @default(false)
+  qc_100_done_uid            Int? // CHECK: done only when qc_100
+  qc_100_done_at             DateTime?            @db.Timestamptz
+  create_uid                 Int
+  create_user                res_users            @relation("pp_cutting_order_create", fields: [create_uid], references: [id])
+  create_date                DateTime             @default(now()) @db.Timestamptz
+  write_date                 DateTime             @updatedAt @db.Timestamptz
 
   remnants pp_plate[]    @relation("pp_plate_source_co")
   tags     pp_part_tag[]
 
   @@unique([nesting_id, seq])
   @@index([status])
+  @@index([machine_id])
 }
 
 // One QR tag per Cutting Order × part mark (order_part), qty = nested per plate.
@@ -3166,4 +3180,92 @@ model pp_project_setting {
   kit_gate_mode String   @default("OFF") @db.VarChar(5) // OFF | WARN | BLOCK (WO release gate)
   write_uid     Int?
   write_date    DateTime @updatedAt @db.Timestamptz
+}
+
+// ── CNC capability check (S30-CAP, plan part-production/p2-dev-plan.md §2 B / §3) ─────────────────────────────
+// Per-machine config. No row = mode OFF (no check anywhere). Statuses/levels are varchar + CHECK in SQL.
+model mcap_machine {
+  machine_id            Int                @id
+  machine               equipment_resource @relation(fields: [machine_id], references: [id], onDelete: Cascade)
+  mode                  String             @default("OFF") @db.VarChar(8) // OFF | WARN | ENFORCE
+  technologies          String[]           @db.VarChar(12) // PLASMA | GAS | PIPE_PLASMA | DRILL
+  workcenter_id         Int?
+  workcenter            mrp_workcenter?    @relation(fields: [workcenter_id], references: [id], onDelete: SetNull)
+  consumable_changed_at DateTime?          @db.Timestamptz // a QUICK test is valid only when tested after this
+  write_uid             Int?
+  write_date            DateTime           @updatedAt @db.Timestamptz
+}
+
+// Versioned acceptance criteria: an edit inserts a new row (version + 1) and deactivates the old one; tests keep a
+// snapshot. limit(t) = base + per_thk × t. ABS_DEV: |measured − nominal| ≤ limit; MAX: measured ≤ limit;
+// RANGE: pass_limit ≤ measured ≤ limited_limit (lo/hi, no LIMITED band). Null limits = recorded only (INFO).
+model mcap_criterion {
+  id              Int      @id @default(autoincrement())
+  level           String   @db.VarChar(8) // QUICK | WEEKLY | MONTHLY
+  technology      String   @db.VarChar(12)
+  thick_min_mm    Decimal? @db.Decimal(6, 2) // null = any
+  thick_max_mm    Decimal? @db.Decimal(6, 2)
+  metric          String   @db.VarChar(24)
+  unit            String   @db.VarChar(8)
+  eval            String   @db.VarChar(8) // ABS_DEV | MAX | RANGE
+  pass_base       Decimal? @db.Decimal(8, 3)
+  pass_per_thk    Decimal  @default(0) @db.Decimal(8, 3)
+  limited_base    Decimal? @db.Decimal(8, 3)
+  limited_per_thk Decimal  @default(0) @db.Decimal(8, 3)
+  min_readings    Int      @default(1)
+  basis           String   @db.VarChar(10) // ASSUMPTION | STANDARD | STUDY
+  source_ref      String?  @db.VarChar(120)
+  version         Int      @default(1)
+  active          Boolean  @default(true)
+  valid_from      DateTime @default(now()) @db.Timestamptz
+  create_uid      Int?
+  create_date     DateTime @default(now()) @db.Timestamptz
+
+  @@index([level, technology, active])
+}
+
+// One capability test (TP-000123). Immutable: a wrong test is voided and re-done. result / measurement verdicts are
+// always computed by the server from the criteria_snapshot — never sent by the client.
+model mcap_test {
+  id                  Int                @id @default(autoincrement())
+  machine_id          Int
+  machine             equipment_resource @relation(fields: [machine_id], references: [id], onDelete: Restrict)
+  level               String             @db.VarChar(8)
+  technology          String             @db.VarChar(12)
+  thick_mm            Decimal            @db.Decimal(6, 2)
+  trigger             String             @db.VarChar(14) // SHIFT_START | CONSUMABLE | SCHEDULED | AFTER_REPAIR | RETEST
+  tested_at           DateTime           @default(now()) @db.Timestamptz
+  shift_date          DateTime           @db.Date // Asia/Bangkok calendar day of tested_at
+  operator_uid        Int
+  photo_key           String             @db.VarChar(300) // file-storage key under capability/ (CHECK)
+  result              String             @db.VarChar(8) // PASS | LIMITED | FAIL (operator readings)
+  max_reliable_len_mm Decimal?           @db.Decimal(10, 1) // WEEKLY: size tolerance ÷ error per metre
+  criteria_snapshot   Json
+  suspect             String?            @db.VarChar(20) // IDENTICAL_VALUES
+  qc_status           String             @default("NONE") @db.VarChar(10) // NONE | PENDING | CONFIRMED | MISMATCH
+  qc_result           String?            @db.VarChar(8) // verdict of the QC readings (used when MISMATCH)
+  qc_uid              Int?
+  qc_at               DateTime?          @db.Timestamptz
+  void_uid            Int?
+  void_at             DateTime?          @db.Timestamptz
+  void_reason         String?            @db.VarChar(200)
+
+  measurements mcap_measurement[]
+
+  @@index([machine_id, technology, level, tested_at(sort: Desc)])
+  @@index([qc_status])
+}
+
+model mcap_measurement {
+  id        Int       @id @default(autoincrement())
+  test_id   Int
+  test      mcap_test @relation(fields: [test_id], references: [id], onDelete: Cascade)
+  source    String    @db.VarChar(8) // OPERATOR | QC
+  metric    String    @db.VarChar(24)
+  sample_no Int       @db.SmallInt
+  nominal   Decimal?  @db.Decimal(10, 3)
+  measured  Decimal   @db.Decimal(10, 3)
+  verdict   String    @db.VarChar(8) // PASS | LIMITED | FAIL | INFO
+
+  @@unique([test_id, source, metric, sample_no])
 }

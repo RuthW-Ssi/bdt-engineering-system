@@ -106,7 +106,9 @@ function build() {
       }
     }),
   }
-  return { s, prisma, svc: new CuttingOrdersService(prisma as any) }
+  // capability gate (S30-CAP): no machine config → no check, as P1 — the real gate has its own spec
+  const capability = { gateIssue: jest.fn(async () => ({ machine_id: null, decision: null, override_reason: null })) }
+  return { s, prisma, capability, svc: new CuttingOrdersService(prisma as any, capability as any) }
 }
 
 const NESTING = {
@@ -272,6 +274,52 @@ describe('CuttingOrdersService', () => {
       await expect(seed().svc.release(7, 45)).rejects.toBeInstanceOf(ConflictException)
       await expect(seed('CUT', 'CONSUMED').svc.release(7, 45)).rejects.toBeInstanceOf(ConflictException)
       await expect(seed().svc.issue(7, 45)).rejects.toBeInstanceOf(ConflictException)
+    })
+  })
+
+  describe('capability gate (S30-CAP)', () => {
+    const BLOCKED = { verdict: 'BLOCK', mode: 'ENFORCE', reasons: [{ code: 'NO_QUICK_TODAY', severity: 'BLOCK', message: 'x' }] }
+    it('passes nesting technology / thickness and the body to the gate; no machine → CO row untouched by capability', async () => {
+      const { s, svc, capability } = seed('RESERVED', 'RESERVED')
+      s.nestings[0].technology = 'Plasma [PlainCuttingUnit]'
+      const r = await svc.issue(7, 45, {}, { sub: 7, role: 'BTE' })
+      expect(capability.gateIssue).toHaveBeenCalledWith(expect.objectContaining({ nesting_id: 10, technology: 'Plasma [PlainCuttingUnit]', thick_mm: 12, machine_id: null, override_reason: null }))
+      expect(s.cos[0].machine_id).toBeUndefined()
+      expect(s.cos[0].qc_100).toBeUndefined()
+      expect(r.capability).toBeNull()
+    })
+    it('a gate error stops the issue before anything changes', async () => {
+      const { s, svc, capability } = seed('RESERVED', 'RESERVED')
+      capability.gateIssue.mockRejectedValueOnce(new ConflictException({ code: 'CAPABILITY_BLOCK' }))
+      await expect(svc.issue(7, 45, { machine_id: 3 })).rejects.toBeInstanceOf(ConflictException)
+      expect(s.cos[0].status).toBe('RESERVED')
+      expect(s.history).toHaveLength(0)
+    })
+    it('override: machine + reason + qc_100 stored with history; release clears them; qc100-done once', async () => {
+      const { s, svc, capability } = seed('RESERVED', 'RESERVED')
+      capability.gateIssue.mockResolvedValueOnce({ machine_id: 3, decision: BLOCKED, override_reason: 'urgent, QC checks all parts' } as any)
+      const r = await svc.issue(7, 45, { machine_id: 3, capability_override_reason: 'urgent, QC checks all parts' })
+      expect(s.cos[0]).toMatchObject({ status: 'ISSUED', machine_id: 3, capability_override_reason: 'urgent, QC checks all parts', capability_override_uid: 7, qc_100: true })
+      expect(s.history.map((x: Row) => x.field)).toEqual(['status', 'status', 'location', 'machine_id', 'capability_override', 'qc_100'])
+      expect(r.capability).toMatchObject({ machine_id: 3, verdict: 'BLOCK', overridden: true })
+      s.cos[0].qc_100_done_at = null
+      await svc.qc100Done(9, 45)
+      expect(s.cos[0]).toMatchObject({ qc_100_done_uid: 9 })
+      await expect(svc.qc100Done(9, 45)).rejects.toBeInstanceOf(ConflictException)
+      await svc.release(7, 45)
+      expect(s.cos[0]).toMatchObject({ status: 'DRAFT', machine_id: null, capability_override_reason: null, capability_override_uid: null, qc_100: false, qc_100_done_at: null })
+    })
+    it('WARN: machine stored, no qc_100, warnings returned', async () => {
+      const { s, svc, capability } = seed('RESERVED', 'RESERVED')
+      capability.gateIssue.mockResolvedValueOnce({ machine_id: 3, decision: { ...BLOCKED, verdict: 'WARN' }, override_reason: null } as any)
+      const r = await svc.issue(7, 45, { machine_id: 3 })
+      expect(s.cos[0].machine_id).toBe(3)
+      expect(s.cos[0].qc_100).toBeUndefined()
+      expect(r.capability).toMatchObject({ verdict: 'WARN', overridden: false })
+    })
+    it('qc100-done on an order without 100% QC → 409', async () => {
+      const { svc } = seed('ISSUED', 'ISSUED')
+      await expect(svc.qc100Done(9, 45)).rejects.toBeInstanceOf(ConflictException)
     })
   })
 
