@@ -14,6 +14,7 @@ import { JwtPayload } from '../auth/auth.service'
 import { CostsService } from './costs.service'
 import { UploadCostImportDto } from './dto/upload-cost-import.dto'
 import { CreateAliasDto, ProjectCostQueryDto } from './dto/output.dto'
+import { FreezeV1Dto, UnfreezeV1Dto, VersionsQueryDto } from './dto/versions.dto'
 
 const MAX_SIZE = 10 * 1024 * 1024
 const MAX_USAGE_FILES = 60
@@ -143,5 +144,52 @@ export class CostsController {
   @ApiOperation({ summary: 'One project: by cost element, actual by zone and by month, output, plate usage, batches' })
   project(@Param('code') code: string, @Query() q: ProjectCostQueryDto) {
     return this.svc.projectDetail(code, q.basis, q.plan_loss)
+  }
+
+  @Get('projects/:code/versions')
+  @RequiresPermission('costs', 'view')
+  @ApiOperation({ summary: 'V1 (budget, frozen or latest) vs V3 (BOM plate qty) vs V4 (actual) per element, plate qty view, by zone' })
+  versions(@Param('code') code: string, @Query() q: VersionsQueryDto) {
+    return this.svc.versions(code, q.plan_loss)
+  }
+
+  @Post('projects/:code/versions/v1/freeze')
+  @RequiresPermission('costs', 'update')
+  @ApiOperation({ summary: 'Freeze V1: pin the current counting BUDGET batch (400 no budget, 409 already frozen)' })
+  freezeV1(@Param('code') code: string, @Body() dto: FreezeV1Dto, @CurrentUser() user: JwtPayload) {
+    return this.svc.freezeV1(code, dto.note, user.sub)
+  }
+
+  @Post('projects/:code/versions/v1/unfreeze')
+  @RequiresPermission('costs', 'update')
+  @ApiOperation({ summary: 'Unfreeze V1 (reason required); budget goes back to the latest posted BUDGET batch' })
+  unfreezeV1(@Param('code') code: string, @Body() dto: UnfreezeV1Dto, @CurrentUser() user: JwtPayload) {
+    return this.svc.unfreezeV1(code, dto.note, user.sub)
+  }
+
+  // ── Standard-rate register ─────────────────────────────────────────────
+  @Get('rates')
+  @RequiresPermission('costs', 'view')
+  @ApiOperation({ summary: 'All standard-rate rows (every version), rate_code then version desc' })
+  rates() {
+    return this.svc.listRates()
+  }
+
+  @Post('rates/import')
+  @RequiresPermission('costs', 'create')
+  @ApiOperation({ summary: 'Upload the rate workbook (sheet "Rate register") → new DRAFT versions for changed rates' })
+  @ApiConsumes('multipart/form-data')
+  @UseInterceptors(FileInterceptor('file', { storage: memoryStorage(), limits: { fileSize: MAX_SIZE } }))
+  importRates(@CurrentUser() user: JwtPayload, @UploadedFile() file?: { originalname: string; buffer: Buffer }) {
+    if (!file) throw new BadRequestException('file is required')
+    if (!/\.xlsx?$/i.test(file.originalname)) throw new BadRequestException('รับเฉพาะ .xlsx หรือ .xls')
+    return this.svc.importRates(file, user.sub)
+  }
+
+  @Post('rates/:id/approve')
+  @RequiresPermission('costs', 'update')
+  @ApiOperation({ summary: 'Approve a DRAFT rate; the previously approved version of that rate is retired' })
+  approveRate(@Param('id', ParseIntPipe) id: number, @CurrentUser() user: JwtPayload) {
+    return this.svc.approveRate(id, user.sub)
   }
 }

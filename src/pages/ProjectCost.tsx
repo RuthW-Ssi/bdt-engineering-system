@@ -3,6 +3,7 @@ import { Link, useParams } from 'react-router-dom'
 import { ArrowLeft, Loader2 } from 'lucide-react'
 import { useProjectCost } from '../hooks/useCosts'
 import type { PlateTotals, PlateUsage, ProjectOutput } from '../api/costs'
+import { VersionsSection } from '../components/costs/VersionsSection'
 import { KIND_LABEL, STATUS_STYLE, card, fmt2, fmtPct, fmtTHB, td, th, varianceColor } from '../components/costs/costFormat'
 
 function Kpi({ label, value, sub, color }: { label: string; value: string; sub?: string; color?: string }) {
@@ -46,6 +47,8 @@ export function ProjectCost() {
           <Kpi label="กำไร" value={s.margin == null ? '–' : fmtTHB(s.margin)} sub={s.margin == null ? 'ยังไม่มีมูลค่าสัญญา (REV-CTR)' : `${fmtPct(s.margin_pct)} ของ ${fmtTHB(s.contract_value)}`} />
           <Kpi label="น้ำหนัก (BOM)" value={`${fmtTHB(s.weight_kg)} กก.`} />
         </div>
+
+        <VersionsSection code={code} planLoss={planLoss} />
 
         <div style={{ ...card, padding: 0, overflowX: 'auto' }}>
           <div style={{ fontSize: 14, fontWeight: 600, padding: '12px 16px' }}>ตาม cost element</div>

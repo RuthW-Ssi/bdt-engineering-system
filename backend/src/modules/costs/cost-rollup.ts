@@ -3,6 +3,9 @@
 //   ESTIMATE / BUDGET: per project, only the latest POSTED batch of that kind
 //                      that has lines for the project counts (re-upload = new revision).
 //   ACTUAL:            every POSTED batch adds up (monthly loads).
+//   pinned (optional): project_id → BUDGET batch id of the project's current FROZEN V1. It counts
+//                      instead of the latest BUDGET when it is posted and has lines for the
+//                      project; otherwise the latest-BUDGET rule applies (never a zero budget).
 
 export const COST_KINDS = ['ESTIMATE', 'BUDGET', 'ACTUAL'] as const
 export type CostKind = (typeof COST_KINDS)[number]
@@ -14,10 +17,11 @@ export type KindTotals = Record<CostKind, number>
 export const emptyTotals = (): KindTotals => ({ ESTIMATE: 0, BUDGET: 0, ACTUAL: 0 })
 
 /** Batch ids that count for each project: project_id → set of batch ids. */
-export function countingBatches(groups: LineGroup[], batches: BatchInfo[]): Map<number, Set<number>> {
+export function countingBatches(groups: LineGroup[], batches: BatchInfo[], pinned?: Map<number, number>): Map<number, Set<number>> {
   const byId = new Map(batches.map(b => [b.id, b]))
   const latest = new Map<string, BatchInfo>() // `${project}|${kind}` → batch
   const out = new Map<number, Set<number>>()
+  const pinnedHit = new Set<string>() // keys whose pinned batch was seen — the latest rule no longer applies
   for (const g of groups) {
     const b = byId.get(g.batch_id)
     if (!b) continue
@@ -28,6 +32,8 @@ export function countingBatches(groups: LineGroup[], batches: BatchInfo[]): Map<
     }
     const key = `${g.project_id}|${b.kind}`
     const cur = latest.get(key)
+    if (b.kind === 'BUDGET' && pinned?.get(g.project_id) === b.id) { latest.set(key, b); pinnedHit.add(key); continue }
+    if (pinnedHit.has(key)) continue
     const t = (x: BatchInfo) => x.posted_at?.getTime() ?? 0
     if (!cur || t(b) > t(cur) || (t(b) === t(cur) && b.id > cur.id)) latest.set(key, b)
   }
@@ -40,9 +46,9 @@ export function countingBatches(groups: LineGroup[], batches: BatchInfo[]): Map<
 }
 
 /** project_id → element_id → totals per kind. */
-export function rollup(groups: LineGroup[], batches: BatchInfo[]): Map<number, Map<number, KindTotals>> {
+export function rollup(groups: LineGroup[], batches: BatchInfo[], pinned?: Map<number, number>): Map<number, Map<number, KindTotals>> {
   const kindOf = new Map(batches.map(b => [b.id, b.kind as CostKind]))
-  const counting = countingBatches(groups, batches)
+  const counting = countingBatches(groups, batches, pinned)
   const out = new Map<number, Map<number, KindTotals>>()
   for (const g of groups) {
     if (!counting.get(g.project_id)?.has(g.batch_id)) continue

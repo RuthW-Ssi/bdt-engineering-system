@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
-  addAlias, getAliases, getCostBatches, getProjectCost, getProjectCosts, postCostBatch, removeAlias, revertCostBatch,
+  addAlias, approveCostRate, freezeV1, getAliases, getCostRates, getProjectVersions, importCostRates, unfreezeV1, getCostBatches, getProjectCost, getProjectCosts, postCostBatch, removeAlias, revertCostBatch,
   uploadCostFile, uploadOutputFile, uploadUsageFiles, type BatchKind,
 } from '../api/costs'
 
@@ -34,3 +34,22 @@ export function useAddAlias() {
   })
 }
 export const useRemoveAlias = () => useBatchAction(removeAlias)
+
+export const useProjectVersions = (code: string, planLoss?: number) =>
+  useQuery({ queryKey: ['costs', 'versions', code, planLoss ?? ''], queryFn: () => getProjectVersions(code, planLoss), enabled: !!code })
+
+export function useFreezeV1(code: string) {
+  const qc = useQueryClient()
+  return useMutation({ mutationFn: (note?: string) => freezeV1(code, note), onSuccess: () => qc.invalidateQueries({ queryKey: ['costs'] }) })
+}
+export function useUnfreezeV1(code: string) {
+  const qc = useQueryClient()
+  return useMutation({ mutationFn: (note: string) => unfreezeV1(code, note), onSuccess: () => qc.invalidateQueries({ queryKey: ['costs'] }) })
+}
+
+export const useCostRates = () => useQuery({ queryKey: ['costs', 'rates'], queryFn: getCostRates })
+export function useImportRates() {
+  const qc = useQueryClient()
+  return useMutation({ mutationFn: (file: File) => importCostRates(file), onSuccess: () => qc.invalidateQueries({ queryKey: ['costs'] }) })
+}
+export const useApproveRate = () => useBatchAction(approveCostRate)

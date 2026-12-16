@@ -3,11 +3,12 @@ import { useNavigate } from 'react-router-dom'
 import { Loader2 } from 'lucide-react'
 import { useProjectCosts } from '../hooks/useCosts'
 import { CostImportPanel } from '../components/costs/CostImportPanel'
+import { RatesPanel } from '../components/costs/RatesPanel'
 import { card, fmt2, fmtPct, fmtTHB, td, th, varianceColor } from '../components/costs/costFormat'
 
 // Project costing level 1 (UAP2026 PJ 1.1.12): cost per project + Excel import.
 export function CostOverview() {
-  const [tab, setTab] = useState<'projects' | 'import'>('projects')
+  const [tab, setTab] = useState<'projects' | 'import' | 'rates'>('projects')
   const { data, isLoading, isError } = useProjectCosts()
   const navigate = useNavigate()
 
@@ -19,18 +20,18 @@ export function CostOverview() {
           <span style={{ background: '#FFF4E0', color: '#A15C00', borderRadius: 999, padding: '2px 10px', fontSize: 11, fontWeight: 600 }}>ระดับ 1 · ร่างเพื่อ UAT</span>
         </div>
         <div className="flex" style={{ gap: 4 }}>
-          {(['projects', 'import'] as const).map(t => (
+          {(['projects', 'import', 'rates'] as const).map(t => (
             <button key={t} onClick={() => setTab(t)}
               style={{ height: 32, padding: '0 14px', fontSize: 13, fontWeight: 600, borderRadius: 4, cursor: 'pointer',
                 border: '1px solid ' + (tab === t ? '#C8202A' : '#E0E0E0'), background: tab === t ? '#FCEBEB' : '#fff', color: tab === t ? '#C8202A' : '#555' }}>
-              {t === 'projects' ? 'ต้นทุนรายโครงการ' : 'นำเข้าข้อมูล'}
+              {t === 'projects' ? 'ต้นทุนรายโครงการ' : t === 'import' ? 'นำเข้าข้อมูล' : 'อัตรามาตรฐาน'}
             </button>
           ))}
         </div>
       </div>
 
       <div style={{ flex: 1, overflowY: 'auto', padding: '16px 24px', background: '#F5F5F5' }}>
-        {tab === 'import' ? <CostImportPanel /> : (
+        {tab === 'import' ? <CostImportPanel /> : tab === 'rates' ? <RatesPanel /> : (
           <div style={{ ...card, padding: 0, overflowX: 'auto' }}>
             {isLoading ? (
               <div className="flex items-center justify-center" style={{ height: 160 }}><Loader2 className="animate-spin" size={20} /></div>
