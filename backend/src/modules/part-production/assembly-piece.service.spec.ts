@@ -170,7 +170,7 @@ describe('AssemblyPieceService', () => {
       expect(r.bom).toBeNull()
       expect(r.bom_active).toBe(false)
       expect(r.piece.manual).toBe(true)
-      expect(r.trace_precision).toBe('PIECE')
+      expect(r.trace_precision).toBe('NONE')
       expect(r.label.qr).toMatch(/^data:image\/png/)
     })
     it('BOM qty lowered below ACTIVE pieces -> over_qty, no auto-void', async () => {

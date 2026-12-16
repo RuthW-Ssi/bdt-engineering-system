@@ -34,6 +34,7 @@ export class AssemblyPieceService {
 
   async list(q: AsmPieceListQueryDto) {
     const asm = q.assembly_id ? await this.asmOf(q.assembly_id) : null
+    if (asm && asm.project_id !== q.project_id) throw new BadRequestException(`Assembly ${q.assembly_id} is not in project ${q.project_id}`)
     const rows = await this.prisma.pp_assembly_piece.findMany({
       where: {
         project_id: q.project_id,
@@ -198,7 +199,7 @@ export class AssemblyPieceService {
       },
       work_orders: wos.map(w => ({ id: w.id, wo_code: w.wo_code, status: w.status, operation: ops.find(o => o.id === w.source_routing_op_id)?.name ?? null })),
       label: { url, qr: await tagQrDataUrl(url) },
-      trace_precision: issue && issue.sets > 1 ? 'ISSUE' : 'PIECE',
+      trace_precision: !issue ? 'NONE' : issue.sets > 1 ? 'ISSUE' : 'PIECE',
     }
   }
 

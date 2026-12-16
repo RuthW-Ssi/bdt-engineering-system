@@ -84,7 +84,7 @@ export class TraceService {
   }
 
   /** Reverse, scoped to one assembly piece (QR): its Kit-FIT issue + its paired BU piece + that BU piece's Kit-BU issue.
-   *  trace_precision is 'ISSUE' when the Kit-FIT issue covered several sets (BU pairing is by pick order), else 'PIECE'. */
+   *  trace_precision is 'ISSUE' when the Kit-FIT issue covered several sets (BU pairing is by pick order), else 'PIECE'; 'NONE' for a manual piece (no kit issue, nothing to trace). */
   async byAssemblyPiece(id: number) {
     const piece = await this.prisma.pp_assembly_piece.findUnique({
       where: { id },
@@ -95,7 +95,7 @@ export class TraceService {
     const graph = await this.walkBack(issues, new Set(piece.bu_piece_id != null ? [piece.bu_piece_id] : []))
     return {
       assembly_piece: piece,
-      trace_precision: (issues[0]?.sets ?? 1) > 1 ? ('ISSUE' as const) : ('PIECE' as const),
+      trace_precision: !issues.length ? ('NONE' as const) : issues[0].sets > 1 ? ('ISSUE' as const) : ('PIECE' as const),
       ...graph,
     }
   }

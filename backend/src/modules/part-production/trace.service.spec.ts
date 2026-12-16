@@ -144,7 +144,7 @@ describe('TraceService', () => {
     ;(svc as any).prisma.pp_kit_issue.findMany.mockImplementationOnce(async () => [{ id: 202, stage: 'FIT', sets: 2, status: 'ISSUED', project_id: 1, zone_id: 5, assembly_mark: 'A1', bom_assembly_id: 40, issued_at: new Date(), zone: { code: 'Z5' }, lines: [] }])
     expect((await svc.byAssemblyPiece(501)).trace_precision).toBe('ISSUE')
     const manual = await svc.byAssemblyPiece(503)
-    expect(manual.trace_precision).toBe('PIECE')
+    expect(manual.trace_precision).toBe('NONE')
     expect(manual).toMatchObject({ plates: [], tags: [], kit_issues: [], bu_pieces: [] })
     await expect(svc.byAssemblyPiece(999)).rejects.toBeInstanceOf(NotFoundException)
   })
