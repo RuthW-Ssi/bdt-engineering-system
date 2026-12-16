@@ -1,5 +1,5 @@
 import { emptyTotals, KindTotals, RollupKind } from './cost-rollup'
-import { labourGroups, summarize, SummaryElement } from './cost-summary'
+import { groupTotals, labourGroups, summarize, SummaryElement } from './cost-summary'
 
 // Element codes/categories as seeded by migration 20261215100000_project_costing_level1 (+ LAB-OUT).
 const EL: SummaryElement[] = [
@@ -132,5 +132,69 @@ describe('labourGroups', () => {
 
   it('no lines → zeros', () => {
     expect(labourGroups(undefined, EL).map(g => g.actual)).toEqual([0, 0, 0])
+  })
+})
+
+describe('labourGroups on account elements (match on group_code)', () => {
+  // Same 0X225 subcontract budget after the account-code migration: 67210 + 67212 (BOF + BIF) → SUB-FAB,
+  // 67213 → SUB-PNT, 67216 → ERC-LAB. LAB-OUT stays a placeholder (group = itself).
+  const AC: SummaryElement[] = [
+    { id: 1, code: '67210', category: 'SUBCON', group_code: 'SUB-FAB' }, { id: 2, code: '67212', category: 'SUBCON', group_code: 'SUB-FAB' },
+    { id: 3, code: '67213', category: 'SUBCON', group_code: 'SUB-PNT' }, { id: 4, code: '67216', category: 'ERECTION', group_code: 'ERC-LAB' },
+    { id: 5, code: 'LAB-OUT', category: 'LABOR', group_code: 'LAB-OUT' }, { id: 6, code: '67299', category: 'ENGINEERING', group_code: 'ENG-DES' },
+  ]
+  const t = (pairs: [number, number][]) => new Map(pairs.map(([id, b]) => [id, { ...emptyTotals(), BUDGET: b }]))
+  it('numbers unchanged vs the old codes', () => {
+    const g = labourGroups(t([[1, 24966.1], [2, 3264092.49 + 396358.48], [3, 584791.2 + 307863.51], [4, 2280629.33], [5, 7], [6, 99]]), AC)
+    expect(g).toEqual([
+      { group: 'EMPLOYEE', budget: 0, actual: 0 },
+      { group: 'OUTSOURCE', budget: 7, actual: 0 },
+      { group: 'SUBCONTRACT', budget: 6858701.11, actual: 0 },
+    ])
+  })
+})
+
+describe('groupTotals', () => {
+  const elements = [{ id: 1, group_code: 'SUB-FAB' }, { id: 2, group_code: 'MAT-STL' }, { id: 3, group_code: null }]
+  const groups = [
+    { code: 'MAT-STL', name: 'steel', rollup: 'MATERIAL', seq: 10 }, { code: 'MAT-SEC', name: 'sec', rollup: 'MATERIAL', seq: 30 },
+    { code: 'PLT-BIF', name: 'BIF', rollup: 'PLANT', seq: 125 }, { code: 'SUB-FAB', name: 'fab', rollup: 'SUBCON', seq: 130 },
+  ]
+  const subs = [
+    { element_id: 1, code: 'BOF', name: 'นอก', group_code: null }, { element_id: 1, code: 'BIF', name: 'ใน', group_code: 'PLT-BIF' },
+    { element_id: 2, code: 'SHP', name: 'shape', group_code: null }, { element_id: 2, code: 'ACC', name: 'acc', group_code: 'MAT-SEC' },
+  ]
+  const kindOf = new Map([[10, 'BUDGET'], [11, 'BUDGET'], [20, 'PURCHASE'], [30, 'OUTPUT']])
+  const lines = [
+    { batch_id: 10, element_id: 1, sub_code: 'BOF', amount: 3264092.49 },
+    { batch_id: 10, element_id: 1, sub_code: 'BIF', amount: 396358.48 },
+    { batch_id: 20, element_id: 1, sub_code: null, amount: 3224000 }, // Oracle PO line: no BIF/BOF marker
+    { batch_id: 10, element_id: 2, sub_code: 'SHP', amount: 7670184.28 },
+    { batch_id: 10, element_id: 2, sub_code: 'ACC', amount: 547093.74 },
+    { batch_id: 11, element_id: 2, sub_code: 'SHP', amount: 999 }, // not counting
+    { batch_id: 10, element_id: 3, sub_code: null, amount: 5 },
+  ]
+  const g = groupTotals({ lines, kindOf, counting: new Set([10, 20]), elements, groups, subs })
+
+  it('subs per element in dictionary order, null sub as "ไม่ระบุ" when mixed', () => {
+    expect(g.subsOf(1)).toEqual([
+      { sub_code: 'BOF', name: 'นอก', group_code: 'SUB-FAB', estimate: 0, budget: 3264092.49, actual: 0, purchase: 0 },
+      { sub_code: 'BIF', name: 'ใน', group_code: 'PLT-BIF', estimate: 0, budget: 396358.48, actual: 0, purchase: 0 },
+      { sub_code: null, name: 'ไม่ระบุ', group_code: 'SUB-FAB', estimate: 0, budget: 0, actual: 0, purchase: 3224000 },
+    ])
+    expect(g.subsOf(2).map(s => [s.sub_code, s.budget])).toEqual([['SHP', 7670184.28], ['ACC', 547093.74]])
+  })
+
+  it('subs [] when every line has no sub-code', () => {
+    expect(g.subsOf(3)).toEqual([])
+    expect(g.subsOf(99)).toEqual([])
+  })
+
+  it('by_group: sub group overrides element group; ordered by group seq; ungrouped last', () => {
+    expect(g.byGroup.map(x => [x.group_code, x.rollup, x.budget, x.purchase])).toEqual([
+      ['MAT-STL', 'MATERIAL', 7670184.28, 0], ['MAT-SEC', 'MATERIAL', 547093.74, 0], ['PLT-BIF', 'PLANT', 396358.48, 0],
+      ['SUB-FAB', 'SUBCON', 3264092.49, 3224000], [null, null, 5, 0],
+    ])
+    expect(g.byGroup[4].name).toBe('ไม่ระบุกลุ่ม')
   })
 })

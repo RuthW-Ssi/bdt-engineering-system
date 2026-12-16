@@ -5,7 +5,7 @@ import { PrismaService } from '../../prisma/prisma.service'
 import { zoneTotalWeightKg } from '../projects/progress-excel'
 import { buildCostTemplate, CostLookups, parseCostWorkbook, ParsedCostRow } from './cost-import-parser'
 import { BatchInfo, CostKind, countingBatches, LineGroup, rollup, round2 } from './cost-rollup'
-import { actualPeriods, labourGroups, PeriodGroup, summarize } from './cost-summary'
+import { actualPeriods, groupTotals, labourGroups, PeriodGroup, summarize } from './cost-summary'
 import { bomPlateNet, computeVersions, PLATE_ELEMENT, REVENUE, VersionLine } from './cost-versions'
 import { effectiveQty } from '../projects/progress-shared'
 import { OutputRow, parseProductionReport } from './production-report-parser'
@@ -542,16 +542,32 @@ export class CostsService {
     const perEl = tree.get(project.id)
     const kg = (await this.weightKg([project.id])).get(project.id) ?? 0
     const revenueIds = elements.filter(e => e.category === REVENUE).map(e => e.id)
-    const periods = await this.actualPeriodGroups(batches, revenueIds, project.id)
+    const mine = counting.get(project.id)
+    const [periods, subGroups, groups, subs] = await Promise.all([
+      this.actualPeriodGroups(batches, revenueIds, project.id),
+      mine?.size
+        ? this.prisma.cost_line.groupBy({ by: ['batch_id', 'element_id', 'sub_code'], where: { project_id: project.id, batch_id: { in: [...mine] } }, _sum: { amount: true } })
+        : Promise.resolve([]),
+      this.prisma.cost_group.findMany({ orderBy: [{ seq: 'asc' }, { code: 'asc' }] }),
+      this.prisma.cost_element_sub.findMany({ orderBy: [{ seq: 'asc' }, { code: 'asc' }], select: { element_id: true, code: true, name: true, group_code: true } }),
+    ])
+    const grouped = groupTotals({
+      lines: subGroups.map(g => ({ batch_id: g.batch_id, element_id: g.element_id, sub_code: g.sub_code ?? null, amount: Number(g._sum.amount ?? 0) })),
+      kindOf: new Map(batches.map(b => [b.id, b.kind])), counting: mine, elements, groups, subs,
+    })
+    const groupRef = new Map(groups.map(g => [g.code, g]))
 
     const byElement = elements
       .filter(e => perEl?.has(e.id))
       .map(e => {
         const t = perEl!.get(e.id)!
+        const g = e.group_code ? groupRef.get(e.group_code) : undefined
         return {
           element_id: e.id, code: e.code, name: e.name, category: e.category, is_erection: e.is_erection,
+          group_code: e.group_code ?? null, group_name: g?.name ?? null, rollup: g?.rollup ?? null, pending: e.pending ?? false,
           estimate: round2(t.ESTIMATE), budget: round2(t.BUDGET), actual: round2(t.ACTUAL), purchase: round2(t.PURCHASE),
           variance: round2(t.ACTUAL - t.BUDGET), actual_periods: actualPeriods(periods, e.id),
+          subs: grouped.subsOf(e.id),
         }
       })
 
@@ -590,6 +606,7 @@ export class CostsService {
       output,
       plate_usage: summarizePlateUsage(plates, planLossPct, platePrice),
       by_element: byElement,
+      by_group: grouped.byGroup,
       actual_by_zone: zoneGroups.map(g => ({
         zone_id: g.zone_id,
         code: g.zone_id ? zoneById.get(g.zone_id)?.code ?? null : null,

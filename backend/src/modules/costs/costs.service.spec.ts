@@ -108,7 +108,7 @@ describe('CostsService.projects', () => {
 // ── Cost versions (T3) ───────────────────────────────────────────────────
 
 const ELEMENTS = [
-  { id: 1, code: 'MAT-PLT', name: 'plate', category: 'MATERIAL' },
+  { id: 1, code: '56515', name: 'plate', category: 'MATERIAL' },
   { id: 2, code: 'MAT-STL', name: 'steel', category: 'MATERIAL' },
   { id: 9, code: 'REV-CTR', name: 'rev', category: 'REVENUE' },
 ]
@@ -148,6 +148,8 @@ function versionsPrisma(opts: { versions?: ReturnType<typeof v1Row>[]; groups?: 
       findUnique: jest.fn().mockResolvedValue({ id: 1, total_amount: 0, rows: [] }),
     },
     cost_element: { findMany: jest.fn().mockResolvedValue(ELEMENTS) },
+    cost_group: { findMany: jest.fn().mockResolvedValue([]) },
+    cost_element_sub: { findMany: jest.fn().mockResolvedValue([]) },
     cost_version: { findMany: jest.fn(({ where }: any) => Promise.resolve(match(where))), create },
     bom_assembly: { findMany: jest.fn().mockResolvedValue([]) },
     bom_assembly_part: { findMany: jest.fn().mockResolvedValue(opts.links ?? []) },
@@ -250,7 +252,7 @@ describe('CostsService.versions — BOM plate query', () => {
     })
     expect(out.plate).toMatchObject({ bom_net_kg: 30, bom_parts: 1, v1_kg: 1000, price_thb_per_kg: 20 })
     expect(out.v1).toMatchObject({ status: 'OPEN', batch_id: 1, total_amount: 20000, history: [] })
-    expect(out.by_element[0]).toMatchObject({ code: 'MAT-PLT', v3_source: 'BOM' })
+    expect(out.by_element[0]).toMatchObject({ code: '56515', v3_source: 'BOM' })
   })
 
   it('v1 NONE without budget; FROZEN shows the stored row', async () => {
@@ -286,6 +288,46 @@ describe('CostsService.projectDetail — plate price batch', () => {
     await new CostsService(prisma).projectDetail('0X225')
     const plateQuery = prisma.cost_line.findMany.mock.calls.find((c: any[]) => c[0].where.element)
     expect(plateQuery[0].where).toMatchObject({ project_id: 1, batch_id: 5 })
+  })
+})
+
+describe('CostsService.projectDetail — groups and sub-codes', () => {
+  it('by_element carries group / rollup / pending / subs; by_group splits BIF into the plant group', async () => {
+    const { prisma } = versionsPrisma({
+      batches: [{ id: 1, kind: 'BUDGET', posted_at: new Date('2026-11-01') }],
+      groups: [
+        { batch_id: 1, project_id: 1, element_id: 7, sub_code: 'BOF', _sum: { amount: 3264092.49 } },
+        { batch_id: 1, project_id: 1, element_id: 7, sub_code: 'BIF', _sum: { amount: 396358.48 } },
+        { batch_id: 1, project_id: 1, element_id: 8, sub_code: null, _sum: { amount: 50 } },
+      ],
+    })
+    prisma.cost_element.findMany = jest.fn().mockResolvedValue([
+      { id: 7, code: '67212', name: 'Fabrication Service', category: 'SUBCON', is_erection: false, group_code: 'SUB-FAB', pending: false },
+      { id: 8, code: 'LAB-OUT', name: 'outsource', category: 'LABOR', is_erection: false, group_code: 'LAB-OUT', pending: true },
+    ])
+    prisma.cost_group.findMany = jest.fn().mockResolvedValue([
+      { code: 'LAB-OUT', name: 'ค่าแรง outsource', rollup: 'PLANT', seq: 75 },
+      { code: 'PLT-BIF', name: 'ผลิตภายในโรงงานบางปะกง (BIF)', rollup: 'PLANT', seq: 125 },
+      { code: 'SUB-FAB', name: 'จ้างเหมาผลิตภายนอก', rollup: 'SUBCON', seq: 130 },
+    ])
+    prisma.cost_element_sub.findMany = jest.fn().mockResolvedValue([
+      { element_id: 7, code: 'BOF', name: 'BOF', group_code: null }, { element_id: 7, code: 'BIF', name: 'BIF', group_code: 'PLT-BIF' },
+    ])
+    prisma.production_output = { findMany: jest.fn().mockResolvedValue([]) }
+    const out = await new CostsService(prisma).projectDetail('0X225')
+    expect(out.by_element.find(r => r.code === '67212')).toMatchObject({
+      group_code: 'SUB-FAB', group_name: 'จ้างเหมาผลิตภายนอก', rollup: 'SUBCON', pending: false, budget: 3660450.97,
+      subs: [
+        { sub_code: 'BOF', name: 'BOF', group_code: 'SUB-FAB', estimate: 0, budget: 3264092.49, actual: 0, purchase: 0 },
+        { sub_code: 'BIF', name: 'BIF', group_code: 'PLT-BIF', estimate: 0, budget: 396358.48, actual: 0, purchase: 0 },
+      ],
+    })
+    expect(out.by_element.find(r => r.code === 'LAB-OUT')).toMatchObject({ pending: true, rollup: 'PLANT', subs: [] })
+    expect(out.by_group.map(g => [g.group_code, g.rollup, g.budget])).toEqual([
+      ['LAB-OUT', 'PLANT', 50], ['PLT-BIF', 'PLANT', 396358.48], ['SUB-FAB', 'SUBCON', 3264092.49],
+    ])
+    const subQuery = prisma.cost_line.groupBy.mock.calls.find((c: any[]) => c[0].by.includes('sub_code'))
+    expect(subQuery[0].where).toEqual({ project_id: 1, batch_id: { in: [1] } })
   })
 })
 
