@@ -1,5 +1,6 @@
 import * as XLSX from 'xlsx'
 import type { CostRowError, ParsedCostRow } from './cost-import-parser'
+import { subCodeOf } from './cost-accounts'
 
 // Project costing: read the supply-chain "Material Progress" workbook (sheet 1) and turn the
 // ACTUAL (cost) column into cost rows. Pure function; the caller resolves project / element ids.
@@ -21,8 +22,14 @@ export interface MaterialProgressExtras {
 export type MaterialProgressRow = Omit<ParsedCostRow, 'project_id' | 'element_id' | 'zone_id' | 'zone_code'> & MaterialProgressExtras
 
 // ponytail: fixed map; upgrade = mapping table
-const CATEGORY_ELEMENT: Record<string, string> = { A: 'MAT-STL', B: 'MAT-SEC', C: 'MAT-PNT', D: 'SUB-FAB', E: 'MAT-CON' }
-const ACC_ELEMENT: Record<string, string> = { '56524': 'MAT-STL', '56525': 'MAT-STL' }
+// Category letter → account (+ fixed sub). A lines whose description starts with PL are plate (56515).
+// A "(ACC.nnnnn)" sub-category uses that account when it is an active cost element (`accounts`).
+const CATEGORY_ACCOUNT: Record<string, { account: string; sub?: string }> = {
+  A: { account: '56521', sub: 'SHP' }, B: { account: '56521', sub: 'ACC' }, C: { account: '56523' }, D: { account: '67212' }, E: { account: '56130' },
+}
+const PLATE_ACCOUNT = '56515'
+/** Accounts the parser may use for "(ACC.nnnnn)" sub-categories when the caller passes none. */
+export const MATERIAL_ACCOUNTS: ReadonlySet<string> = new Set(['56515', '56521', '56523', '56524', '56525', '56130'])
 
 const PROJECT_RE = /0\s*X\s*\d{3}/i
 const ACC_RE = /\(ACC\.(\d+)\)/i
@@ -70,6 +77,7 @@ export function parseMaterialProgress(
   buffer: Buffer,
   fileName: string,
   projectCode: string,
+  accounts: ReadonlySet<string> = MATERIAL_ACCOUNTS,
 ): { rows: MaterialProgressRow[]; errors: CostRowError[]; warnings: string[] } {
   const rows: MaterialProgressRow[] = []
   const errors: CostRowError[] = []
@@ -98,7 +106,7 @@ export function parseMaterialProgress(
   const headerIdx = grid.findIndex(r => str(r?.[3]).toLowerCase() === 'materials')
   const now = new Date()
   let element: string | null = null
-  let gl: string | null = null
+  let fixedSub: string | undefined
   let group: Group | null = null
   const groups: Group[] = []
   let shape = false
@@ -113,9 +121,10 @@ export function parseMaterialProgress(
 
     if (isCategory || (!c0 && acc)) {
       const key = isCategory ? c0.toUpperCase() : acc![1]
-      element = isCategory ? CATEGORY_ELEMENT[key] ?? null : ACC_ELEMENT[acc![1]] ?? null
+      const cat = isCategory ? CATEGORY_ACCOUNT[key] : undefined
+      element = isCategory ? cat?.account ?? null : accounts.has(key) ? key : null
+      fixedSub = cat?.sub
       shape = isCategory && key === 'A'
-      gl = acc ? `ACC.${acc[1]}` : null
       if (!element) warnings.push(`แถว ${excelRow}: ไม่รู้จักหมวด "${c0 ? `${c0} ${c1}` : c1}" — ข้ามรายการในหมวดนี้`)
       const h = toAmount(r[16])
       group = { label: c0 ? `${c0} ${c1}`.trim() : c1, headerRow: excelRow, header: h ? h.value : null, sum: 0, lines: 0, known: !!element, skippedLines: 0, skipped: 0 }
@@ -144,16 +153,19 @@ export function parseMaterialProgress(
 
     group.sum += amt.value
     group.lines++
+    const plate = shape && /^PL/i.test(description)
+    const account = plate ? PLATE_ACCOUNT : element
     rows.push({
       row: excelRow,
       period,
       project_code: code,
-      element_code: shape && /^PL/i.test(description) ? 'MAT-PLT' : element,
+      element_code: account,
+      sub_code: plate ? null : fixedSub ?? subCodeOf(account, { description }),
       description: description.slice(0, 255) || null,
       qty: null,
       uom: null,
       amount: amt.value,
-      gl_account: gl,
+      gl_account: account,
       source_doc: `MP r${excelRow}`,
       remark: str(r[17]) || null,
       supplier: str(r[13]) || null,

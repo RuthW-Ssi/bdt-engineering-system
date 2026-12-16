@@ -34,8 +34,12 @@ const BATCH_LIST_SELECT = {
 export class CostsService {
   constructor(private readonly prisma: PrismaService) {}
 
+  /** Active elements (accounts + pending placeholders) with their group and sub-codes. */
   listElements() {
-    return this.prisma.cost_element.findMany({ where: { active: true }, orderBy: [{ seq: 'asc' }, { code: 'asc' }] })
+    return this.prisma.cost_element.findMany({
+      where: { active: true }, orderBy: [{ seq: 'asc' }, { code: 'asc' }],
+      include: { subs: { orderBy: [{ seq: 'asc' }, { code: 'asc' }], select: { code: true, name: true, group_code: true } } },
+    })
   }
 
   async template(): Promise<Buffer> {
@@ -46,18 +50,22 @@ export class CostsService {
     const [projects, zones, elements] = await Promise.all([
       this.prisma.project.findMany({ select: { id: true, project_code: true } }),
       this.prisma.project_zone.findMany({ where: { active: true }, select: { id: true, project_id: true, code: true } }),
-      this.prisma.cost_element.findMany({ where: { active: true }, select: { id: true, code: true } }),
+      this.prisma.cost_element.findMany({ select: { id: true, code: true, active: true, pending: true, subs: { select: { code: true } } } }),
     ])
+    const active = elements.filter(e => e.active)
     return {
       projects: new Map(projects.map(p => [p.project_code.toUpperCase(), p.id])),
       zones: new Map(zones.map(z => [`${z.project_id}|${z.code.toUpperCase()}`, z.id])),
-      elements: new Map(elements.map(e => [e.code.toUpperCase(), e.id])),
+      elements: new Map(active.map(e => [e.code.toUpperCase(), e.id])),
+      pending: new Set(active.filter(e => e.pending).map(e => e.code.toUpperCase())),
+      retired: new Set(elements.filter(e => !e.active).map(e => e.code.toUpperCase())),
+      subs: new Map(active.map(e => [e.code.toUpperCase(), new Set(e.subs.map(x => x.code.toUpperCase()))])),
     }
   }
 
   /** Parse + validate the file and keep it as a STAGED batch (nothing counts until post). */
   async stage(kind: CostKind, file: { originalname: string; buffer: Buffer }, uid: number) {
-    const { rows, errors } = parseCostWorkbook(file.buffer, await this.lookups())
+    const { rows, errors, warnings } = parseCostWorkbook(file.buffer, await this.lookups())
     const checksum = createHash('sha256').update(file.buffer).digest('hex')
     const duplicate = await this.prisma.cost_import_batch.findFirst({
       where: { checksum, status: { in: ['STAGED', 'POSTED'] } },
@@ -68,12 +76,16 @@ export class CostsService {
       data: {
         kind, file_name: file.originalname.slice(0, 255), checksum,
         row_count: rows.length, error_count: errors.length, total_amount: total,
-        rows: rows as unknown as Prisma.InputJsonValue, errors: errors as unknown as Prisma.InputJsonValue,
+        rows: rows as unknown as Prisma.InputJsonValue,
+        errors: [...errors, ...warnings.map(w => ({ ...w, level: 'warn' }))] as unknown as Prisma.InputJsonValue,
         create_uid: uid,
       },
       select: BATCH_LIST_SELECT,
     })
-    return { ...batch, total_amount: Number(batch.total_amount), duplicate_of: duplicate, errors: errors.slice(0, 200) }
+    return {
+      ...batch, total_amount: Number(batch.total_amount), duplicate_of: duplicate,
+      errors: errors.slice(0, 200), warnings: warnings.map(w => w.message).slice(0, 200),
+    }
   }
 
   async listBatches() {
@@ -123,11 +135,17 @@ export class CostsService {
         return
       }
       const rows = b.rows as unknown as ParsedCostRow[]
+      // A batch staged before the account-code migration may still point at a retired element.
+      const ids = [...new Set(rows.map(r => r.element_id))]
+      const retired = ids.length ? await tx.cost_element.findMany({ where: { id: { in: ids }, active: false }, select: { code: true } }) : []
+      if (retired.length) {
+        throw new BadRequestException(`batch ${id} ใช้ cost element ที่เลิกใช้แล้ว (${retired.map(e => e.code).join(', ')}) — อัปโหลดไฟล์ใหม่`)
+      }
       await tx.cost_line.createMany({
         data: rows.map(r => ({
           batch_id: id, project_id: r.project_id, zone_id: r.zone_id, element_id: r.element_id, period: r.period,
           description: r.description, qty: r.qty, uom: r.uom, amount: r.amount,
-          gl_account: r.gl_account, source_doc: r.source_doc, remark: r.remark,
+          gl_account: r.gl_account, sub_code: r.sub_code ?? null, source_doc: r.source_doc, remark: r.remark,
         })),
       })
     })
@@ -218,8 +236,9 @@ export class CostsService {
   }
 
   /** Supply-chain "Material Progress" workbook → STAGED PURCHASE batch for the chosen project. */
-  stageMaterialProgress(file: { originalname: string; buffer: Buffer }, projectCode: string, uid: number) {
-    return this.stagePurchase(file, projectCode, uid, code => parseMaterialProgress(file.buffer, file.originalname, code))
+  async stageMaterialProgress(file: { originalname: string; buffer: Buffer }, projectCode: string, uid: number) {
+    const accounts = new Set((await this.prisma.cost_element.findMany({ where: { active: true, pending: false }, select: { code: true } })).map(e => e.code))
+    return this.stagePurchase(file, projectCode, uid, code => parseMaterialProgress(file.buffer, file.originalname, code, accounts))
   }
 
   /** Oracle budget-control export (PR + PO) → STAGED PURCHASE batch for the chosen project; the summary rides on the response. */
@@ -255,10 +274,19 @@ export class CostsService {
         .map(e => [e.code.toUpperCase(), e.id]),
     )
     const rows: ParsedCostRow[] = []
+    const unknown = new Map<string, { row: number; n: number }>()
     for (const r of parsed.rows) {
       const elementId = elements.get(r.element_code.toUpperCase())
-      if (elementId === undefined) { errors.push({ row: r.row, message: `ไม่พบ cost element ${r.element_code}` }); continue }
+      if (elementId === undefined) {
+        const u = unknown.get(r.element_code) ?? { row: r.row, n: 0 }
+        u.n++
+        unknown.set(r.element_code, u)
+        continue
+      }
       rows.push({ ...r, project_id: project.id, element_id: elementId, zone_id: null, zone_code: null })
+    }
+    for (const [acct, u] of unknown) {
+      errors.push({ row: u.row, message: `เพิ่มบัญชี ${acct || '(ว่าง)'} ใน cost element ก่อนนำเข้า (${u.n} รายการ)` })
     }
     const warnings = parsed.warnings.map(message => ({ row: 0, message, level: 'warn' }))
     const checksum = createHash('sha256').update(file.buffer).digest('hex')

@@ -26,7 +26,7 @@ const parse = (rows: unknown[][], file = 'Material Progress 0X225.xlsx', proj = 
   parseMaterialProgress(book([...top(), ...rows]), file, proj)
 
 describe('parseMaterialProgress', () => {
-  it('maps categories A–E and ACC sub-categories to elements, PL lines to MAT-PLT', () => {
+  it('maps categories A–E and ACC sub-categories to accounts (+ sub), PL lines to 56515', () => {
     const r = parse([
       line({ 0: 'A', 1: 'Shape (ACC.56521)', 16: 600 }),
       line({ 3: 'H', 4: '200x100', 10: D(2026, 9, 30), 16: 400, 17: 'note' }),
@@ -47,18 +47,30 @@ describe('parseMaterialProgress', () => {
     ])
     expect(r.errors).toEqual([])
     expect(r.warnings).toEqual([])
-    expect(r.rows.map(x => [x.element_code, x.amount, x.gl_account])).toEqual([
-      ['MAT-STL', 400, 'ACC.56521'],
-      ['MAT-PLT', 200, 'ACC.56521'],
-      ['MAT-SEC', 10, null],
-      ['MAT-STL', 20, 'ACC.56524'],
-      ['MAT-STL', 30, 'ACC.56525'],
-      ['MAT-PNT', 1, null],
-      ['SUB-FAB', 2, null],
-      ['MAT-CON', 3, null],
+    expect(r.rows.map(x => [x.element_code, x.sub_code, x.amount, x.gl_account])).toEqual([
+      ['56521', 'SHP', 400, '56521'],
+      ['56515', null, 200, '56515'],
+      ['56521', 'ACC', 10, '56521'],
+      ['56524', null, 20, '56524'],
+      ['56525', null, 30, '56525'],
+      ['56523', null, 1, '56523'],
+      ['67212', null, 2, '67212'],
+      ['56130', null, 3, '56130'],
     ])
     expect(r.rows[0]).toMatchObject({ description: 'H 200x100', qty: null, uom: null, remark: 'note', project_code: '0X225', period: '2026-09' })
     expect(r.rows[0].source_doc).toBe('MP r' + r.rows[0].row)
+  })
+
+  it('(ACC.nnnnn) is used only when it is an active account; D lines get BIF/BOF from the description', () => {
+    const r = parseMaterialProgress(book([...top(),
+      line({ 1: 'Other (ACC.56999)', 16: 5 }),
+      line({ 3: 'x', 10: D(2026, 9, 30), 16: 5 }),
+      line({ 1: 'Known (ACC.56999)', 16: 6 }),
+      line({ 0: 'D', 1: 'Fabrication', 16: 2 }),
+      line({ 3: 'Fab BIF', 10: D(2026, 9, 30), 16: 2 }),
+    ]), 'Material Progress 0X225.xlsx', '0X225', new Set(['56521']))
+    expect(r.errors.some(e => e.message.includes('ACC.56999'))).toBe(true)
+    expect(r.rows.map(x => [x.element_code, x.sub_code])).toEqual([['67212', 'BIF']])
   })
 
   it('reads text amounts with a warning, keeps negatives, skips zero', () => {

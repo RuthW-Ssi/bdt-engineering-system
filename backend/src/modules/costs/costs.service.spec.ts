@@ -12,10 +12,10 @@ function batchRow(over: Record<string, unknown> = {}) {
   }
 }
 
-function makePrisma(batch: Record<string, unknown> | null, flipCount = 1) {
+function makePrisma(batch: Record<string, unknown> | null, flipCount = 1, retired: { code: string }[] = []) {
   const createMany = jest.fn().mockResolvedValue({ count: 1 })
   const updateMany = jest.fn().mockResolvedValue({ count: flipCount })
-  const tx = { cost_import_batch: { updateMany }, cost_line: { createMany } }
+  const tx = { cost_import_batch: { updateMany }, cost_line: { createMany }, cost_element: { findMany: jest.fn().mockResolvedValue(retired) } }
   const prisma: any = {
     cost_import_batch: { findUnique: jest.fn().mockResolvedValue(batch), updateMany, count: jest.fn().mockResolvedValue(batch ? 1 : 0) },
     cost_version: { findMany: jest.fn().mockResolvedValue([]) },
@@ -52,6 +52,15 @@ describe('CostsService.post', () => {
   it('404 for an unknown batch', async () => {
     const { prisma } = makePrisma(null)
     await expect(new CostsService(prisma).post(7, 5)).rejects.toBeInstanceOf(NotFoundException)
+  })
+
+  it('writes sub_code; refuses a batch staged against a retired element (re-upload)', async () => {
+    const ok = makePrisma(batchRow({ rows: [{ ...batchRow().rows[0], sub_code: 'BIF' }] }))
+    await new CostsService(ok.prisma).post(7, 5)
+    expect(ok.createMany.mock.calls[0][0].data[0]).toMatchObject({ sub_code: 'BIF' })
+    const old = makePrisma(batchRow(), 1, [{ code: 'MAT-STL' }])
+    await expect(new CostsService(old.prisma).post(7, 5)).rejects.toThrow(/MAT-STL/)
+    expect(old.createMany).not.toHaveBeenCalled()
   })
 })
 
@@ -379,7 +388,7 @@ describe('CostsService.stageMaterialProgress', () => {
     }))
     const prisma: any = {
       project: { findFirst: jest.fn().mockResolvedValue(project) },
-      cost_element: { findMany: jest.fn().mockResolvedValue([{ id: 5, code: 'MAT-SEC' }]) },
+      cost_element: { findMany: jest.fn().mockResolvedValue([{ id: 5, code: '56521' }]) },
       cost_import_batch: { findFirst: jest.fn().mockResolvedValue(duplicate), create },
     }
     return { prisma, create }
@@ -399,7 +408,7 @@ describe('CostsService.stageMaterialProgress', () => {
     const data = create.mock.calls[0][0].data
     expect(data).toMatchObject({ kind: 'PURCHASE', row_count: 2, error_count: 0, total_amount: 30.5, create_uid: 3 })
     expect(data.rows).toEqual([
-      expect.objectContaining({ project_id: 1, element_id: 5, amount: 10, period: '2026-09' }),
+      expect.objectContaining({ project_id: 1, element_id: 5, element_code: '56521', sub_code: 'ACC', gl_account: '56521', amount: 10, period: '2026-09' }),
       expect.objectContaining({ project_id: 1, element_id: 5, amount: 20.5 }),
     ])
     expect(out).toMatchObject({ id: 11, duplicate_of: null, errors: [] })
@@ -445,7 +454,7 @@ describe('CostsService.stageOracleBudget', () => {
     }))
     const prisma: any = {
       project: { findFirst: jest.fn().mockResolvedValue(project) },
-      cost_element: { findMany: jest.fn().mockResolvedValue([{ id: 5, code: 'MAT-STL' }, { id: 6, code: 'MAT-PLT' }]) },
+      cost_element: { findMany: jest.fn().mockResolvedValue([{ id: 5, code: '56524' }, { id: 6, code: '56515' }]) },
       cost_import_batch: { findFirst: jest.fn().mockResolvedValue(duplicate), create },
     }
     return { prisma, create }
@@ -467,8 +476,8 @@ describe('CostsService.stageOracleBudget', () => {
     const data = create.mock.calls[0][0].data
     expect(data).toMatchObject({ kind: 'PURCHASE', row_count: 2, error_count: 0, total_amount: 150.3, create_uid: 3 })
     expect(data.rows).toEqual([
-      expect.objectContaining({ project_id: 1, element_id: 5, doc_type: 'PO', source_doc: 'PO 100' }),
-      expect.objectContaining({ project_id: 1, element_id: 6, doc_type: 'PR', remark: 'PR ยังไม่ออก PO' }),
+      expect.objectContaining({ project_id: 1, element_id: 5, element_code: '56524', gl_account: '56524', doc_type: 'PO', source_doc: 'PO 100' }),
+      expect.objectContaining({ project_id: 1, element_id: 6, element_code: '56515', doc_type: 'PR', remark: 'PR ยังไม่ออก PO' }),
     ])
     expect(out).toMatchObject({ id: 12, duplicate_of: null, errors: [], summary: { budget_total: 999, gl_skipped: 1, po_total: 100.1, pr_total: 50.2 } })
   })
@@ -495,10 +504,11 @@ describe('CostsService.stageOracleBudget', () => {
     expect(createMany).toHaveBeenCalledTimes(1)
   })
 
-  it('unknown account blocks staging of rows', async () => {
+  it('unknown account blocks staging of rows, one error per account with a count', async () => {
     const { prisma, create } = oPrisma({ id: 1, project_code: '0X225' })
-    await new CostsService(prisma).stageOracleBudget(file(oBook([line(PO, '99999', 10), line(PO, '56524', 5)])), '0X225', 3)
+    const out = await new CostsService(prisma).stageOracleBudget(file(oBook([line(PO, '99999', 10), line(PR, '99999', 2), line(PO, '56524', 5)])), '0X225', 3)
     expect(create.mock.calls[0][0].data).toMatchObject({ row_count: 0, error_count: 1 })
+    expect(out.errors[0].message).toBe('เพิ่มบัญชี 99999 ใน cost element ก่อนนำเข้า (2 รายการ)')
   })
 
   it('duplicate checksum is reported as duplicate_of', async () => {
